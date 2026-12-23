@@ -11,7 +11,7 @@ func readmeSection(t *testing.T, readme, heading string) string {
 	t.Helper()
 	_, rest, ok := strings.Cut(readme, "\n"+heading+"\n")
 	if !ok {
-		t.Fatalf("README.md has no %q heading", heading)
+		t.Fatalf("document has no %q heading", heading)
 	}
 	level := strings.IndexByte(heading, ' ')
 	lines := strings.Split(rest, "\n")
@@ -28,9 +28,9 @@ func readmeSection(t *testing.T, readme, heading string) string {
 // without a slash (#314).
 func TestReadmeKeyboardShortcuts(t *testing.T) {
 	readme := repoDoc(t, "README.md")
-	keys := readmeSection(t, readme, "### Keyboard Shortcuts")
+	keys := readmeSection(t, readme, "### Keyboard shortcuts")
 	requireAll(t, "README Keyboard Shortcuts", keys,
-		"| `Ctrl+C` | Cancel the running operation; press again within 3 seconds to exit |",
+		"| `Ctrl+C` | Cancel the running operation. Press again within 3 seconds to exit |",
 		"interrupts the running turn",
 	)
 	requireNone(t, "README Keyboard Shortcuts", keys, "Exit immediately", "Exit gracefully")
@@ -38,26 +38,32 @@ func TestReadmeKeyboardShortcuts(t *testing.T) {
 }
 
 // Anthropic usage is counted, cache tokens included (#193, #314).
-func TestReadmeAnthropicTokenTracking(t *testing.T) {
-	readme := repoDoc(t, "README.md")
-	_, tracking, ok := strings.Cut(readme, "**Token Tracking Support by Provider:**")
-	if !ok {
-		t.Fatal("README.md has no token tracking list")
+func TestReferenceAnthropicTokenTracking(t *testing.T) {
+	doc := repoDoc(t, "docs/CLI.md")
+	tracking := readmeSection(t, doc, "### Token tracking")
+	requireAll(t, "CLI token tracking", tracking,
+		"Anthropic Claude reports input, output, cache reads and cache writes.",
+		"ElevenLabs voice has no chat token report.")
+	for _, name := range []string{"README.md", "docs/CLI.md"} {
+		requireNone(t, name, repoDoc(t, name), "automatic tracking isn't wired up", "(Anthropic native API, ElevenLabs)")
 	}
-	full, _, _ := strings.Cut(tracking, "**No Support**")
-	requireAll(t, "README token tracking (full support)", full, "Anthropic Claude")
-	requireNone(t, "README.md", readme, "automatic tracking isn't wired up", "(Anthropic native API, ElevenLabs)")
 }
 
-// The README's comparison carries docs/COMPARISON.md's list of what celeste
-// keeps and links there instead of a 1.x-era table (#314).
+// Keep one comparison and point to it from the product guide.
 func TestReadmeComparisonFollowsComparisonDoc(t *testing.T) {
 	readme := repoDoc(t, "README.md")
-	cmp := readmeSection(t, readme, "## 📊 How Celeste Compares")
-	requireAll(t, "README How Celeste Compares", cmp,
-		"(docs/COMPARISON.md)", "Claude Code", "Codex CLI", "opencode", "Crush",
+	requireAll(t, "README", readme, "(docs/COMPARISON.md)")
+	cmp := repoDoc(t, "docs/COMPARISON.md")
+	requireAll(t, "comparison", cmp, "Claude Code", "Codex CLI", "opencode", "Crush",
 		"Gemini CLI", "oh-my-pi", "pi",
-		"A code graph with structural review", "MCP-server mode", "A character",
-	)
-	requireNone(t, "README How Celeste Compares", cmp, "OpenClaw", "Picobot", "gptme", "54MB")
+		"A code graph with structural review", "MCP-server mode", "A character")
+	requireNone(t, "README", readme, "OpenClaw", "Picobot", "gptme", "54MB")
+}
+
+func TestReadmePointsToReferences(t *testing.T) {
+	readme := repoDoc(t, "README.md")
+	for _, name := range []string{"docs/CLI.md", "docs/TOOLS.md", "docs/MCP.md"} {
+		requireAll(t, "README", readme, "("+name+")")
+		requireAll(t, "documentation index", repoDoc(t, "docs/README.md"), "("+strings.TrimPrefix(name, "docs/")+")")
+	}
 }

@@ -8,7 +8,7 @@ Two protocols share the acronym ACP. This command implements the editor protocol
 celeste [-config <name>] acp
 ```
 
-You never run it by hand; the editor does. `-config <name>` picks a named config (see [Named Configs](../README.md#named-configs-multi-profile)).
+You never run it by hand; the editor does. `-config <name>` picks a named config (see [Named Configs](CLI.md#named-profiles)).
 
 ## Setup
 

@@ -1,5 +1,7 @@
 # Celeste CLI Docs
 
+[Command reference](CLI.md) · [Tools](TOOLS.md) · [MCP clients and servers](MCP.md) · [Providers](LLM_PROVIDERS.md)
+
 ## Start with 2.1.0
 
 - [What changed](WHATS-NEW-2.1.md) and [how to upgrade from 2.0](MIGRATING-2.1.md).

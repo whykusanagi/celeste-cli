@@ -84,17 +84,14 @@ func TestDocsClaimsMatchCode(t *testing.T) {
 	truth := computeTruths(t)
 	all := func(d docTruths) int { return d.allTools }
 	claims := []claim{
-		{"README.md", `🔮 \*\*(\d+) Built-in Tools\*\*`, all, "built-in tools"},
-		{"README.md", `Tool System \((\d+) Tools\)`, all, "built-in tools"},
-		{"README.md", `#-tool-system-(\d+)-tools`, all, "built-in tools (anchor)"},
-		{"README.md", `\*\*(\d+) built-in tools\*\* powered`, all, "built-in tools"},
-		{"README.md", `(\d+) are always on`, func(d docTruths) int { return d.coreTools }, "always-on tools"},
-		{"README.md", `A further (\d+)\s+code-graph tools`, func(d docTruths) int { return d.codegraphTools }, "code-graph tools"},
-		{"README.md", `Chat offers all (\d+)`, func(d docTruths) int { return d.chatTools }, "chat-mode tools"},
-		{"README.md", `Agent runs offer (\d+)`, func(d docTruths) int { return d.agentTools }, "agent-mode tools"},
-		{"README.md", `Multi-Provider Support \((\d+) Chat Providers\)`, func(d docTruths) int { return d.chatProviders }, "chat providers"},
-		{"README.md", "`celeste providers` lists (\\d+)", func(d docTruths) int { return d.registered }, "registered providers"},
-		{"README.md", `\((\d+)-turn safety cap\)`, func(docTruths) int { return config.DefaultMaxToolIterations }, "chat turn cap"},
+		{"docs/TOOLS.md", `\*\*(\d+) built-in tools\*\*`, all, "built-in tools"},
+		{"docs/TOOLS.md", `(\d+) are always on`, func(d docTruths) int { return d.coreTools }, "always-on tools"},
+		{"docs/TOOLS.md", `A further (\d+)\s+code-graph tools`, func(d docTruths) int { return d.codegraphTools }, "code-graph tools"},
+		{"docs/TOOLS.md", `Chat offers all (\d+)`, func(d docTruths) int { return d.chatTools }, "chat-mode tools"},
+		{"docs/TOOLS.md", `Agent runs offer (\d+)`, func(d docTruths) int { return d.agentTools }, "agent-mode tools"},
+		{"docs/CLI.md", `supports \*\*(\d+) chat providers\*\*`, func(d docTruths) int { return d.chatProviders }, "chat providers"},
+		{"docs/CLI.md", "`celeste providers` lists (\\d+)", func(d docTruths) int { return d.registered }, "registered providers"},
+		{"docs/CLI.md", `Chat defaults to (\d+) model turns`, func(docTruths) int { return config.DefaultMaxToolIterations }, "chat turn cap"},
 		{"docs/LLM_PROVIDERS.md", `supports \*\*(\d+) chat providers\*\*`, func(d docTruths) int { return d.chatProviders }, "chat providers"},
 		{"docs/LLM_PROVIDERS.md", `Celeste's (\d+) tools`, all, "built-in tools"},
 		{"docs/LLM_PROVIDERS.md", "`celeste chat` \\(TUI\\) \\| (\\d+) built-in", func(d docTruths) int { return d.chatTools }, "chat-mode tools"},
@@ -169,8 +166,8 @@ func TestDocsDefaultProviderAndVertexModel(t *testing.T) {
 		t.Errorf("README never names %q as the default", seed.Name+" (default)")
 	}
 	vertex, _ := providers.GetProvider("vertex")
-	if !strings.Contains(readme, "**Google Vertex AI** ("+vertex.DefaultModel+", unverified)") {
-		t.Errorf("README's Vertex line must name the shipped default %s, unverified", vertex.DefaultModel)
+	if !strings.Contains(repoFile(t, "docs/CLI.md"), "**Google Vertex AI** ("+vertex.DefaultModel+", unverified)") {
+		t.Errorf("CLI reference's Vertex line must name the shipped default %s, unverified", vertex.DefaultModel)
 	}
 	if !strings.Contains(repoFile(t, "docs/LLM_PROVIDERS.md"), "Vertex still ships `"+vertex.DefaultModel+"`") {
 		t.Errorf("docs/LLM_PROVIDERS.md must carve Vertex out of the Gemini retirement note")
@@ -182,7 +179,7 @@ func TestDocsDefaultProviderAndVertexModel(t *testing.T) {
 // support must say it depends on the model, not that the chat withholds
 // tools from every Venice model.
 func TestDocsSayVeniceToolsDependOnModel(t *testing.T) {
-	for _, file := range []string{"README.md", "docs/LLM_PROVIDERS.md", "docs/PROVIDER_AUDIT_MATRIX.md", "docs/CAPABILITIES.md"} {
+	for _, file := range []string{"README.md", "docs/CLI.md", "docs/TOOLS.md", "docs/LLM_PROVIDERS.md", "docs/PROVIDER_AUDIT_MATRIX.md", "docs/CAPABILITIES.md"} {
 		doc := repoFile(t, file)
 		for _, stale := range []string{"Not in chat yet", "not wired into chat yet", "chats without tools for now", "chat only for now", "does not use them yet"} {
 			if strings.Contains(doc, stale) {

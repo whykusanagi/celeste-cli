@@ -2,7 +2,7 @@
 
 The standard registry contains **49 built-in tools**. The active set depends on
 the run mode, permissions, project index, provider and available context.
-See [the tool reference](../README.md#-tool-system-49-tools) for details.
+See [the tool reference](TOOLS.md) for details.
 
 ## Work in a repository
 
