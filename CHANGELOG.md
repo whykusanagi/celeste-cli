@@ -7,15 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### 2.1.0
+## [2.1.0](https://github.com/whykusanagi/celeste-cli/compare/v2.0.0...v2.1.0) (2026-12-23)
+
+[Celeste CLI 2.1](https://github.com/whykusanagi/celeste-cli/pull/478)
+adds managed reviews, OS credential storage and cross-platform chat improvements.
 
 Read [what changed](docs/WHATS-NEW-2.1.md) and the
 [upgrade and rollback guide](docs/MIGRATING-2.1.md) before opening a 2.0 profile.
 Back up the profile first. Even `celeste config --show` can migrate stored
 credentials. To return to 2.0, restore the original backup.
 
-#### Security and upgrades
+### Security and upgrades
 
+- [#446](https://github.com/whykusanagi/celeste-cli/pull/446) tightened
+  credential output and ownership checks for spilled tool results.
+  [#447](https://github.com/whykusanagi/celeste-cli/pull/447) updated
+  vulnerable gRPC and IPLD dependencies.
 - Ordinary builds migrate recognized credentials on first configuration use.
   Use `--set-key-stdin` for provider keys and `--set-management-key` for xAI.
   File storage remains available. Private test builds require opt-in.
@@ -36,7 +43,7 @@ credentials. To return to 2.0, restore the original backup.
   Refreshed SQLite, tree-sitter and PHP parsing, Bubbles, ANSI, go-ethereum,
   provider clients and pinned CI and release actions.
 
-#### Chat and shell
+### Chat and shell
 
 - Adopted Corrupted Theme 0.4.0 while retaining reply animations. Filter
   `/menu`, pin a session with `/split`, inspect `/links` and manage the queue
@@ -62,7 +69,7 @@ credentials. To return to 2.0, restore the original backup.
   [Windows smoke automation](docs/WINDOWS-2.1-TEST.md). Reduced repeated
   layout calculations and state copying while typing.
 
-#### Code and automation
+### Code and automation
 
 - [Automatic indexing](docs/CODEGRAPH.md#automatic-indexing) skips homes
   and roots and defers costly scans. Ctrl+G accepts the offer. Esc defers it.
@@ -82,7 +89,7 @@ credentials. To return to 2.0, restore the original backup.
   and waits for cancelled connections. Fixed `/mcp` toggles and preserved
   other clients’ shared settings.
 
-#### Models and context
+### Models and context
 
 - `/limits` and `config --limits` report model capabilities and their sources.
   Refresh with `/limits refresh`. Model changes stay in the active profile.
