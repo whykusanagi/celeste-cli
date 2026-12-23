@@ -11,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/pathutil"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/privfs"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/realroot"
 )
@@ -146,7 +147,7 @@ func NewSessionIndexer(ctx context.Context, workspace string) (*Indexer, error) 
 
 func newSessionIndexer(ctx context.Context, workspace string, budget time.Duration) (*Indexer, error) {
 	real := resolveWorkspace(workspace)
-	info, err := os.Stat(real)
+	info, err := pathutil.StatIdentity(real)
 	if err != nil {
 		return nil, err
 	}

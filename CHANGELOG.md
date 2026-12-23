@@ -46,6 +46,8 @@ credentials. To return to 2.0, restore the original backup.
   JPEG screenshots by clipboard, path or file picker. F7 previews staged
   copies. Esc or F8 in the composer removes one and preserves the draft.
   Fixed held Fugu images, cancellation in empty pickers and accidental quits.
+  Windows allows 20 seconds for clipboard images. A timeout keeps the draft
+  and offers a retry or a file attachment.
 - If a profile fails to load, chat keeps the active endpoint, holds the
   routed prompt and pauses remaining queued work. Switching endpoints
   no longer logs API key fragments.
@@ -63,6 +65,8 @@ credentials. To return to 2.0, restore the original backup.
 
 - [Automatic indexing](docs/CODEGRAPH.md#automatic-indexing) skips homes
   and roots and defers costly scans. Ctrl+G accepts the offer. Esc defers it.
+  If the project directory is replaced while indexing is deferred, Celeste
+  asks you to restart before opening the index, including on Windows.
   Workspace status includes source changes. Index updates commit per file.
   Improved search ranking, caller traversal, Python method resolution,
   graph navigation and spill cleanup.

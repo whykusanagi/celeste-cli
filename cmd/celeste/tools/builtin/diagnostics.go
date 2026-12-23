@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/grimoire"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/pathutil"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/proctree"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/sandbox"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
@@ -53,7 +54,7 @@ func configuredDiagnostics(ws string, policy *sandbox.Policy) *diagnostics {
 		return nil
 	}
 	d.Workspace = dir
-	d.pinned, err = os.Stat(dir)
+	d.pinned, err = pathutil.StatIdentity(dir)
 	if err != nil {
 		return nil
 	}

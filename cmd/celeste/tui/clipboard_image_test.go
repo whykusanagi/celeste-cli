@@ -33,6 +33,25 @@ func TestClipboardImageRequest(t *testing.T) {
 	require.Empty(t, c.turns)
 }
 
+func TestClipboardImageTimeout(t *testing.T) {
+	require.Equal(t, 20*time.Second, clipboardImageTimeout("windows"))
+	require.Equal(t, 5*time.Second, clipboardImageTimeout("darwin"))
+	require.Equal(t, 5*time.Second, clipboardImageTimeout("linux"))
+
+	// An already expired context prevents the real clipboard command
+	// from starting, even on a machine with a graphical session.
+	req, read := clipboardAttachmentWithTimeout("model", 0)
+	result := read()
+	require.ErrorIs(t, result.err, errClipboardTimeout)
+	require.Empty(t, result.image.Data)
+	app := checkApp()
+	app.imageRead = req
+	app = app.loadedImage(result)
+	require.Nil(t, app.imageRead)
+	require.Empty(t, app.images)
+	require.Equal(t, "unsent draft", app.input.Value())
+}
+
 func TestMacPrivatePasteboard(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("AppKit")
@@ -83,7 +102,7 @@ func TestWindowsClipboardEncoder(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows PowerShell")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), clipboardImageTimeout(runtime.GOOS))
 	defer cancel()
 	cmd := imageClipboardCommand(ctx)
 	require.NotNil(t, cmd)
@@ -93,6 +112,7 @@ func TestWindowsClipboardEncoder(t *testing.T) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	im, err := readClipboardImage(cmd)
+	require.NoError(t, ctx.Err(), "PowerShell STA encoder deadline: %s", stderr.String())
 	require.NoError(t, err, stderr.String())
 	require.Equal(t, 32, im.Width)
 	require.Equal(t, 16, im.Height)

@@ -2,6 +2,7 @@ package codegraph
 
 import (
 	"context"
+	"go/build"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -587,17 +588,25 @@ func TestGoTypes_ThisRepository(t *testing.T) {
 	// implementation's Execute is the target of an implements edge.
 	has("(*"+mod+"tools/builtin.CodeGraphTool).Execute", "("+mod+"tools.Tool).Execute", EdgeImplements)
 
-	// Nearly all of cmd/celeste must type-check: only files excluded by
-	// build constraints (windows, cgo, integration tags) fall back.
-	approx := 0
+	// The loader analyzes a pure-Go build even when the test binary uses
+	// CGo. Platform-specific and tagged files vary by host, so check each
+	// source against the build constraints instead of a fixed percentage.
+	bctx := build.Default
+	bctx.CgoEnabled = false
 	byFile := map[string]string{}
 	for _, f := range res.files {
 		byFile[filepath.ToSlash(f.rel)] = f.resolution
-		if f.resolution == GoResolutionApproximate {
-			approx++
-		}
 	}
-	assert.Less(t, approx, len(res.files)/20, "too many files fell back to the AST heuristic")
+	for _, rel := range files {
+		dir, name := filepath.Split(filepath.Join(root, filepath.FromSlash(rel)))
+		included, err := bctx.MatchFile(dir, name)
+		require.NoError(t, err)
+		want := GoResolutionTyped
+		if !included {
+			want = GoResolutionApproximate
+		}
+		assert.Equal(t, want, byFile[rel], "%s", rel)
+	}
 	// llm's in-package tests import packages whose own tests import llm;
 	// checking test files with the importable package made that a cycle.
 	assert.Equal(t, GoResolutionTyped, byFile["cmd/celeste/llm/client.go"])

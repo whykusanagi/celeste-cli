@@ -11,6 +11,7 @@ import (
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/hooks"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/pathutil"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/sandbox"
 )
 
@@ -91,7 +92,7 @@ func (e *Env) commandPolicy(user *config.Sandbox, inspect bool) sandbox.Policy {
 	}
 	p.Workspace = sandbox.Resolve(e.Workspace)
 	if p.Enabled {
-		p.Root, _ = os.Stat(p.Workspace)
+		p.Root, _ = pathutil.StatIdentity(p.Workspace)
 		if p.Root == nil || !p.Root.IsDir() {
 			// A later path with the same name must never receive this policy.
 			p.Required = true

@@ -42,7 +42,7 @@ func scopedEdgeKeys(t *testing.T, idx *Indexer, file string) map[string]bool {
 	rows, err := idx.store.db.Query(`
 		SELECT COALESCE(s.scope, ''), s.name, COALESCE(d.scope, ''), d.name
 		FROM edges e JOIN symbols s ON s.id = e.source_id JOIN symbols d ON d.id = e.target_id
-		WHERE s.file = ?`, file)
+		WHERE s.file = ?`, filepath.FromSlash(file))
 	require.NoError(t, err)
 	defer rows.Close()
 	out := map[string]bool{}

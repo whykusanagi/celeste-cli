@@ -85,7 +85,19 @@ func imageClipboardCommand(ctx context.Context) *exec.Cmd {
 	return nil
 }
 
-var errClipboardImage = errors.New("cannot read screenshot · copy an image or use /attach <path>")
+var (
+	errClipboardImage   = errors.New("cannot read screenshot · copy an image or use /attach <path>")
+	errClipboardTimeout = errors.New("clipboard timed out · retry or use /attach <path>")
+)
+
+func clipboardImageTimeout(host string) time.Duration {
+	// A cold Windows PowerShell startup can exceed ten seconds before
+	// WinForms loads. The read is asynchronous and Esc still cancels it.
+	if host == "windows" {
+		return 20 * time.Second
+	}
+	return 5 * time.Second
+}
 
 func readClipboardImage(cmd *exec.Cmd) (UserImage, error) {
 	if cmd == nil {
@@ -108,11 +120,18 @@ func readClipboardImage(cmd *exec.Cmd) (UserImage, error) {
 }
 
 func clipboardAttachment(target string) (*imageRead, func() imageLoaded) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return clipboardAttachmentWithTimeout(target, clipboardImageTimeout(runtime.GOOS))
+}
+
+func clipboardAttachmentWithTimeout(target string, timeout time.Duration) (*imageRead, func() imageLoaded) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	req := &imageRead{target: target, cancel: cancel}
 	return req, func() imageLoaded {
 		defer cancel()
 		im, err := readClipboardImage(imageClipboardCommand(ctx))
+		if err != nil && ctx.Err() == context.DeadlineExceeded {
+			err = errClipboardTimeout
+		}
 		return imageLoaded{req, im, err}
 	}
 }

@@ -121,3 +121,38 @@ func TestWithinDoesNotResolveSymlinks(t *testing.T) {
 		t.Error("a path through a symlink in dir is lexically inside dir")
 	}
 }
+
+func TestStatIdentitySurvivesReplacementBeforeFirstComparison(t *testing.T) {
+	for _, kind := range []string{"directory", "file"} {
+		t.Run(kind, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "current")
+			create := func() {
+				t.Helper()
+				if kind == "directory" {
+					if err := os.Mkdir(path, 0700); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(path, []byte("same content"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			create()
+			first, err := StatIdentity(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path, path+".old"); err != nil {
+				t.Fatal(err)
+			}
+			create()
+			current, err := os.Stat(path)
+			if err != nil || os.SameFile(first, current) {
+				t.Fatalf("replacement must have a different identity: %v", err)
+			}
+			moved, err := os.Stat(path + ".old")
+			if err != nil || !os.SameFile(first, moved) {
+				t.Fatalf("original identity was lost: %v", err)
+			}
+		})
+	}
+}

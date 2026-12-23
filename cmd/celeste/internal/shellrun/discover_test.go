@@ -87,14 +87,24 @@ func TestShellWindowsNoGit(t *testing.T) {
 	if err := os.Mkdir(ws, 0700); err != nil {
 		t.Fatal(err)
 	}
+	want, err := os.Stat(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"auto", "powershell"} {
 		s := Discover(ws, "", name)
 		if !s.Ready() || !s.PowerShell() {
 			t.Fatal(s)
 		}
 		r := Run(context.Background(), Options{Dir: ws, Shell: s, Command: "[Console]::Write((Get-Location).Path); exit 4"})
-		if r.ExitCode != 4 || r.Err != nil || r.TimedOut || r.Truncated || !strings.EqualFold(r.Output, ws) {
+		if r.ExitCode != 4 || r.Err != nil || r.TimedOut || r.Truncated {
 			t.Fatalf("%+v", r)
+		}
+		// Get-Location expands 8.3 aliases in TEMP (e.g. RUNNER~1). Require
+		// the same directory and exact Unicode leaf, even with a long prefix.
+		got, err := os.Stat(r.Output)
+		if err != nil || !os.SameFile(want, got) || filepath.Base(r.Output) != filepath.Base(ws) {
+			t.Fatalf("%s returned %q, want directory %q: %v", s.Dialect, r.Output, ws, err)
 		}
 		if name == "powershell" || s.Dialect == "pwsh" {
 			checkPowerShellOutput(t, s, ws)

@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/pathutil"
 )
 
 // Selection pins a single interpreter. Only the public description may
@@ -222,7 +224,7 @@ func discover(ctx context.Context, workspace, configured, override string, timeo
 					continue
 				}
 			}
-			fi, err := os.Stat(path)
+			fi, err := pathutil.StatIdentity(path)
 			if err != nil || !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && (fi.Mode()&0111 == 0 || fi.Mode()&0002 != 0)) {
 				continue
 			}

@@ -59,3 +59,19 @@ func absClean(p string) string {
 	}
 	return filepath.Clean(p)
 }
+
+// StatIdentity captures a file or directory identity for a later os.SameFile
+// check. On Windows os.Stat may defer looking up the file ID until the first
+// comparison, when the path might already name a replacement. Stat the open
+// handle instead, and release it immediately so it never prevents a rename.
+func StatIdentity(path string) (os.FileInfo, error) {
+	if runtime.GOOS != "windows" {
+		return os.Stat(path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
