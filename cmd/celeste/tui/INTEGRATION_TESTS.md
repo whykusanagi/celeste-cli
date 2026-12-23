@@ -10,7 +10,7 @@ Integration tests are tagged with `// +build integration` and are **not run by d
 
 1. **xAI Management API Key** must be configured:
    ```bash
-   celeste config --set-management-key xai-YOUR-KEY
+   celeste config --set-management-key   # paste the key at the prompt
    # OR
    export XAI_MANAGEMENT_API_KEY=xai-YOUR-KEY
    ```
@@ -105,7 +105,7 @@ Tests will be skipped if:
 
 **"xAI Management API key not configured"**
 ```bash
-celeste config --set-management-key xai-YOUR-KEY
+celeste config --set-management-key   # paste the key at the prompt
 ```
 
 **"Need at least 2 collections to test navigation"**

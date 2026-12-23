@@ -3,6 +3,7 @@ package tui
 import (
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/glamour/ansi"
@@ -13,19 +14,20 @@ import (
 func corruptedStyleConfig() ansi.StyleConfig {
 	s := styles.DarkStyleConfig
 
-	purple := "#8b5cf6"
-	pink := "#d94f90"
-	cyan := "#00d4ff"
-	muted := "#7a7085"
-	text := "#f5f1f8"
+	purple := string(ColorPurple)
+	pink := string(ColorAccent)
+	cyan := string(ColorCyan)
+	muted := string(ColorTextMuted)
+	text := string(ColorText)
 
-	// Headings
+	// The theme supplies hierarchy through weight and color. Glamour’s
+	// default heading prefixes otherwise leave literal hashes in replies.
+	for _, h := range []*ansi.StyleBlock{&s.H1, &s.H2, &s.H3, &s.H4, &s.H5, &s.H6} {
+		h.Prefix, h.Suffix = "", ""
+		h.Color, h.Bold = stringPtr(purple), boolPtr(true)
+	}
+	s.H1.BackgroundColor = nil
 	s.H1.Color = stringPtr(pink)
-	s.H1.Bold = boolPtr(true)
-	s.H2.Color = stringPtr(purple)
-	s.H2.Bold = boolPtr(true)
-	s.H3.Color = stringPtr(purple)
-	s.H3.Bold = boolPtr(true)
 
 	// Inline code
 	s.Code.Color = stringPtr(cyan)
@@ -66,9 +68,11 @@ func corruptedStyleConfig() ansi.StyleConfig {
 
 // cachedRenderer is a package-level renderer to avoid re-creating per message.
 var cachedRenderer *glamour.TermRenderer
+var rendererWidth int
+var rendererMu sync.Mutex
 
 func getRenderer(width int) *glamour.TermRenderer {
-	if cachedRenderer != nil {
+	if cachedRenderer != nil && rendererWidth == width {
 		return cachedRenderer
 	}
 	r, err := glamour.NewTermRenderer(
@@ -79,6 +83,7 @@ func getRenderer(width int) *glamour.TermRenderer {
 		return nil
 	}
 	cachedRenderer = r
+	rendererWidth = width
 	return r
 }
 
@@ -90,10 +95,12 @@ func renderMarkdown(content string, width int) string {
 	}
 
 	// Don't render very short or non-markdown content
-	if len(content) < 10 || !looksLikeMarkdown(content) {
+	if !looksLikeMarkdown(content) {
 		return content
 	}
 
+	rendererMu.Lock()
+	defer rendererMu.Unlock()
 	r := getRenderer(width - 4)
 	if r == nil {
 		return content
@@ -114,7 +121,10 @@ func renderMarkdown(content string, width int) string {
 // markdown sent plain text through glamour, which reflowed it and dropped the
 // placeholders as HTML (#315).
 func looksLikeMarkdown(s string) bool {
-	for _, ind := range []string{"```", "**", "##"} {
+	if strings.Contains(s, "](") && strings.Contains(s, "[") {
+		return true
+	}
+	for _, ind := range []string{"```", "**"} {
 		if strings.Contains(s, ind) {
 			return true
 		}
@@ -123,6 +133,9 @@ func looksLikeMarkdown(s string) bool {
 		t := strings.TrimLeft(line, " ")
 		if len(line)-len(t) > 3 {
 			continue // indented four or more: not a quote or table row
+		}
+		if n := len(t) - len(strings.TrimLeft(t, "#")); n > 0 && n <= 6 && len(t) > n && t[n] == ' ' {
+			return true
 		}
 		if strings.HasPrefix(t, ">") || strings.HasPrefix(t, "| ") || strings.HasPrefix(t, "|-") {
 			return true

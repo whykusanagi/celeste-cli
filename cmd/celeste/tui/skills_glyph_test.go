@@ -35,8 +35,8 @@ func TestSkillsStatusRowKeepsGlyphWhenNameFillsRow(t *testing.T) {
 func TestSkillsStatusRowShortNameUnchanged(t *testing.T) {
 	s := NewSkillsModel()
 	s.width = 80
-	assert.Equal(t, " ⚙ read_file ✓", strings.TrimRight(ansi.Strip(s.SetCompleted("read_file").collapsedView()), " "))
-	assert.Equal(t, " ⚙ read_file ✗ no such file", strings.TrimRight(ansi.Strip(s.SetError("read_file", errors.New("no such file")).collapsedView()), " "))
+	assert.Equal(t, " tool read_file ✓", strings.TrimRight(ansi.Strip(s.SetCompleted("read_file").collapsedView()), " "))
+	assert.Equal(t, " tool read_file ✗ no such file", strings.TrimRight(ansi.Strip(s.SetError("read_file", errors.New("no such file")).collapsedView()), " "))
 }
 
 // The whole chat at 80x24 with a failed long-named tool call: the status
@@ -65,7 +65,7 @@ func TestSkillsStatusRowSnapshot80x24(t *testing.T) {
 			found := false
 			for i, l := range lines {
 				assert.LessOrEqual(t, ansi.StringWidth(l), 80, "row %d %q", i, l)
-				if strings.Contains(l, "⚙ mcp__") {
+				if strings.Contains(l, "tool mcp__") {
 					found = true
 					assert.Contains(t, l, tc.glyph, "status row %q", l)
 				}

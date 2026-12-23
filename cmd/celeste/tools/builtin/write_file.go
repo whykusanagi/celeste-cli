@@ -14,9 +14,10 @@ import (
 // WriteFileTool writes text files to the workspace.
 type WriteFileTool struct {
 	BaseTool
-	workspace string
-	tracker   *checkpoints.FileTracker
-	snapMgr   *checkpoints.SnapshotManager
+	workspace   string
+	diagnostics *diagnostics
+	tracker     *checkpoints.FileTracker
+	snapMgr     *checkpoints.SnapshotManager
 }
 
 // NewWriteFileTool creates a WriteFileTool bound to the given workspace directory.
@@ -101,6 +102,11 @@ func (t *WriteFileTool) Execute(ctx context.Context, input map[string]any, progr
 	if msg := checkRead(t.tracker, targetPath, path); msg != "" {
 		return tools.ToolResult{Error: true, Content: msg}, nil
 	}
+	// Refuse a hard-linked file before checkpointing it; the open below and
+	// atomicWrite check again in case a link appears in between.
+	if fi, err := os.Lstat(realPath); err == nil && hardLinked(realPath, fi) {
+		return tools.ToolResult{Error: true, Content: hardLinkError(realPath).Error()}, nil
+	}
 
 	// Undo created directories (and a partial new file) on every return
 	// below unless the write fully succeeded and verify passed (fix round 6).
@@ -156,6 +162,13 @@ func (t *WriteFileTool) Execute(ctx context.Context, input map[string]any, progr
 		if err != nil {
 			return fail(err.Error())
 		}
+		if fi, err := f.Stat(); err != nil || hardLinked(realPath, fi) {
+			f.Close()
+			if err == nil {
+				err = hardLinkError(realPath)
+			}
+			return fail(err.Error())
+		}
 		n, err := f.WriteString(content)
 		closeErr := f.Close()
 		if err != nil {
@@ -197,6 +210,7 @@ func (t *WriteFileTool) Execute(ctx context.Context, input map[string]any, progr
 		result["decoded_escapes"] = true
 	}
 
+	t.diagnostics.after(ctx, result, realPath)
 	return tools.ToolResult{
 		Content:  formatResult(result),
 		Metadata: result,

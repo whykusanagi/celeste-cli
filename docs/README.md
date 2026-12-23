@@ -1,6 +1,13 @@
 # Celeste CLI Docs
 
-Core docs for the Go CLI agent. Upgrading from 1.x: [MIGRATING-2.0.md](../MIGRATING-2.0.md). Verifying a release: [VERIFY.md](../VERIFY.md).
+## Start with 2.1.0
+
+- [What changed](WHATS-NEW-2.1.md) and [how to upgrade from 2.0](MIGRATING-2.1.md).
+  Coming from 1.x? Read [the 2.0 migration notes](../MIGRATING-2.0.md) first.
+- [Keyboard shortcuts](../README.md#keyboard-shortcuts), [model limits](LLM_PROVIDERS.md#model-discovery) and [code graph](CODEGRAPH.md).
+- [Managed runs](MANAGED-RUNS.md), [editor integration](ACP.md) and [diagnostics after edits](DIAGNOSTICS.md).
+- [Commands and skills](COMMANDS.md), [project memory](MEMORY.md) and [optional lore](LORE.md).
+- [Verify a download](../VERIFY.md), [local test builds](TEST-BUILDS.md), [Windows testing](WINDOWS-2.1-TEST.md) and [edit evaluation](EDIT-EVALUATION.md).
 
 ## Main
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design.
@@ -22,6 +29,6 @@ Core docs for the Go CLI agent. Upgrading from 1.x: [MIGRATING-2.0.md](../MIGRAT
 - [ALCHEMY_SETUP.md](ALCHEMY_SETUP.md) | [IPFS_SETUP.md](IPFS_SETUP.md) | [VERTEX_AI_SETUP.md](VERTEX_AI_SETUP.md)
 
 ## More
-ROADMAP.md | CONTRIBUTING.md
+[Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Changelog](../CHANGELOG.md)
 
 **Built with [Celeste CLI](https://github.com/whykusanagi/celeste-cli)**

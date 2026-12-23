@@ -497,7 +497,12 @@ func TestGoTypes_CancelledUpgradeKeepsOtherLanguages(t *testing.T) {
 	requireEdges(t, before, "caller -calls-> callee", fx+"b.UseT -calls-> ("+fx+"a.T).Update")
 
 	require.NoError(t, idx.store.SetMeta(metaGraphVersion, []byte("1")))
-	err := idx.UpdateWithContext(&failAfterCtx{Context: context.Background(), n: 1})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	testHookRecoveryParse = func(string) { cancel() }
+	t.Cleanup(func() { testHookRecoveryParse = nil })
+	err := idx.UpdateWithContext(ctx)
+	testHookRecoveryParse = nil
 	require.ErrorIs(t, err, context.Canceled)
 
 	requireEdges(t, edgeKeys(t, idx), "caller -calls-> callee")

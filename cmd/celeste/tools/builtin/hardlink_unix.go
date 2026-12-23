@@ -7,8 +7,8 @@ import (
 	"syscall"
 )
 
-// hardLinked reports a regular file with more than one name. A rename
-// would split it from its other names, so atomicWrite rewrites it in place.
+// hardLinked reports a regular file with more than one name. Its other
+// names may be outside the workspace, so the file tools refuse it.
 func hardLinked(_ string, fi os.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return ok && fi.Mode().IsRegular() && st.Nlink > 1

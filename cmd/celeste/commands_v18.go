@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
+	"golang.org/x/term"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/checkpoints"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/codegraph"
@@ -38,6 +42,9 @@ func runCostsCommand(args []string) {
 func runMemoriesCommand(args []string) {
 	cwd, _ := os.Getwd()
 	store := memories.NewStore(cwd)
+	if err := store.Migrate(); err != nil {
+		fmt.Fprintln(os.Stderr, "Memory migration incomplete:", termsafe.Line(err.Error()))
+	}
 	mems, err := store.List()
 	if err != nil || len(mems) == 0 {
 		fmt.Println("No memories found for this project.")
@@ -64,8 +71,11 @@ func runRememberCommand(args []string) {
 	text := strings.Join(args, " ")
 	cwd, _ := os.Getwd()
 	store := memories.NewStore(cwd)
+	if err := store.Migrate(); err != nil {
+		fmt.Fprintln(os.Stderr, "Memory migration incomplete:", termsafe.Line(err.Error()))
+	}
 	slug := generateMemorySlug(text)
-	mem := memories.NewMemory(slug, text, "feedback", "", text)
+	mem := memories.NewMemory(slug, text, "feedback", cwd, text)
 	_ = mem.Created // already set by NewMemory
 	if err := store.Save(mem); err != nil {
 		fmt.Fprintf(os.Stderr, "Error saving memory: %v\n", err)
@@ -81,6 +91,9 @@ func runForgetCommand(args []string) {
 	}
 	cwd, _ := os.Getwd()
 	store := memories.NewStore(cwd)
+	if err := store.Migrate(); err != nil {
+		fmt.Fprintln(os.Stderr, "Memory migration incomplete:", termsafe.Line(err.Error()))
+	}
 	if err := store.Delete(args[0]); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
@@ -261,7 +274,7 @@ func revertCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	check := func(e checkpoints.Entry) error {
-		if force {
+		if force || e.NotBackedUp > 0 {
 			return nil
 		}
 		if _, changed, err := checkpoints.Changed(e); err != nil || !changed {
@@ -274,12 +287,61 @@ func revertCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
+	if e.NotBackedUp > 0 {
+		fmt.Fprintf(stderr, "Error: %s was not reverted: at %d bytes it was too large to back up before change %d (session %s), so it was left as it is.\n", file, e.NotBackedUp, e.Version, sid)
+		return 1
+	}
 	if e.Backup == "" {
 		fmt.Fprintf(stdout, "Removed %s: session %s created it.\n", file, sid)
 		return 0
 	}
 	fmt.Fprintf(stdout, "Reverted %s to its state before change %d (session %s).\n", file, e.Version, sid)
 	return 0
+}
+
+func printIndexSummary(w io.Writer, idx *codegraph.Indexer) {
+	if f, ok := w.(*os.File); ok && term.IsTerminal(int(f.Fd())) && os.Getenv("NO_COLOR") == "" {
+		width, _, err := term.GetSize(int(f.Fd()))
+		if err == nil && width >= 50 {
+			fmt.Fprintln(w, tui.RenderIndexStatus(idx, width, true))
+			return
+		}
+	}
+	fmt.Fprintln(w, termsafe.Text(idx.ProjectSummary()))
+}
+
+func writeIndexStatus(w io.Writer, idx *codegraph.Indexer) error {
+	state, err := idx.State()
+	if err != nil {
+		return err
+	}
+	names := map[codegraph.IndexState]string{
+		codegraph.IndexBuilt:            "built",
+		codegraph.IndexBuilding:         "building",
+		codegraph.IndexUpdating:         "updating",
+		codegraph.IndexInterrupted:      "interrupted",
+		codegraph.IndexUpdateUnfinished: "unfinished",
+		codegraph.IndexMissing:          "missing",
+	}
+	stats, err := idx.Stats()
+	if err != nil {
+		return err
+	}
+	files, err := idx.Store().FileResolutions()
+	if err != nil {
+		return err
+	}
+	typed := 0
+	for _, r := range files {
+		if r == codegraph.GoResolutionTyped {
+			typed++
+		}
+	}
+	return json.NewEncoder(w).Encode(map[string]any{
+		"workspace": idx.WorkspaceName(), "freshness": idx.SourceStatus(context.Background()),
+		"state": names[state], "project": idx.ProjectName(), "files": stats.TotalFiles, "symbols": stats.TotalSymbols, "edges": stats.TotalEdges,
+		"go_typed": typed, "go_approximate": len(files) - typed, "languages": stats.FilesByLang, "symbol_kinds": stats.SymbolsByKind,
+	})
 }
 
 func runIndexCommand(args []string) {
@@ -295,8 +357,13 @@ func runIndexCommand(args []string) {
 			os.Exit(runIndexRebuild(cwd, os.Stdout, os.Stderr))
 
 		case "status":
-			dbPath := codegraph.DefaultIndexPath(cwd)
+			asJSON := len(args) > 1 && args[1] == "--json"
+			dbPath := codegraph.IndexPath(cwd)
 			if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+				if asJSON {
+					fmt.Println(`{"state":"missing"}`)
+					return
+				}
 				fmt.Println("No index exists for this project.")
 				fmt.Println("Run `celeste index` to create one.")
 				return
@@ -307,7 +374,22 @@ func runIndexCommand(args []string) {
 				os.Exit(1)
 			}
 			defer indexer.Close()
-			fmt.Println(indexer.ProjectSummary())
+			if asJSON {
+				if err := writeIndexStatus(os.Stdout, indexer); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				return
+			}
+			printIndexSummary(os.Stdout, indexer)
+			if freshness, err := indexer.CheckFreshness(context.Background()); err == nil {
+				fmt.Printf("Workspace %q · %s\n", indexer.WorkspaceName(), freshness)
+				if freshness.Stale() {
+					fmt.Println("Run celeste index to refresh this workspace.")
+				}
+			} else {
+				fmt.Println("Source freshness unknown.")
+			}
 			return
 
 		case "selfcheck":
@@ -340,7 +422,7 @@ func runIndexCommand(args []string) {
 	}
 	elapsed := time.Since(start)
 
-	fmt.Println(indexer.ProjectSummary())
+	printIndexSummary(os.Stdout, indexer)
 	fmt.Printf("Completed in %s\n", elapsed.Round(time.Millisecond))
 }
 
@@ -360,7 +442,7 @@ func runIndexRebuild(cwd string, stdout, stderr io.Writer) int {
 	if !removed {
 		fmt.Fprintln(stderr, "Warning: the old index files are in use by another celeste process, so the index was rebuilt in place.")
 	}
-	fmt.Fprintln(stdout, idx.ProjectSummary())
+	printIndexSummary(stdout, idx)
 	fmt.Fprintf(stdout, "Completed in %s\n", time.Since(start).Round(time.Millisecond))
 	return 0
 }

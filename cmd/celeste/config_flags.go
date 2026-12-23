@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 )
 
 // setModeError is the answer to `config --set-mode` (#144, spec §6.2).
@@ -20,6 +23,48 @@ func skipPersonaError(value string) error {
 		return nil
 	}
 	return errors.New("--skip-persona was removed in celeste 2.0: the persona is always on in chat and agent runs. See MIGRATING-2.0.md")
+}
+
+// managementKeyArgError refuses `config --set-management-key <key>` and
+// `--set-management-key=<key>`: a key on argv shows in the process list and
+// shell history (Aikido 806869630). The flag takes no value; the key comes
+// from stdin or a no-echo prompt (readManagementKey). It runs before the
+// flags are parsed, because a bool flag would stop parsing at the stray
+// value and drop it silently.
+func managementKeyArgError(args []string) error {
+	for i, a := range args {
+		if a == "--" {
+			break
+		}
+		name, value, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if !strings.HasPrefix(a, "-") || name != "set-management-key" {
+			continue
+		}
+		if hasValue {
+			if _, err := strconv.ParseBool(value); err == nil {
+				continue // --set-management-key=true is the bare flag
+			}
+		} else if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+			continue
+		}
+		return errors.New("--set-management-key no longer takes the key as an argument, where the process list and shell history would show it. " +
+			"Run `celeste config --set-management-key` and paste the key at the prompt, or pipe it: `celeste config --set-management-key < keyfile`")
+	}
+	return nil
+}
+
+// readManagementKey reads the xAI Management API key for
+// `config --set-management-key`: one line of in, which keyInput makes a
+// no-echo prompt on a terminal and a plain read from a pipe.
+func readManagementKey(in io.Reader, out io.Writer) (string, error) {
+	fmt.Fprint(out, "xAI Management API key: ")
+	line, _ := bufio.NewReader(in).ReadString('\n')
+	fmt.Fprintln(out)
+	key := strings.TrimSpace(line)
+	if key == "" {
+		return "", errors.New("no xAI Management API key given: paste it when asked, or pipe it on stdin")
+	}
+	return key, nil
 }
 
 // resolveMaxIterFlags merges --set-max-tool-iterations (newVal) and the

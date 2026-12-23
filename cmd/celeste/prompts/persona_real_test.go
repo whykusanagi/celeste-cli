@@ -1,10 +1,13 @@
 package prompts
 
 import (
+	"encoding/hex"
 	"io/fs"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts/personakey"
 )
 
 // useRealPersona opens the committed persona with the real key, which only
@@ -16,7 +19,7 @@ func useRealPersona(t *testing.T) {
 	if path == "" {
 		t.Skip("set CELESTE_PERSONA_KEY_FILE to check the real persona (make persona-check)")
 	}
-	data, err := os.ReadFile(path)
+	data, err := personakey.Read(path)
 	if err != nil {
 		t.Fatal("cannot read the persona key file") // never print the file or the error's details
 	}
@@ -24,7 +27,7 @@ func useRealPersona(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(UsePersonaSource(sub, strings.TrimSpace(string(data))))
+	t.Cleanup(UsePersonaSource(sub, hex.EncodeToString(data)))
 	if _, err := VerifyPersona(); err != nil {
 		t.Fatalf("the committed persona does not verify with this key: %v", err)
 	}
@@ -92,7 +95,7 @@ func TestRealPersonaOffLevel(t *testing.T) {
 // for lite falls to off, never to nothing.
 func TestRealPersonaGuardWindows(t *testing.T) {
 	useRealPersona(t)
-	for window, want := range map[int]Profile{8192: ProfileLite, 65536: ProfileFull, 2048: ProfileOff} {
+	for window, want := range map[int]Profile{2048: ProfileOff, 8192: ProfileLite, 16384: ProfileSpine, 32768: ProfileFull, 65536: ProfileFull} {
 		if pp, _ := selectProfile(ProfileFull, window); pp.Profile != want {
 			t.Errorf("full at %d: got %s, want %s", window, pp.Profile, want)
 		}

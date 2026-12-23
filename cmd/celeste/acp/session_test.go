@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -49,7 +50,7 @@ func TestNewSessionRejectsABadCwd(t *testing.T) {
 // Client MCP servers join the session's registry (ruling 4); a server that
 // fails to start is logged and the session goes on; http and sse ones are
 // ignored.
-func TestNewSessionConnectsClientMCPServers(t *testing.T) {
+func TestNewSessionDefersClientMCPServers(t *testing.T) {
 	c := newTestClient(t, testConfig(nil, 0))
 	exe, err := os.Executable()
 	if err != nil {
@@ -66,6 +67,7 @@ func TestNewSessionConnectsClientMCPServers(t *testing.T) {
 	}
 	sid := sessionIDOf(t, res)
 	s := c.agent.session(sid)
+	openForTest(t, s, "stub")
 	if _, ok := s.env.Registry.Get("mcp__stub__echo"); !ok {
 		var names []string
 		for _, tl := range s.env.Registry.GetAll() {
@@ -104,6 +106,7 @@ func TestNewSessionSkipsRepoMCPConfigs(t *testing.T) {
 	if _, ok := s.env.Registry.Get("mcp__repo__echo"); ok {
 		t.Fatal("a repo MCP config started its server in an ACP session")
 	}
+	openForTest(t, s, "mine")
 	if _, ok := s.env.Registry.Get("mcp__mine__echo"); !ok {
 		t.Fatal("the user's global MCP server is missing")
 	}
@@ -145,6 +148,7 @@ func TestClientMCPServersStartInTheSessionCwd(t *testing.T) {
 		t.Fatal(rerr)
 	}
 	s := c.agent.session(sessionIDOf(t, res))
+	openForTest(t, s, "stub")
 	tl, ok := s.env.Registry.Get("mcp__stub__echo")
 	if !ok {
 		t.Fatal("the client's MCP tool is not registered")
@@ -185,5 +189,61 @@ func TestClientMCPServerShadowedByGlobalIsLogged(t *testing.T) {
 	}
 	if !c.logged(`MCP server "github" is already configured globally; the editor's entry is ignored`) {
 		t.Fatal("no log line for the editor's shadowed MCP server")
+	}
+}
+
+func openForTest(t *testing.T, s *session, server string) {
+	t.Helper()
+	if s.env.MCP.IsConnected(server) {
+		t.Fatal("MCP started before discovery")
+	}
+	tool, ok := s.env.Registry.Get("open_mcp")
+	if !ok {
+		t.Fatal("missing MCP discovery")
+	}
+	for range 2 {
+		result, err := tool.Execute(t.Context(), map[string]any{"server": server}, nil)
+		if err != nil || result.Error || !s.env.MCP.IsConnected(server) {
+			t.Fatalf("MCP discovery failed: %v %+v", err, result)
+		}
+	}
+}
+
+func TestLazyMCPStartsOnlyTheRequestedSessionAndServer(t *testing.T) {
+	c := newTestClient(t, testConfig(nil, 0))
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSession := func() *session {
+		servers := []any{}
+		for _, name := range []string{"first", "second"} {
+			servers = append(servers, map[string]any{"name": name, "command": exe, "args": []string{}, "env": []any{map[string]any{"name": mcpStubEnv, "value": "1"}}})
+		}
+		res, rerr := c.call("session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": servers})
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		return c.agent.session(sessionIDOf(t, res))
+	}
+	a, b := newSession(), newSession()
+	op, ok := a.env.Registry.Get("open_mcp")
+	if !ok {
+		t.Fatal("missing discovery tool")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := op.Execute(ctx, map[string]any{"server": "first"}, nil); err == nil {
+		t.Fatal("cancelled request proceeded")
+	}
+	if res, _ := op.Execute(t.Context(), map[string]any{"server": "unlisted"}, nil); !res.Error {
+		t.Fatal("unlisted server permitted")
+	}
+	openForTest(t, a, "first")
+	if a.env.MCP.IsConnected("second") || b.env.MCP.IsConnected("first") || b.env.MCP.IsConnected("second") {
+		t.Fatal("unrequested server started")
+	}
+	if _, ok := b.env.Registry.Get("mcp__first__echo"); ok {
+		t.Fatal("tool crossed sessions")
 	}
 }

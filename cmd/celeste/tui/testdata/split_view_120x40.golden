@@ -1,4 +1,4 @@
- ✨ Celeste CLI──────────────────────────────────────────────────────────────────────────────Press Ctrl+C twice to exit
+ Celeste CLI                                                                                 Press Ctrl+C twice to exit
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────╮╭──────────────────────────────────────────────────────────╮
 │ AGENT ACTIONS                                            ││ code output                                              │
@@ -6,7 +6,7 @@
 │ ● [fugu] primary agent                                   ││ a very long line of model output that must be cut at th… │
 │ ● [fugu] turn 1/50                                       ││                                                          │
 │ ● [fugu] ↩ turn 1 with a long summary line that runs we… ││                                                          │
-│ ● ⚙ bash                                                 ││                                                          │
+│ ● tool bash                                              ││                                                          │
 │                                                          ││                                                          │
 │                                                          ││                                                          │
 │                                                          ││                                                          │
@@ -34,7 +34,7 @@
 │  [d] Deny (also Esc)                                                                                                 │
 │  [D] Always deny "bash"                                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-Orchestrator: ⚙ bash
+Orchestrator: tool bash
 ❯ Type a message or 'help'...
 ❯
 ❯

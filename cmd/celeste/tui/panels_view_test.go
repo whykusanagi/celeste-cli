@@ -37,27 +37,19 @@ func mcpPanelAt(w int) MCPPanelModel {
 	return p
 }
 
-// V8: every box row has its right border and the box is one width. The
-// keys are on the app's hint row, not a panel footer (#398 C4).
-func TestMCPPanelViewBoxedAndFits(t *testing.T) {
+// The full-screen picker owns its footer. Keep connection state and the
+// total visible even with the cursor on a disabled row.
+func TestMCPPanelFits(t *testing.T) {
 	for _, sz := range panelAuditSizes {
 		view := mcpPanelAt(sz.w).View()
 		assertFitsWidth(t, view, sz.w)
-		lines := strings.Split(stripANSI(view), "\n")
-		box := lines
-		boxW := lipgloss.Width(box[0])
-		for i, ln := range box {
-			if lipgloss.Width(ln) != boxW {
-				t.Fatalf("%dx%d: box row %d is %d cells, the top is %d:\n%s", sz.w, sz.h, i, lipgloss.Width(ln), boxW, strings.Join(lines, "\n"))
-			}
-			last := []rune(ln)[len([]rune(ln))-1]
-			if !strings.ContainsRune("│╮╯", last) {
-				t.Fatalf("%dx%d: box row %d has no right border: %q", sz.w, sz.h, i, ln)
-			}
+		rows := strings.Split(stripANSI(view), "\n")
+		if len(rows) != 14 || !strings.Contains(rows[13], "Esc back") {
+			t.Fatalf("footer offscreen:\n%s", stripANSI(view))
 		}
-		for _, want := range []string{"repo-stub", "disabled", "1 tools", "Total: 1 external tools available"} {
+		for _, want := range []string{"repo-stub", "disabled", "1 tool", "1 external tool available", "Space toggle"} {
 			if !strings.Contains(stripANSI(view), want) {
-				t.Fatalf("%dx%d: the panel lacks %q:\n%s", sz.w, sz.h, want, stripANSI(view))
+				t.Fatalf("missing %q:\n%s", want, stripANSI(view))
 			}
 		}
 	}
@@ -66,14 +58,17 @@ func TestMCPPanelViewBoxedAndFits(t *testing.T) {
 // V8: the app hint row under /mcp names Space (toggle) and not Enter,
 // which does nothing in the panel.
 func TestMCPHintsNameSpaceNotEnter(t *testing.T) {
-	h := hintsFor("chat", true)
-	if strings.Contains(h, "↵") {
+	p, _ := approvalPanel("approved")
+	p.SetSize(80, 24)
+	lines := strings.Split(stripANSI(p.View()), "\n")
+	h := lines[len(lines)-1]
+	if strings.Contains(h, "Enter") {
 		t.Fatalf("the /mcp hints list Enter, a no-op: %q", h)
 	}
-	if !strings.Contains(h, "space") {
+	if !strings.Contains(h, "Space") {
 		t.Fatalf("the /mcp hints omit Space: %q", h)
 	}
-	if lipgloss.Width(" "+h) > 80 {
+	if lipgloss.Width(h) > 80 {
 		t.Fatalf("the /mcp hints wrap at 80 columns: %q", h)
 	}
 }
@@ -332,12 +327,17 @@ func TestSessionPickerKeepsTheCurrentSession(t *testing.T) {
 	if plain := stripANSI(p.View()); !strings.Contains(plain, "current session") {
 		t.Fatalf("the picker does not say why nothing was deleted:\n%s", plain)
 	}
-	// Another session still deletes.
+	// Another session requires separate selection and confirmation.
+	humanPace(t)
 	p, _ = p.Update(tea.KeyMsg{Type: tea.KeyDown})
 	other := p.entries[p.cursor].ID
 	p, _ = p.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")})
+	if p.Deleted() != "" || p.pending != other {
+		t.Fatal("first press should only request confirmation")
+	}
+	p, _ = p.Update(runeKey('d'))
 	if p.Deleted() != other {
-		t.Fatalf("d on another session deleted %q, want %q", p.Deleted(), other)
+		t.Fatalf("confirmed d on another session deleted %q, want %q", p.Deleted(), other)
 	}
 }
 
@@ -367,7 +367,7 @@ func TestSessionPickerPageKeysMoveOnePage(t *testing.T) {
 	}
 }
 
-// The /mcp box fits a terminal narrower than 44 columns.
+// The /mcp picker fits a terminal narrower than 44 columns.
 func TestMCPPanelFitsANarrowTerminal(t *testing.T) {
 	for _, w := range []int{30, 40} {
 		assertFitsWidth(t, mcpPanelAt(w).View(), w)

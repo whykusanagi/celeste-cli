@@ -37,7 +37,7 @@ func TestStatusLineView_FullWidth(t *testing.T) {
 
 	out := m.View()
 	assert.Contains(t, out, "feat/mcp-connectivity")
-	assert.Contains(t, out, "✎3")
+	assert.Contains(t, out, "+3")
 	assert.Contains(t, out, "↑2")
 	assert.Contains(t, out, "celeste-cli")
 	assert.Contains(t, out, "fugu")
@@ -89,20 +89,23 @@ func TestSyncStatusLine_PopulatesNonGitSegments(t *testing.T) {
 	assert.Contains(t, out, "celeste-cli") // filepath.Base(workDir)
 }
 
-func TestHintsFor(t *testing.T) {
-	// Chat (default) view.
-	chat := hintsFor("chat", false)
+func TestHintsFollowFocus(t *testing.T) {
+	m := newAuditApp(t, nil, 80, 24)
+	chat := stripANSI(m.chatKeys())
 	assert.Contains(t, chat, "send")
 	assert.Contains(t, chat, "/ commands")
-
-	// A panel view.
-	skills := hintsFor("skills", false)
-	assert.Contains(t, skills, "select")
-	assert.Contains(t, skills, "esc close")
-	assert.NotContains(t, skills, "send")
-
-	// MCP panel active overrides the mode hints.
-	mcp := hintsFor("chat", true)
-	assert.Contains(t, mcp, "connect")
-	assert.Contains(t, mcp, "disconnect")
+	m.input.capture = true
+	capture := stripANSI(m.chatKeys())
+	assert.NotContains(t, capture, "send")
+	assert.Contains(t, capture, "Esc cancel")
+	skills := NewSkillsBrowserModel(nil)
+	skills.width, skills.height = 48, 16
+	s := stripANSI(skills.View())
+	assert.Contains(t, s, "select")
+	assert.Contains(t, s, "Esc back")
+	assert.NotContains(t, s, "send")
+	panel, _ := approvalPanel("approved")
+	assert.Contains(t, stripANSI(panel.View()), "C connect")
+	panel.servers[0].Connected = true
+	assert.Contains(t, stripANSI(panel.View()), "D disconnect")
 }

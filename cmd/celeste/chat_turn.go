@@ -168,6 +168,9 @@ func (a *TUIClientAdapter) newTurnLoop(req tui.TurnRequest, t *chatTurn) *loop.L
 	if a.baseConfig != nil && a.baseConfig.MaxToolIterations > 0 {
 		lim.MaxTurns = a.baseConfig.MaxToolIterations
 	}
+	if req.ChatBudget > 0 && req.ChatBudget <= tui.MaxChatBudget {
+		lim.MaxTurns = req.ChatBudget
+	}
 	lim.KeepToolMetadata = true
 	l := &loop.Loop{
 		Client:       chatLLM{client: a.client, tools: req.Tools},
@@ -206,6 +209,14 @@ func (a *TUIClientAdapter) newTurnLoop(req tui.TurnRequest, t *chatTurn) *loop.L
 			jevMode = a.baseConfig.JevPruneMode()
 		}
 		t.compactor = &chatCompactor{a: a, window: req.Window, meter: compact.NewMeter(overhead()), overhead: overhead, jev: a.jevShadow(), jevMode: jevMode}
+		// Pin overflow recovery settings on the Update goroutine.
+		// Its lazy small-model client is independent of a background
+		// /compact and subsequent profile switches.
+		if a.baseConfig != nil {
+			cfg := *a.baseConfig
+			cfg.ContextLimit = req.Window
+			t.compactor.summary = &TUIClientAdapter{baseConfig: &cfg, client: a.client, state: a.state, hooks: a.hooks}
+		}
 		l.Compact = t.compactor
 	}
 	return l
@@ -349,7 +360,11 @@ func (a *TUIClientAdapter) translate(t *chatTurn, ev loop.Event, first *bool) []
 		return []tea.Msg{tui.ToolResultMsg{ID: ev.Call.ID, Name: ev.Call.Name, Content: ev.Text, IsError: ev.IsError, Metadata: ev.Metadata}}
 	case loop.EventCompacted:
 		t.compacted = true
-		return []tea.Msg{tui.CompactedMsg{Line: ev.Text, Saved: int(t.compactor.saved.Load())}}
+		msg := t.compactor.nextNotice()
+		if msg.Summary != nil {
+			t.msgs += len(msg.Summary.Messages) - msg.Summary.Cut
+		}
+		return []tea.Msg{msg}
 	case loop.EventSteered:
 		return []tea.Msg{tui.SteeredMsg{Message: ev.Msg}}
 	case loop.EventPromptBlocked, loop.EventSteerBlocked:
@@ -440,7 +455,7 @@ func (a *TUIClientAdapter) SessionCost() tui.SessionCost {
 func (a *TUIClientAdapter) doneMsg(t *chatTurn, res loop.Result, err error) tui.TurnDoneMsg {
 	done := tui.TurnDoneMsg{Stop: string(res.StopReason), Leftover: t.loop.TakeSteers()}
 	if t.compactor != nil {
-		done.Summarize = t.compactor.over.Load()
+		done.Summarize = err == nil && t.compactor.over.Load()
 	}
 	lim := t.loop.Limits
 	switch res.StopReason {
@@ -450,13 +465,13 @@ func (a *TUIClientAdapter) doneMsg(t *chatTurn, res loop.Result, err error) tui.
 		tui.LogInfo("  Endpoint: " + t.endpoint)
 		tui.LogInfo("  Model: " + t.model)
 	case loop.StopCap:
-		done.Notice = fmt.Sprintf("⚠️ Tool loop stopped after %d turn(s). Send another message to continue.", res.Turns)
+		done.Notice = fmt.Sprintf("Warning: Tool loop stopped after %d turn(s). Chat limit reached. /continue [N] resumes unfinished work. /budget shows chat limits. Agent --max-turns is separate.", res.Turns)
 	case loop.StopIdentical:
-		done.Notice = fmt.Sprintf("⚠️ Stopped: the model made the identical tool call %d times in a row (stuck loop). Send another message (or rephrase the goal) to continue.", lim.IdenticalCalls)
+		done.Notice = fmt.Sprintf("Warning: Stopped: the model made the identical tool call %d times in a row (stuck loop). Send another message (or rephrase the goal) to continue.", lim.IdenticalCalls)
 	case loop.StopProgress:
-		done.Notice = fmt.Sprintf("⚠️ Stopped: the tools returned the same results %d turns in a row. Send another message (or rephrase the goal) to continue.", lim.NoProgressTurns)
+		done.Notice = fmt.Sprintf("Warning: Stopped: the tools returned the same results %d turns in a row. Send another message (or rephrase the goal) to continue.", lim.NoProgressTurns)
 	case loop.StopInvalidArgs:
-		done.Notice = "⚠️ Stopped: the model kept sending invalid tool arguments. Send another message to continue."
+		done.Notice = "Warning: Stopped: the model kept sending invalid tool arguments. Send another message to continue."
 	}
 	return done
 }
@@ -485,7 +500,7 @@ func (c chatLLM) GetSkills() []tui.SkillDefinition {
 // chatCompactor is the chat's loop.Compactor: before every request it
 // prunes old tool results through compactWith (jev_prune scoring
 // included), and records when pruning was not enough, so the chat writes a
-// summary when the turn ends.
+// summary when the turn ends. A provider overflow cannot wait until then.
 type chatCompactor struct {
 	a       *TUIClientAdapter
 	jev     *jev.Client // the scorer, resolved when the turn started; nil: off
@@ -495,8 +510,12 @@ type chatCompactor struct {
 	// overhead is the fixed tokens of the next request (system prompt and
 	// the tool definitions it offers); nil keeps the meter's (#360).
 	overhead func() int
-	saved    atomic.Int64 // the tokens the last prune freed, for the chat's count (read by the pump)
-	over     atomic.Bool
+	summary  *TUIClientAdapter
+	// One notice per EventCompacted, in order. A forced summary can
+	// follow a prune before the pump has observed the first event.
+	mu      sync.Mutex
+	notices []tui.CompactedMsg
+	over    atomic.Bool
 }
 
 func (c *chatCompactor) Compact(ctx context.Context, history []tui.ChatMessage, last *llm.TokenUsage, force bool) ([]tui.ChatMessage, []string, bool) {
@@ -510,14 +529,44 @@ func (c *chatCompactor) Compact(ctx context.Context, history []tui.ChatMessage, 
 	c.meter.Observe(history, prompt)
 	out := c.a.compactWith(ctx, history, c.window, c.meter.Used(history), c.meter.Unseen(history), force, c.jev, c.jevMode)
 	c.over.Store(out.StillOver)
-	if len(out.Edits) == 0 {
-		c.meter.Sending(history)
-		return history, nil, false
+	if len(out.Edits) != 0 {
+		return c.changed(tui.EditToolResults(history, out.Edits), tui.CompactedMsg{Line: out.Summary, Saved: out.SavedTokens})
 	}
-	edited := tui.EditToolResults(history, out.Edits)
-	c.saved.Store(int64(out.SavedTokens))
-	c.meter.Sending(edited)
-	return edited, []string{out.Summary}, true
+	if force && c.summary != nil && ctx.Err() == nil {
+		// The loop allows one retry. If no tools can be pruned, shrink
+		// older text now, keeping the newest request and tool pairs.
+		c.over.Store(false) // never repeat a failed summary on turn exit
+		overhead := int(c.a.overhead.Load())
+		if compact.HasHistoryToSummarize(history, c.window, overhead) {
+			c.summary.overhead.Store(int64(overhead))
+			ctx, cancel := context.WithTimeout(ctx, c.summary.SummaryTimeout())
+			defer cancel()
+			res, err := c.summary.SummarizeContext(ctx, history, "")
+			if err == nil && ctx.Err() == nil && res.TokensAfter < compact.Estimate(history) {
+				edited := append(tui.HiddenSummary(res.Messages), history[res.Cut:]...)
+				c.meter = compact.NewMeter(c.meter.Overhead)
+				return c.changed(edited, tui.CompactedMsg{Line: res.Line, Summary: &res})
+			}
+		}
+	}
+	c.meter.Sending(history)
+	return history, nil, false
+}
+
+func (c *chatCompactor) changed(history []tui.ChatMessage, msg tui.CompactedMsg) ([]tui.ChatMessage, []string, bool) {
+	c.meter.Sending(history)
+	c.mu.Lock()
+	c.notices = append(c.notices, msg)
+	c.mu.Unlock()
+	return history, []string{msg.Line}, true
+}
+
+func (c *chatCompactor) nextNotice() tui.CompactedMsg {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	msg := c.notices[0]
+	c.notices = c.notices[1:]
+	return msg
 }
 
 // chatGate is the chat's loop.Gate: the prompt installed on the registry
@@ -582,3 +631,6 @@ func (a *TUIClientAdapter) shutdown(d time.Duration) bool {
 	}
 	return a.waitRuns(d)
 }
+
+func (t *chatTurn) PendingSteers() ([]string, uint64)       { return t.loop.PendingSteers() }
+func (t *chatTurn) RemoveSteer(i int, revision uint64) bool { return t.loop.RemoveSteer(i, revision) }

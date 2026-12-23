@@ -9,6 +9,7 @@ package subagents
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/textutil"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/loop"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 )
 
 // recursionMarker is injected into subagent messages to detect and block
@@ -45,6 +47,9 @@ var elementNames = []struct {
 
 // SubagentRun tracks the state and result of a spawned subagent.
 type SubagentRun struct {
+	Handoff      *Handoff `json:"handoff,omitempty"`
+	Optional     []string `json:"optional_depends_on,omitempty"`
+	superseded   bool
 	ID           string    `json:"id"`
 	TaskID       string    `json:"task_id,omitempty"` // user-assigned ID for DAG dependencies
 	Name         string    `json:"name"`              // display name (e.g., "火 hi")
@@ -79,6 +84,10 @@ type SubagentRun struct {
 	// nil for slider.json. It replaces the slider block in the subagent's
 	// system prompt (#170).
 	sliders *config.SliderConfig
+	// untrustedInput is set (under Manager.mu) when another agent's text,
+	// a dependency result or a mailbox message, joined this run's goal: the
+	// run then asks before mutating tools instead of auto-approving them.
+	untrustedInput bool
 }
 
 // DAGEntry is a queued subagent waiting for dependencies to clear.
@@ -134,8 +143,11 @@ type Manager struct {
 	// owner supplies one (the chat's Env, UseParent, 2.0 F2e); the manager
 	// never closes it. Without one, parent is built by the first spawn and
 	// rebuilt when the configuration changes (loop.Parent).
-	envMu     sync.Mutex
-	external  loop.Nester
+	envMu    sync.Mutex
+	external loop.Nester
+	// prompt asks the user to approve a tool for a run whose goal carries
+	// another agent's output (untrustedInput); nil denies those asks.
+	prompt    tools.PromptFunc
 	parent    *loop.Parent
 	envClosed bool
 	// warnMu guards warnFn and warnClosed. warn holds it while warnFn runs,
@@ -182,6 +194,29 @@ func (m *Manager) UseParent(p loop.Nester, warn func(string)) {
 	m.warnMu.Lock()
 	m.warnFn = warn
 	m.warnMu.Unlock()
+}
+
+// gateUntrusted turns off auto-approval for a run whose goal carries
+// another agent's output: a read-only explorer that read hostile repo text
+// could otherwise steer the run's bash and writes with no approval (Aikido
+// 806869914). Its asks go to the user's prompt; with none they are denied.
+func (m *Manager) gateUntrusted(untrusted bool, opts *agent.Options) {
+	if !untrusted {
+		return
+	}
+	opts.AutoApproveTools = false
+	opts.SessionRulesOnly = true
+	m.envMu.Lock()
+	opts.PromptFunc = m.prompt
+	m.envMu.Unlock()
+}
+
+// SetPrompt sets the user's permission prompt, which a run fed another
+// agent's output uses instead of auto-approval.
+func (m *Manager) SetPrompt(fn tools.PromptFunc) {
+	m.envMu.Lock()
+	m.prompt = fn
+	m.envMu.Unlock()
 }
 
 // warn reports a setup or hook warning from the subagents, one at a time.
@@ -281,14 +316,16 @@ type TurnCallback func(turn int, maxTurns int, toolName string)
 
 // SpawnOptions holds optional parameters for Spawn.
 type SpawnOptions struct {
-	TaskID          string               // user-assigned task ID for DAG references
-	DependsOn       []string             // task IDs that must complete before this starts
-	TurnCb          TurnCallback         // nested progress callback
-	MaxTurns        int                  // 0 = default (20)
-	IsolateWorktree bool                 // run this subagent in its own git worktree (#32)
-	BackgroundAfter time.Duration        // >0: auto-transition to background if the subagent runs longer than this (#30). 0 = always foreground (unchanged).
-	Sliders         *config.SliderConfig // persona override for the subagent's voice modulation; nil = slider.json
-	Type            Type                 // subagent type (2.0 W4e); "" = untyped
+	ManagedRun, ReturnTo string
+	Optional             []string
+	TaskID               string               // user-assigned task ID for DAG references
+	DependsOn            []string             // task IDs that must complete before this starts
+	TurnCb               TurnCallback         // nested progress callback
+	MaxTurns             int                  // 0 = default (20)
+	IsolateWorktree      bool                 // run this subagent in its own git worktree (#32)
+	BackgroundAfter      time.Duration        // >0: auto-transition to background if the subagent runs longer than this (#30). 0 = always foreground (unchanged).
+	Sliders              *config.SliderConfig // persona override for the subagent's voice modulation; nil = slider.json
+	Type                 Type                 // subagent type (2.0 W4e); "" = untyped
 }
 
 // Spawn creates and runs a subagent with the given goal. It blocks until the
@@ -351,6 +388,13 @@ func (m *Manager) buildRun(goal, workspace string, opts SpawnOptions) (*Subagent
 // SpawnAsync does NOT handle DAG dependencies; use SpawnWithOptions for that.
 func (m *Manager) SpawnAsync(ctx context.Context, goal, workspace string, opts SpawnOptions) (<-chan *SubagentRun, *SubagentRun) {
 	m.mu.Lock()
+	if existing := m.runs[opts.TaskID]; opts.ManagedRun != "" || opts.ReturnTo != "" || len(opts.Optional) > 0 || existing != nil && existing.Handoff != nil {
+		m.mu.Unlock()
+		ch := make(chan *SubagentRun, 1)
+		failed := &SubagentRun{Status: "failed", Error: "managed handoffs require SpawnWithOptions"}
+		ch <- failed
+		return ch, failed
+	}
 	run, ws := m.buildRun(goal, workspace, opts)
 	m.mu.Unlock()
 
@@ -388,6 +432,21 @@ func (m *Manager) SpawnWithOptions(ctx context.Context, goal string, workspace s
 		workspace = m.workspace
 	}
 
+	if opts.ManagedRun == "" && (opts.ReturnTo != "" || len(opts.Optional) > 0) {
+		return nil, errHandoff
+	}
+	var scope *Handoff
+	if opts.ManagedRun != "" {
+		if opts.Type != TypeExplore && opts.Type != TypeReview || opts.IsolateWorktree || !taskName.MatchString(opts.TaskID) {
+			return nil, errHandoff
+		}
+		var err error
+		scope, err = readHandoff(ctx, workspace, opts.ManagedRun)
+		if err != nil {
+			return nil, err
+		}
+		scope.ReturnTo = opts.ReturnTo
+	}
 	m.mu.Lock()
 	m.counter++
 	idx := m.counter - 1
@@ -418,6 +477,11 @@ func (m *Manager) SpawnWithOptions(ctx context.Context, goal string, workspace s
 	}
 
 	if opts.TaskID != "" {
+		run.Handoff, run.Optional = scope, opts.Optional
+		if err := m.bindOwner(run); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
 		// Register by task ID so dependencies can reference it
 		m.runs[opts.TaskID] = run
 	}
@@ -426,14 +490,14 @@ func (m *Manager) SpawnWithOptions(ctx context.Context, goal string, workspace s
 	// Auto-detect dependencies from goal text.
 	// Release lock briefly so peer agents in the same batch can register,
 	// then re-acquire and scan for references to their task_ids.
-	if len(opts.DependsOn) == 0 && opts.TaskID != "" {
+	if scope == nil && len(opts.DependsOn) == 0 && opts.TaskID != "" {
 		m.mu.Unlock()
 		time.Sleep(200 * time.Millisecond) // let batch peers register
 		m.mu.Lock()
 
 		seen := make(map[string]bool)
 		for key, peer := range m.runs {
-			if peer.TaskID == "" || peer.TaskID != key || peer.TaskID == opts.TaskID {
+			if peer.Handoff != nil || peer.TaskID == "" || peer.TaskID != key || peer.TaskID == opts.TaskID {
 				continue
 			}
 			if seen[peer.TaskID] {
@@ -483,6 +547,14 @@ func (m *Manager) SpawnWithOptions(ctx context.Context, goal string, workspace s
 			// DAG waiting (visible via TUI tool progress)
 			select {
 			case completed := <-resultCh:
+				if completed.Status == "failed" {
+					if completed.Handoff != nil {
+						return completed, errHandoff
+					}
+					// A failed prerequisite must fail spawn_agent whether
+					// it finished before registration or while we waited.
+					return completed, fmt.Errorf("%s", completed.Error)
+				}
 				// DAG unblocked
 				return completed, nil
 			case <-ctx.Done():
@@ -501,6 +573,9 @@ func (m *Manager) SpawnWithOptions(ctx context.Context, goal string, workspace s
 				return run, ctx.Err()
 			}
 		}
+		// Every dependency had already completed: its results join the
+		// goal here, as runReadyEntry does for a run that waited.
+		goal = m.dependencyContext(run) + goal
 	}
 	m.mu.Unlock()
 
@@ -654,12 +729,13 @@ func (m *Manager) executeSubagent(ctx context.Context, run *SubagentRun, goal st
 	if run.Element != "" {
 		if msgs := m.mailbox.Drain(run.Element); len(msgs) > 0 {
 			var mb strings.Builder
-			mb.WriteString("[MAILBOX MESSAGES]\n")
 			for _, msg := range msgs {
 				mb.WriteString(fmt.Sprintf("from %s: %s\n", msg.From, msg.Body))
 			}
-			mb.WriteString("[END MAILBOX]\n\n")
-			goal = mb.String() + goal
+			goal = untrustedBlock("mailbox messages from other agents", mb.String()) + goal
+			m.mu.Lock()
+			run.untrustedInput = true
+			m.mu.Unlock()
 		}
 	}
 
@@ -784,6 +860,10 @@ func (m *Manager) executeSubagent(ctx context.Context, run *SubagentRun, goal st
 		return failPinned(err)
 	}
 	agentOpts := m.buildAgentOptions(execWorkspace, maxTurns, turnCb, run.sliders, run.ID, parent, run.Type)
+	m.mu.Lock()
+	untrusted := run.untrustedInput
+	m.mu.Unlock()
+	m.gateUntrusted(untrusted, &agentOpts)
 	holder := withSubmitResult(&agentOpts, run.Type)
 
 	runner, err := agent.NewRunner(m.cfg, agentOpts, &outBuf, &errBuf)
@@ -811,7 +891,13 @@ func (m *Manager) executeSubagent(ctx context.Context, run *SubagentRun, goal st
 // error executeSubagent reports (nil for a completed run). out is the
 // agent's buffered output, the result when it gave no final reply.
 func (m *Manager) finishRun(run *SubagentRun, state *agent.RunState, err error, holder *resultHolder, out string) error {
+	if err == nil && !run.Handoff.current(context.Background(), run.Workspace) {
+		err = errHandoff
+	}
 	m.mu.Lock()
+	if run.superseded {
+		err = errHandoff
+	}
 	run.EndedAt = time.Now()
 
 	// Always capture the checkpoint id so the caller can resume on failure.
@@ -880,6 +966,15 @@ func (m *Manager) finishRun(run *SubagentRun, state *agent.RunState, err error, 
 		run.Result, run.Summary = typedResult(holder, run.Result, "")
 	}
 	run.Result = capSubagentResult(run.Result)
+	if run.Handoff != nil {
+		var submitted Result
+		if holder == nil || holder.get() == nil || json.Unmarshal([]byte(run.Result), &submitted) != nil || submitted.Warning != "" || submitted.Summary == "" {
+			run.Status = "failed"
+			run.Error = "managed task requires submit_result"
+			m.mu.Unlock()
+			return errors.New("managed task requires submit_result")
+		}
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -924,6 +1019,17 @@ func incompleteRunError(state *agent.RunState) string {
 func (m *Manager) runExec(ctx context.Context, run *SubagentRun, goal, workspace string, turnCb TurnCallback, maxTurns int, isolate bool) (*SubagentRun, error) {
 	m.activeRuns.Add(1)
 	defer m.activeRuns.Done()
+	if run.Handoff != nil || len(run.DependsOn) > 0 {
+		checked, err := m.scopedGoal(run, goal, maxTurns)
+		if err != nil || !run.Handoff.current(ctx, workspace) {
+			m.mu.Lock()
+			run.Status, run.Error, run.EndedAt = "failed", errHandoff.Error(), time.Now()
+			m.mu.Unlock()
+			m.drainDAGQueue()
+			return run, errHandoff
+		}
+		goal = checked
+	}
 	result, err := m.execFn(ctx, run, goal, workspace, turnCb, maxTurns, isolate)
 	m.drainDAGQueue()
 	return result, err
@@ -933,7 +1039,7 @@ func (m *Manager) runExec(ctx context.Context, run *SubagentRun, goal, workspace
 // Must be called with m.mu held.
 func (m *Manager) failedDependency(deps []string) string {
 	for _, depID := range deps {
-		if run, ok := m.runs[depID]; ok && run.Status == "failed" {
+		if run, ok := m.runs[depID]; ok && (run.Status == "failed" || run.superseded) {
 			return depID
 		}
 	}
@@ -999,23 +1105,27 @@ func (m *Manager) drainDAGQueue() {
 	}
 }
 
+// dependencyContext frames the results of run's completed dependencies as
+// untrusted data for its goal, and marks run untrusted when there are any.
+// The caller holds m.mu.
+func (m *Manager) dependencyContext(run *SubagentRun) string {
+	var b strings.Builder
+	for _, depID := range run.DependsOn {
+		if depRun, ok := m.runs[depID]; ok && depRun.Status == "completed" {
+			b.WriteString(untrustedBlock(
+				fmt.Sprintf("the result of dependency %s (%s)", depRun.Name, depID), depRun.Result))
+			run.untrustedInput = true
+		}
+	}
+	return b.String()
+}
+
 // runReadyEntry executes a DAG entry whose dependencies have completed,
 // prefixing the goal with their results.
 func (m *Manager) runReadyEntry(e *DAGEntry) {
 	m.mu.Lock()
-	var depContext strings.Builder
-	for _, depID := range e.Run.DependsOn {
-		if depRun, ok := m.runs[depID]; ok && depRun.Status == "completed" {
-			depContext.WriteString(fmt.Sprintf("[DEPENDENCY RESULT: %s (%s)]\n%s\n[END DEPENDENCY]\n\n",
-				depRun.Name, depID, depRun.Result))
-		}
-	}
+	enrichedGoal := m.dependencyContext(e.Run) + e.Goal
 	m.mu.Unlock()
-
-	enrichedGoal := e.Goal
-	if depContext.Len() > 0 {
-		enrichedGoal = depContext.String() + enrichedGoal
-	}
 
 	result, _ := m.runExec(e.ctx, e.Run, enrichedGoal, e.Workspace, e.TurnCb, e.MaxTurns, e.IsolateWorktree)
 	m.clearCancel(e.Run)
@@ -1121,6 +1231,10 @@ func (m *Manager) Resume(ctx context.Context, checkpointID string, turnCb TurnCa
 	// restart the original run is unknown and the checkpoint ID is all
 	// there is.
 	agentID := checkpointID
+	// The checkpoint holds the run's goal, so a run fed another agent's
+	// output stays gated when resumed; one unknown after a restart is
+	// assumed to be.
+	untrusted := true
 	m.mu.Lock()
 	for _, r := range m.runs {
 		if r.CheckpointID == checkpointID && r.Workspace != "" {
@@ -1128,6 +1242,7 @@ func (m *Manager) Resume(ctx context.Context, checkpointID string, turnCb TurnCa
 			sliders = r.sliders
 			typ = r.Type
 			agentID = r.ID
+			untrusted = r.untrustedInput
 			break
 		}
 	}
@@ -1150,6 +1265,7 @@ func (m *Manager) Resume(ctx context.Context, checkpointID string, turnCb TurnCa
 		return nil, fmt.Errorf("resume: %w", err)
 	}
 	agentOpts := m.buildAgentOptions(workspace, 0, turnCb, sliders, agentID, parent, typ)
+	m.gateUntrusted(untrusted, &agentOpts)
 	holder := withSubmitResult(&agentOpts, typ)
 
 	runner, err := agent.NewRunner(m.cfg, agentOpts, &outBuf, &errBuf)
@@ -1167,6 +1283,8 @@ func (m *Manager) Resume(ctx context.Context, checkpointID string, turnCb TurnCa
 		StartedAt:    time.Now(),
 		Status:       "running",
 		Type:         typ,
+		// Kept, so resuming this run again stays gated too.
+		untrustedInput: untrusted,
 	}
 
 	// Register the resumed run so ListRuns/GetRun reflect it.
@@ -1208,6 +1326,27 @@ func (m *Manager) Resume(ctx context.Context, checkpointID string, turnCb TurnCa
 func (m *Manager) ListRuns() []*SubagentRun {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.listLocked()
+}
+
+// RunSnapshots copies display data under the same lock as status changes.
+func (m *Manager) RunSnapshots() []SubagentRun {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []SubagentRun
+	for _, r := range m.listLocked() {
+		v := *r
+		v.DependsOn = append([]string(nil), r.DependsOn...)
+		v.Optional = append([]string(nil), r.Optional...)
+		if r.superseded {
+			v.Status = "superseded"
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (m *Manager) listLocked() []*SubagentRun {
 	// A run with a task_id is registered under BOTH its id and its task_id, so
 	// dedupe by run id to avoid showing it twice in /agents (#d15ac448 follow-up).
 	seen := make(map[string]bool, len(m.runs))
@@ -1246,3 +1385,15 @@ func capSubagentResult(result string) string {
 // testHookWorkspaceRechecked, when set, runs right after a run's workspace
 // is checked again, before the subagent is built.
 var testHookWorkspaceRechecked func(workspace string)
+
+func (m *Manager) HasPending() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.runs {
+		switch r.Status {
+		case "running", "waiting", "background":
+			return true
+		}
+	}
+	return false
+}

@@ -216,8 +216,8 @@ func (s *SplitPanel) View() string {
 	left := s.renderActionFeed(leftW-4, h-2)
 	right := s.renderArtifact(rightW-4, h-2)
 	return lipgloss.JoinHorizontal(lipgloss.Top,
-		splitPane(left, leftW, h, "#8b5cf6"),
-		splitPane(right, rightW, h, "#00d4ff"),
+		splitPane(left, leftW, h, string(ColorPurple)),
+		splitPane(right, rightW, h, string(ColorCyan)),
 	)
 }
 
@@ -248,7 +248,7 @@ func fitLine(l string, width int) string {
 }
 
 func (s *SplitPanel) renderActionFeed(width, contentH int) string {
-	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#d94f90"))
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorAccent)
 	header := headerStyle.Render("AGENT ACTIONS")
 	if len(s.actions) == 0 {
 		return header + "\n(waiting...)"
@@ -278,7 +278,7 @@ func (s *SplitPanel) renderActionFeed(width, contentH int) string {
 }
 
 func (s *SplitPanel) renderArtifact(width, contentH int) string {
-	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00d4ff"))
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorCyan)
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#555"))
 
 	if s.verdict != "" {
@@ -317,13 +317,13 @@ func (s *SplitPanel) renderArtifact(width, contentH int) string {
 		l = fitLine(l, width)
 		switch {
 		case strings.HasPrefix(l, "+++") || strings.HasPrefix(l, "---"):
-			colored[i] = lipgloss.NewStyle().Foreground(lipgloss.Color("#00d4ff")).Render(l)
+			colored[i] = lipgloss.NewStyle().Foreground(ColorCyan).Render(l)
 		case strings.HasPrefix(l, "+"):
-			colored[i] = lipgloss.NewStyle().Foreground(lipgloss.Color("#22c55e")).Render(l)
+			colored[i] = lipgloss.NewStyle().Foreground(ColorSuccess).Render(l)
 		case strings.HasPrefix(l, "-"):
-			colored[i] = lipgloss.NewStyle().Foreground(lipgloss.Color("#ef4444")).Render(l)
+			colored[i] = lipgloss.NewStyle().Foreground(ColorError).Render(l)
 		case strings.HasPrefix(l, "@@"):
-			colored[i] = lipgloss.NewStyle().Foreground(lipgloss.Color("#a78bfa")).Render(l)
+			colored[i] = lipgloss.NewStyle().Foreground(ColorPurpleNeon).Render(l)
 		default:
 			colored[i] = l
 		}

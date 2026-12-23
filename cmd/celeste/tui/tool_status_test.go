@@ -49,7 +49,7 @@ func TestCtrlKLogShowsFailedCallsAsFailed(t *testing.T) {
 	}
 }
 
-// #398 T3: a failed call's ⚙ status row shows ✗, never ✓.
+// #398 T3: a failed call's tool status row shows ✗, never ✓.
 func TestSkillsRowShowsFailedCallWithCross(t *testing.T) {
 	for _, sz := range auditSizes {
 		t.Run(sz.name, func(t *testing.T) {
@@ -57,8 +57,8 @@ func TestSkillsRowShowsFailedCallWithCross(t *testing.T) {
 			m = failedToolTurn(t, m, "mcp__stub__fail", "disk full")
 			frame := auditView(m)
 			assertFrameFits(t, frame, sz.w, sz.h)
-			row := lineWith(frame, "⚙ mcp__stub__fail")
-			require.NotEmpty(t, row, "the ⚙ row is on screen:\n%s", frame)
+			row := lineWith(frame, "tool mcp__stub__fail")
+			require.NotEmpty(t, row, "the tool row is on screen:\n%s", frame)
 			assert.Contains(t, row, "✗")
 			assert.NotContains(t, row, "✓")
 			assert.Contains(t, row, "disk full")
@@ -75,8 +75,8 @@ func TestSkillsErrorRowFitsWithEllipsis(t *testing.T) {
 			m = failedToolTurn(t, m, "mcp__stub__rpcfail", long)
 			frame := auditView(m)
 			assertFrameFits(t, frame, sz.w, sz.h)
-			row := strings.TrimRight(lineWith(frame, "⚙ mcp__stub__rpcfail"), " ")
-			require.NotEmpty(t, row, "the ⚙ row is on screen:\n%s", frame)
+			row := strings.TrimRight(lineWith(frame, "tool mcp__stub__rpcfail"), " ")
+			require.NotEmpty(t, row, "the tool row is on screen:\n%s", frame)
 			assert.True(t, strings.HasSuffix(row, "…"), "row %q must end with …", row)
 			assert.LessOrEqual(t, lipgloss.Width(row), sz.w)
 		})
@@ -89,7 +89,7 @@ func resize(t *testing.T, m AppModel, w, h int) AppModel {
 	return m
 }
 
-// #398 C1: the ⚙ row of the last call does not carry over into the session
+// #398 C1: the tool row of the last call does not carry over into the session
 // /clear starts.
 func TestClearResetsSkillsRow(t *testing.T) {
 	for _, sz := range auditSizes {
@@ -100,12 +100,12 @@ func TestClearResetsSkillsRow(t *testing.T) {
 			m = resize(t, m, sz.w, sz.h)
 			m = runToolTurn(t, m)
 			m, _ = feed(t, m, TurnDoneMsg{Stop: "done"})
-			require.Contains(t, auditView(m), "⚙ tool_a ✓")
+			require.Contains(t, auditView(m), "tool tool_a ✓")
 
 			m, _ = step(t, m, SendMessageMsg{Content: "/clear"})
 			frame := auditView(m)
 			assertFrameFits(t, frame, sz.w, sz.h)
-			assert.NotContains(t, frame, "⚙ tool_a")
+			assert.NotContains(t, frame, "tool tool_a")
 			assert.Contains(t, frame, "New session created")
 		})
 	}
@@ -117,13 +117,13 @@ func TestHandoffResetsSkillsRow(t *testing.T) {
 		t.Run(sz.name, func(t *testing.T) {
 			m, ready := startTestHandoff(t, nil)
 			m = resize(t, m, sz.w, sz.h)
-			require.Contains(t, auditView(m), "⚙ tool_a ✓")
+			require.Contains(t, auditView(m), "tool tool_a ✓")
 
 			m, _ = step(t, m, ready)
 			frame := auditView(m)
 			assertFrameFits(t, frame, sz.w, sz.h)
 			assert.Contains(t, frame, "New session started")
-			assert.NotContains(t, frame, "⚙ tool_a")
+			assert.NotContains(t, frame, "tool tool_a")
 		})
 	}
 }
@@ -135,17 +135,18 @@ func TestMCPShowsOneKeyHintRow(t *testing.T) {
 		t.Run(sz.name, func(t *testing.T) {
 			m := newAuditApp(t, &fakeCompactClient{}, sz.w, sz.h)
 			m, _ = step(t, m, SendMessageMsg{Content: "/mcp"})
+			m.mcpPanel.servers = []MCPServerInfo{{Name: "local-server"}}
 			require.True(t, m.mcpPanel.Active())
 			frame := auditView(m)
 			assertFrameFits(t, frame, sz.w, sz.h)
 			assert.Contains(t, frame, "MCP Servers")
-			assert.Equal(t, 1, strings.Count(frame, "space toggle"), "key-hint rows:\n%s", frame)
-			assert.Contains(t, lineWith(frame, "space toggle"), "esc close")
+			assert.Equal(t, 1, strings.Count(frame, "Space toggle"), "key-hint rows:\n%s", frame)
+			assert.Contains(t, lineWith(frame, "Space toggle"), "Esc back")
 		})
 	}
 }
 
-// The ⚙ row of the last call does not carry over into a resumed session.
+// The tool row of the last call does not carry over into a resumed session.
 func TestSessionResumeResetsSkillsRow(t *testing.T) {
 	for _, sz := range auditSizes {
 		t.Run(sz.name, func(t *testing.T) {
@@ -159,18 +160,18 @@ func TestSessionResumeResetsSkillsRow(t *testing.T) {
 			m = resize(t, m, sz.w, sz.h)
 			m = runToolTurn(t, m)
 			m, _ = feed(t, m, TurnDoneMsg{Stop: "done"})
-			require.Contains(t, auditView(m), "⚙ tool_a ✓")
+			require.Contains(t, auditView(m), "tool tool_a ✓")
 
 			m, _ = step(t, m, SendMessageMsg{Content: "/session resume " + other.ID})
 			frame := auditView(m)
 			assertFrameFits(t, frame, sz.w, sz.h)
 			assert.Contains(t, frame, "Resumed session")
-			assert.NotContains(t, frame, "⚙ tool_a")
+			assert.NotContains(t, frame, "tool tool_a")
 		})
 	}
 }
 
-// #398 C2: the executing and completed ⚙ rows fit too: a long MCP tool name
+// #398 C2: the executing and completed tool rows fit too: a long MCP tool name
 // ends with … instead of running past the terminal.
 func TestSkillsExecutingAndCompletedRowsFit(t *testing.T) {
 	name := "mcp__" + strings.Repeat("server", 8) + "__" + strings.Repeat("tool", 10)

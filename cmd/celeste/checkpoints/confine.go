@@ -3,6 +3,7 @@ package checkpoints
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -139,13 +140,22 @@ func (f fileRef) openRead() (*os.File, error) {
 	return fh, nil
 }
 
+// errTooLarge: the file is over maxBackupBytes.
+var errTooLarge = errors.New("file too large")
+
+// readFile reads the file, at most maxBackupBytes of it: a larger one is
+// errTooLarge, never held in memory whole (Aikido 806869835).
 func (f fileRef) readFile() ([]byte, error) {
 	fh, err := f.openRead()
 	if err != nil {
 		return nil, err
 	}
 	defer fh.Close()
-	return io.ReadAll(fh)
+	data, err := io.ReadAll(io.LimitReader(fh, maxBackupBytes+1))
+	if err == nil && len(data) > maxBackupBytes {
+		return nil, errTooLarge
+	}
+	return data, err
 }
 
 // stat is the file's FileInfo; without a root, a symlink's own.

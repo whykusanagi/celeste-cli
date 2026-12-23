@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/atomicfile"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 )
 
@@ -56,7 +54,7 @@ func PlanPath(workspace string) string {
 // LoadPlan reads the workspace's approved plan. A missing file is an error
 // satisfying errors.Is(err, fs.ErrNotExist).
 func LoadPlan(workspace string) (*PlanFile, error) {
-	data, err := os.ReadFile(PlanPath(workspace))
+	data, err := readStateFile(workspace, filepath.Join(".celeste", "plan.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -226,11 +224,7 @@ func (t *SubmitPlanTool) Execute(ctx context.Context, input map[string]any, _ ch
 	}
 	plan := PlanFile{Goal: goal, Steps: steps, ApprovedAt: time.Now().UTC()}
 	data, _ := json.MarshalIndent(plan, "", "  ")
-	path := PlanPath(t.workspace)
-	err = os.MkdirAll(filepath.Dir(path), 0o755)
-	if err == nil {
-		err = atomicfile.Write(path, append(data, '\n'), 0o644)
-	}
+	err = writeStateFile(t.workspace, filepath.Join(".celeste", "plan.json"), append(data, '\n'), 0o755, 0o644)
 	if err != nil {
 		// No plan, no todo items: take back the ones just created.
 		for _, s := range steps {

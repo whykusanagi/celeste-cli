@@ -71,14 +71,10 @@ func TestCollectionsModel_Integration(t *testing.T) {
 		}
 
 		// Check for expected elements
-		expectedElements := []string{
-			"Active Collections",
-			"Available Collections",
-			"Navigate",
-			"Toggle",
-			"Back to Chat",
+		expectedElements := []string{"Collections", "Esc"}
+		if len(model.collections) > 0 {
+			expectedElements = append(expectedElements, "Status", "Space", "toggle")
 		}
-
 		for _, element := range expectedElements {
 			if !strings.Contains(view, element) {
 				t.Errorf("View missing expected element: %q", element)

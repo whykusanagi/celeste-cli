@@ -20,6 +20,10 @@ var destructiveVerbs = map[string]bool{
 // verb anywhere in the line, nested shells included), else "write". A call
 // with no readable command is rated destructive.
 func (t *BashTool) RiskLevel(input map[string]any) string {
+	// The POSIX parser cannot establish a lower risk for PowerShell.
+	if t.shell.PowerShell() {
+		return "destructive"
+	}
 	cmd, ok := input["command"].(string)
 	if !ok || strings.TrimSpace(cmd) == "" {
 		return "destructive"
@@ -51,15 +55,18 @@ var watchValueOpts = map[string]bool{"-n": true, "--interval": true, "-q": true,
 
 // destructiveCommand reports a simple command that is a destructive verb,
 // a destructive git subcommand, find/xargs, timeout or watch running one, a
-// tool's delete/destroy subcommand, rsync --delete, or a shell reading its
-// script from stdin.
+// tool's delete/destroy subcommand, rsync --delete, a shell running a
+// script it was not given with -c, or source / . of a file.
 func destructiveCommand(words []string) bool {
 	name, args := shellparse.Command(words)
 	if destructiveVerbs[name] || strings.HasPrefix(name, "mkfs") {
 		return true
 	}
 	if shellparse.Shells[name] {
-		return shellReadsStdin(args)
+		return shellRunsUnseenScript(args)
+	}
+	if name == "source" || name == "." {
+		return true // runs a script file in this shell, unseen
 	}
 	if subs := destructiveSubcommands[name]; subs != nil {
 		for _, a := range args {
@@ -177,13 +184,15 @@ func destructiveGit(args []string) bool {
 	return false
 }
 
-// shellReadsStdin reports a shell running a script nobody can see: one
-// reading it from stdin (curl … | sh, bash -s, bash < file, bash <file,
-// bash 0<file, a heredoc or here-string, or no script at all) or from a
-// process substitution (bash <(curl …)). An option's value (-o pipefail,
-// --rcfile file) is not a script, nor is an output redirect's target. A
-// shell given -c or a script file was walked already.
-func shellReadsStdin(args []string) bool {
+// shellRunsUnseenScript reports a shell running a script nobody can see:
+// one reading it from stdin (curl … | sh, bash -s, bash < file, bash
+// <file, bash 0<file, a heredoc or here-string, or no script at all), from
+// a process substitution (bash <(curl …)), or from a script file (bash
+// x.sh), whose contents are never inspected (Aikido 806869573). An
+// option's value (-o pipefail, --rcfile file) is not a script, nor is an
+// output redirect's target. Only a shell given -c runs a command line that
+// was walked already.
+func shellRunsUnseenScript(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -201,7 +210,7 @@ func shellReadsStdin(args []string) bool {
 		case shellparse.ShellValueOptions[a]:
 			i++
 		case !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+"):
-			return false // a script file
+			return true // a script file
 		case a == "-c" || !strings.HasPrefix(a, "--") && strings.Contains(a[1:], "c"):
 			return false
 		}

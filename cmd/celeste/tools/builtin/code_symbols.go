@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/codegraph"
@@ -83,21 +84,28 @@ func (t *CodeSymbolsTool) Execute(ctx context.Context, input map[string]any, pro
 	kindOrder := []codegraph.SymbolKind{
 		codegraph.SymbolInterface, codegraph.SymbolStruct, codegraph.SymbolType,
 		codegraph.SymbolFunction, codegraph.SymbolMethod, codegraph.SymbolInterfaceMethod,
-		codegraph.SymbolConst, codegraph.SymbolVar,
+		codegraph.SymbolConst, codegraph.SymbolVar, codegraph.SymbolClass, codegraph.SymbolImport,
 	}
 
 	for _, s := range syms {
 		grouped[s.Kind] = append(grouped[s.Kind], s)
 	}
 
-	for _, kind := range kindOrder {
+	// Keep any language-specific additions stable across calls.
+	var extra []codegraph.SymbolKind
+	for kind := range grouped {
+		if !slices.Contains(kindOrder, kind) {
+			extra = append(extra, kind)
+		}
+	}
+	slices.Sort(extra)
+	for _, kind := range append(kindOrder, extra...) {
 		items := grouped[kind]
 		if len(items) == 0 {
 			continue
 		}
 
-		kindLabel := strings.ToUpper(string(kind)[:1]) + strings.ReplaceAll(string(kind)[1:], "_", " ")
-		fmt.Fprintf(&b, "### %ss (%d)\n", kindLabel, len(items))
+		fmt.Fprintf(&b, "### %s (%d)\n", symbolGroupLabel(kind), len(items))
 		for _, s := range items {
 			if s.Signature != "" {
 				fmt.Fprintf(&b, "  L%-4d %s\n", s.Line, s.Signature)
@@ -108,23 +116,16 @@ func (t *CodeSymbolsTool) Execute(ctx context.Context, input map[string]any, pro
 		b.WriteString("\n")
 	}
 
-	// Show any remaining kinds not in kindOrder
-	for kind, items := range grouped {
-		found := false
-		for _, k := range kindOrder {
-			if k == kind {
-				found = true
-				break
-			}
-		}
-		if !found && len(items) > 0 {
-			fmt.Fprintf(&b, "### %ss (%d)\n", string(kind), len(items))
-			for _, s := range items {
-				fmt.Fprintf(&b, "  L%-4d %s\n", s.Line, s.Name)
-			}
-			b.WriteString("\n")
-		}
-	}
-
 	return tools.ToolResult{Content: b.String()}, nil
+}
+
+func symbolGroupLabel(kind codegraph.SymbolKind) string {
+	if kind == "" {
+		return "Symbols"
+	}
+	if kind == codegraph.SymbolClass {
+		return "Classes"
+	}
+	label := strings.ReplaceAll(string(kind), "_", " ")
+	return strings.ToUpper(label[:1]) + label[1:] + "s"
 }

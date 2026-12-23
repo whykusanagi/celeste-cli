@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"sync"
 
 	"github.com/sashabaranov/go-openai"
@@ -21,6 +22,7 @@ const openAIDefaultBaseURL = "https://api.openai.com/v1"
 // (store=false; previous_response_id is never used).
 type ResponsesBackend struct {
 	client         *openai.Client
+	httpClient     *http.Client
 	config         *Config
 	baseURL        string     // effective: Config.BaseURL, or openAIDefaultBaseURL
 	mu             sync.Mutex // guards systemPrompt and thinkingConfig
@@ -36,8 +38,13 @@ func NewResponsesBackend(config *Config) *ResponsesBackend {
 	}
 	cc := openai.DefaultConfig(config.APIKey)
 	cc.BaseURL = base
-	cc.HTTPClient = newHTTPClient()
-	return &ResponsesBackend{client: openai.NewClientWithConfig(cc), config: config, baseURL: base}
+	httpClient := newHTTPClient()
+	// Never forward an opt-in profile's encrypted history to a redirect target.
+	if config.NativeCompaction {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	cc.HTTPClient = httpClient
+	return &ResponsesBackend{httpClient: httpClient, client: openai.NewClientWithConfig(cc), config: config, baseURL: base}
 }
 
 func (b *ResponsesBackend) SetSystemPrompt(prompt string) {
@@ -72,16 +79,17 @@ func (b *ResponsesBackend) providerKey() string {
 // whether any message was sent as its recorded items.
 func (b *ResponsesBackend) request(messages []tui.ChatMessage, tools []tui.SkillDefinition) (openai.CreateResponseRequest, bool) {
 	prompt, thinking := b.settings()
-	input, replayed := responsesInput(messages, b.providerKey(), openAIImageLimits(b.baseURL))
+	input, replayed := responsesInputScoped(messages, b.providerKey(), openAIImageLimits(b.baseURL), b)
 	if input == nil {
 		input = []json.RawMessage{}
 	}
 	store := false
 	req := openai.CreateResponseRequest{
-		Model:        b.config.Model,
-		Input:        input,
-		Instructions: prompt,
-		Store:        &store,
+		MaxOutputTokens: outputLimit(b.config, 0),
+		Model:           b.config.Model,
+		Input:           input,
+		Instructions:    prompt,
+		Store:           &store,
 	}
 	// store=false keeps nothing server side, so a reasoning model's items
 	// must come back encrypted to be replayed (ruling 2). Only reasoning
@@ -111,7 +119,7 @@ func (b *ResponsesBackend) turn(ctx context.Context, messages []tui.ChatMessage,
 	req, replayed := b.request(messages, tools)
 	stream, err := b.client.CreateResponseStream(ctx, req)
 	if err != nil && replayed && isBlocksRejection(err) {
-		tui.LogInfo("openai responses: the endpoint refused replayed items, resending without them: " + err.Error())
+		tui.LogInfo("openai responses: the endpoint refused replayed items, resending without them")
 		req, _ = b.request(tui.StripProviderBlocks(messages), tools)
 		stream, err = b.client.CreateResponseStream(ctx, req)
 		rejected = true

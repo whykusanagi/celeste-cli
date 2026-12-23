@@ -1,10 +1,6 @@
 package tui
 
-import (
-	"fmt"
-
-	tea "github.com/charmbracelet/bubbletea"
-)
+import tea "github.com/charmbracelet/bubbletea"
 
 // safeState is the chat as /nsfw found it: the client's endpoint snapshot
 // and the chat's own view of it, so /safe can put both back exactly (N1).
@@ -21,12 +17,13 @@ type safeState struct {
 // leaves) or off (/safe: restore that endpoint, its key and model). Before
 // N1, /safe rebuilt the endpoint from the Venice profile it was leaving, so
 // the chat kept Venice's URL and model, and /set-model then failed.
-func (m AppModel) setNSFWMode(on bool) (AppModel, tea.Cmd) {
+func (m AppModel) setNSFWMode(on bool) (AppModel, tea.Cmd, error) {
+	before := m
 	was := m.nsfwMode
 	if !on && !was {
 		// /safe outside NSFW mode has nothing to undo; switching back by
 		// name here would leave an endpoint chosen since (/endpoint).
-		return m, nil
+		return m, nil, nil
 	}
 	m.nsfwMode = on
 	m.header = m.header.SetNSFWMode(on)
@@ -51,13 +48,13 @@ func (m AppModel) setNSFWMode(on bool) (AppModel, tea.Cmd) {
 		m.header = m.header.SetEndpoint(m.endpoint)
 		if switcher, ok := m.llmClient.(EndpointSwitcher); ok {
 			if err := switcher.SwitchEndpoint(m.endpoint); err != nil {
-				m.status = m.status.SetText(fmt.Sprintf("Error switching to Venice: %v", err))
+				return before, nil, err
 			}
 		}
 		m.modelPinned = false // a --force pin belongs to the old endpoint
 		m, cmd = m.adoptActiveModel()
 		m.persistSession()
-		return m, cmd
+		return m, cmd, nil
 	}
 
 	if was && m.safe != nil {
@@ -66,16 +63,15 @@ func (m AppModel) setNSFWMode(on bool) (AppModel, tea.Cmd) {
 		snap, _ := m.llmClient.(EndpointSnapshotter)
 		if snap != nil {
 			if err := snap.RestoreEndpoint(saved.snapshot); err != nil {
-				LogInfo(fmt.Sprintf("Error restoring the safe endpoint: %v", err))
-			} else {
-				m.endpoint, m.provider = saved.endpoint, saved.provider
-				m.model, m.modelPinned = saved.model, saved.pinned
-				m.modelTrial, m.modelBeforeTrial = "", ""
-				m.header = m.header.SetEndpoint(m.endpoint).SetModel(m.model).SetModelUnverified(saved.unverified)
-				m = m.recomputeSkills().syncStatusLine()
-				m.persistSession()
-				return m, nil
+				return before, nil, err
 			}
+			m.endpoint, m.provider = saved.endpoint, saved.provider
+			m.model, m.modelPinned = saved.model, saved.pinned
+			m.modelTrial, m.modelBeforeTrial = "", ""
+			m.header = m.header.SetEndpoint(m.endpoint).SetModel(m.model).SetModelUnverified(saved.unverified)
+			m = m.recomputeSkills().syncStatusLine()
+			m.persistSession()
+			return m, nil, nil
 		}
 	}
 
@@ -89,11 +85,11 @@ func (m AppModel) setNSFWMode(on bool) (AppModel, tea.Cmd) {
 	m.header = m.header.SetEndpoint(m.endpoint)
 	if switcher, ok := m.llmClient.(EndpointSwitcher); ok {
 		if err := switcher.SwitchEndpoint(m.endpoint); err != nil {
-			m.status = m.status.SetText(fmt.Sprintf("Error switching endpoint: %v", err))
+			return before, nil, err
 		}
 	}
 	m.modelPinned = false // a --force pin belongs to the old endpoint
 	m, cmd = m.adoptActiveModel()
 	m.persistSession()
-	return m, cmd
+	return m, cmd, nil
 }

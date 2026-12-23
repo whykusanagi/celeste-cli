@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -173,14 +174,19 @@ func (m SkillsBrowserModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.clampScroll()
 		case tea.KeyBackspace:
 			if m.query != "" {
-				m.query = m.query[:len(m.query)-1]
+				_, size := utf8.DecodeLastRuneInString(m.query)
+				m.query = m.query[:len(m.query)-size]
 				m.applyFilter()
 			}
 		case tea.KeySpace:
 			m.query += " "
 			m.applyFilter()
 		case tea.KeyRunes:
-			m.query += string(msg.Runes)
+			if msg.Paste {
+				m.query += collapseSpace(string(msg.Runes))
+			} else {
+				m.query += string(msg.Runes)
+			}
 			m.applyFilter()
 		}
 	case tea.WindowSizeMsg:
@@ -197,23 +203,22 @@ func (m SkillsBrowserModel) View() string {
 	muted := lipgloss.NewStyle().Foreground(ColorTextMuted)
 
 	// Title + count (filtered / total).
-	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(ColorPurple).
-		Render(fmt.Sprintf("Available Skills (%d/%d)", len(m.filtered), len(m.skillsList))) + "\n")
+	b.WriteString(panelHeading("Available Skills", fmt.Sprintf("%d/%d", len(m.filtered), len(m.skillsList)), m.width) + "\n")
 
 	// Search line.
 	q := muted.Render("(type to search…)")
 	if m.query != "" {
 		q = lipgloss.NewStyle().Foreground(ColorAccentGlow).Render(m.query + "▌")
 	}
-	b.WriteString(muted.Render("Filter: ") + q + "\n\n")
+	b.WriteString(muted.Render("  Filter: ") + q + "\n")
 
 	if len(m.filtered) == 0 {
 		b.WriteString(muted.Render("  no skills match \""+m.query+"\" — Esc to clear") + "\n")
 	}
 
 	// Description column fills the terminal width past the fixed name column
-	// (2 cursor + 25 name + 2 gutter = 29), so wide terminals show more of it.
-	descWidth := m.width - 29
+	// (3 cursor + 25 name + 2 gutter = 30), so wide terminals show more of it.
+	descWidth := m.width - 30
 	if descWidth < 24 {
 		descWidth = 24
 	}
@@ -225,10 +230,7 @@ func (m SkillsBrowserModel) View() string {
 	}
 	for i := m.offset; i < end; i++ {
 		skill := m.skillsList[m.filtered[i]]
-		cursor := "  "
-		if i == m.cursor {
-			cursor = "› "
-		}
+		cursor := "   "
 		// One row per skill: blank lines and tabs in a description collapse.
 		desc := fitWidth(collapseSpace(skill.Description), descWidth)
 		// The name column is cut as well as padded: MCP tool names
@@ -236,11 +238,10 @@ func (m SkillsBrowserModel) View() string {
 		name := padRight(skill.Name, 25)
 		var row string
 		if i == m.cursor {
-			row = lipgloss.NewStyle().Foreground(ColorAccentGlow).Bold(true).
-				Render(fmt.Sprintf("%s%s  %s", cursor, name, desc))
+			row = panelFocus(name+"  "+desc, m.width)
 		} else {
 			row = lipgloss.NewStyle().Foreground(ColorPurple).Render(cursor+name) +
-				lipgloss.NewStyle().Foreground(ColorPurpleDeep).Render("  "+desc)
+				panelMuted.Render("  "+desc)
 		}
 		if m.width > 0 {
 			row = fitWidth(row, m.width)
@@ -279,6 +280,10 @@ func (m SkillsBrowserModel) View() string {
 	}
 	b.WriteString("\n" + muted.Render(pos) + "\n")
 
-	b.WriteString(muted.Render("type to filter · ↑/↓ move · PgUp/PgDn page · Enter select · Esc clear/back"))
-	return b.String()
+	keys := "↑↓ move|Enter select|PgUp/PgDn page|Esc back"
+	if m.query != "" {
+		keys = "↑↓ move|Enter select|PgUp/PgDn page|Esc clear"
+	}
+	b.WriteString(panelKeys(keys, m.width))
+	return fitWidth(b.String(), m.width)
 }

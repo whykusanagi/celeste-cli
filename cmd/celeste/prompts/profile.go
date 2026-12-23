@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts/personacrypt"
 )
 
@@ -44,7 +45,7 @@ type PersonaProfile struct {
 
 // Tokens estimates the profile's size the way the container does: UTF-8
 // bytes / 4. Computed, not read, so a file can't misstate it.
-func (p *PersonaProfile) Tokens() int { return len(p.SystemPrompt) / 4 }
+func (p *PersonaProfile) Tokens() int { return ctxmgr.EstimateTokens(p.SystemPrompt) }
 
 // personaKey is the persona key, 64 hex characters. Only official release
 // builds set it:

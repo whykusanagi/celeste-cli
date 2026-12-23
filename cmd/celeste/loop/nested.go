@@ -1,6 +1,7 @@
 package loop
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -100,20 +101,26 @@ func (e *Env) Nested(opts NestedOptions) (*Env, error) {
 	// The parent's sandbox in the same workspace; in another one, the
 	// user's settings and that workspace's own file, whose loosening needs
 	// its own trust (a child never asks: it is non-interactive) unless it is
-	// under the parent's workspace and the same object the parent trusted.
+	// under the parent's workspace and the same file the parent trusted.
 	c.userSandbox = e.userSandbox
 	c.SandboxPolicy = e.SandboxPolicy
-	c.sandboxTrust = e.sandboxTrust
+	c.sandboxTrust, c.sandboxTrustFile = e.sandboxTrust, e.sandboxTrustFile
 	if ws != e.Workspace {
-		// A worktree lane under the parent's workspace carries the same
-		// file: the same sandbox object keeps the parent's trust decision.
+		// The file the parent trusted keeps its decision, and so does a copy
+		// (a worktree lane's) whose writable entries stay inside the lane;
+		// anything else needs its own trust.
 		if !within(e.Workspace, ws) {
-			c.sandboxTrust = ""
+			c.sandboxTrust, c.sandboxTrustFile = "", nil
 		}
 		c.SandboxPolicy = c.resolveSandbox(c.userSandbox)
 	}
 	policy := c.SandboxPolicy
-	builtin.RegisterAll(c.Registry, ws, nil, c.Files, c.Snapshots, &policy)
+	c.Shell = e.Shell
+	builtin.RegisterWithShell(c.Registry, ws, nil, c.Files, c.Snapshots, &policy, c.Shell)
+	c.skills = e.skills
+	if ws != e.Workspace {
+		c.skills = builtin.DiscoverSkills(c.home, ws, c.opts.Warn)
+	}
 	c.loadCustomTools()
 	// Reloaded, not copied: a rule added since the parent was built applies,
 	// and siblings never share a checker's rule slices.
@@ -160,14 +167,14 @@ func (e *Env) Nested(opts NestedOptions) (*Env, error) {
 // since its last update. Only changed files are re-indexed. It waits at most
 // nestedCodeGraphTimeout in all: first for an update already running (Setup's
 // can outlive its own wait) to finish, then for its own, which it starts only
-// if time remains; one that runs longer carries on in the background.
+// if time remains. A timeout cancels only this refresh.
 // Updates never overlap. They run under the owner's ctx and WaitGroup, so
 // the family's last Close cancels and waits for them. (The child holds a
 // reference here, so that Close cannot be running while the WaitGroup is
 // added to.)
 func (e *Env) refreshIndex() {
 	o := e.indexOwner
-	if o == nil || o.Indexer == nil {
+	if o == nil || o.Indexer == nil || o.Indexer.IndexDeferral() != "" {
 		return
 	}
 	timer := time.NewTimer(nestedCodeGraphTimeout)
@@ -183,12 +190,14 @@ func (e *Env) refreshIndex() {
 		timedOut()
 		return
 	}
+	ctx, cancel := context.WithCancel(o.indexCtx)
+	defer cancel()
 	done := make(chan error, 1)
 	o.indexing.Add(1)
 	go func() {
 		defer o.indexing.Done()
 		defer func() { <-o.indexSem }()
-		done <- updateCodeGraph(o.indexCtx, o.Indexer)
+		done <- updateCodeGraph(ctx, o.Indexer)
 	}()
 	select {
 	case err := <-done:

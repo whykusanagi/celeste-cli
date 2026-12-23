@@ -11,11 +11,16 @@ import (
 // UpscaleImageTool upscales images using Venice.ai.
 type UpscaleImageTool struct {
 	BaseTool
+	workspace    string
 	configLoader ConfigLoader
 }
 
-// NewUpscaleImageTool creates an UpscaleImageTool.
-func NewUpscaleImageTool(configLoader ConfigLoader) *UpscaleImageTool {
+// maxUpscaleBytes caps the image read for upload.
+const maxUpscaleBytes = 32 << 20
+
+// NewUpscaleImageTool creates an UpscaleImageTool. image_path must resolve
+// inside workspace: the file is uploaded to Venice.
+func NewUpscaleImageTool(workspace string, configLoader ConfigLoader) *UpscaleImageTool {
 	return &UpscaleImageTool{
 		BaseTool: BaseTool{
 			ToolName:        "upscale_image",
@@ -45,6 +50,7 @@ func NewUpscaleImageTool(configLoader ConfigLoader) *UpscaleImageTool {
 			Interrupt:       tools.InterruptCancel,
 			RequiredFields:  []string{"image_path"},
 		},
+		workspace:    workspace,
 		configLoader: configLoader,
 	}
 }
@@ -58,6 +64,16 @@ func (t *UpscaleImageTool) Execute(ctx context.Context, input map[string]any, pr
 	imagePath, ok := input["image_path"].(string)
 	if !ok || imagePath == "" {
 		return tools.ToolResult{}, fmt.Errorf("image_path is required")
+	}
+	// Uploaded as given, any readable file left the machine. Read the
+	// checked path no-follow, so a symlink swapped in since isn't uploaded.
+	_, real, err := resolvePathReal(t.workspace, imagePath, false)
+	if err != nil {
+		return tools.ToolResult{Content: err.Error(), Error: true}, nil
+	}
+	imageData, err := readFileNoFollow(real, maxUpscaleBytes)
+	if err != nil {
+		return tools.ToolResult{Content: err.Error(), Error: true}, nil
 	}
 
 	scale := 2
@@ -80,7 +96,7 @@ func (t *UpscaleImageTool) Execute(ctx context.Context, input map[string]any, pr
 		"creativity": creativity,
 	}
 
-	response, err := venice.UpscaleImage(config, imagePath, params)
+	response, err := venice.UpscaleImageData(config, imageData, params)
 	if err != nil {
 		return tools.ToolResult{}, fmt.Errorf("upscale failed: %w", err)
 	}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,10 +32,12 @@ import (
 	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/costs"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/hooks"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/jev"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/llm"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/loop"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/memories"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/monitor"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/providers"
@@ -76,12 +79,13 @@ func printUsage() { fmt.Print(usageText) }
 
 // usageText is `celeste help`.
 const usageText = `
-✨ Celeste CLI - Interactive AI Assistant
+Celeste CLI - Interactive AI Assistant
 
 Usage:
   celeste [-config <name>] <command> [arguments]
 
 Global Flags:
+  --shell <name>          Choose auto, pwsh, powershell, bash, zsh, sh or none before the command
   -config <name>          Use named config (loads ~/.celeste/config.<name>.json)
   -max-tool-iterations N  Override the tool-loop turn cap for chat's starting
                            profile only; not carried across /endpoint or a
@@ -90,6 +94,8 @@ Global Flags:
 Commands:
   chat                    Launch interactive TUI mode
   message <text>          Send a single message and exit (alias: msg)
+  shell [--json]          Check the command interpreter without starting a chat
+  tui selfcheck [--json]  Exercise chat input and rendering offline
   config                  View/modify configuration
   skills                  List and manage skills
   skill <name> [--args]   Execute a skill
@@ -123,10 +129,13 @@ Commands:
 
 Interactive Commands (in chat mode):
   /help                   Show available commands
+  /budget                 Show chat cap or set N, session N, reset
+  /continue [N]           Continue a capped chat turn (1–200)
   /clear                  Clear chat history
-  /menu                   Open the command menu
+  /menu                   Open the command menu · / filters
   /config                 Show current configuration
   /tools, /skills         Browse available tools
+  /run [id]               F2 checks · /run diff (F3) · /run impact (F4)
   /agent <goal>           Run autonomous task loop
   /agents                 List spawned subagents (resume <id> | kill <id>)
   /orch, /orchestrate <goal>  Multi-model orchestrated run
@@ -144,6 +153,14 @@ Interactive Commands (in chat mode):
   /fork                   Continue in a copy of this session
   /init [agents]          Create .grimoire (and AGENTS.md) for this project
   /grimoire               Show project grimoire
+  /limits [refresh]       Model limits and capabilities
+  /shell                  Inspect or switch shells · /shell refresh
+  /links [copy N]         List, copy or open with /links open N
+  /attach <path>          Stage a PNG or JPEG for the next message
+  /attach --clipboard     Stage a screenshot for review
+  /preview N              Review an image (F7 opens the picker)
+  /detach [N]             Remove image N or the last staged image
+  /split <id|off>         Pin a session for reference or close the split
   /index                  Show code graph status
   /graph                  Browse the code graph
   /mcp                    Show connected MCP servers
@@ -174,7 +191,9 @@ Configuration:
   celeste config --list                  List all config profiles
   celeste config --init <name>           Create a new config profile
   celeste config --init jev              Save a TypeSafe key; Jev in shadow mode
-  celeste config --set-key <key>         Set API key
+  celeste config --set-key-stdin         Set API key via hidden prompt or stdin
+  celeste config --delete-key            Remove the active provider API key
+  celeste config --migrate-keychain      Move profile and TypeSafe credentials to the OS store
   celeste config --set-url <url>         Set API URL
   celeste config --set-model <model>     Set model
   celeste config --set-max-tool-iterations <n>
@@ -237,7 +256,7 @@ func runChatTUI() {
 	config.MigrateConfigDir()
 
 	// Load configuration (named or default)
-	cfg, err := config.LoadNamedWithEnv(configName)
+	cfg, err := loadRunConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -262,7 +281,7 @@ func runChatTUI() {
 		if configName != "" {
 			fmt.Fprintf(os.Stderr, "Edit %s or set CELESTE_API_KEY\n", config.NamedConfigPath(configName))
 		} else {
-			fmt.Fprintln(os.Stderr, "Set CELESTE_API_KEY environment variable or run: celeste config --set-key <key>")
+			fmt.Fprintln(os.Stderr, "Set CELESTE_API_KEY environment variable or run: celeste config --set-key-stdin")
 		}
 		os.Exit(1)
 	}
@@ -305,6 +324,8 @@ func runChatTUI() {
 	promptFn := permissionPrompt(p.Send)
 	registry.SetPromptFunc(promptFn)
 	tuiClient.promptFn = promptFn
+	// A subagent fed another agent's output asks through the same modal.
+	tuiClient.subMgr.SetPrompt(promptFn)
 	registry.SetAskFunc(askPrompt(p.Send))
 
 	if _, err := p.Run(); err != nil {
@@ -448,13 +469,33 @@ func (a *TUIClientAdapter) FollowWindow() { a.followWindow() }
 // personaNotice for the chat to show (W5 ruling 7).
 func (a *TUIClientAdapter) applySystemPrompt() {
 	window := a.liveWindow()
+	// A custom skill with the same name must never receive a lore hint.
+	var lore *builtin.PersonaLoreTool
+	if a.registry != nil {
+		tool, _ := a.registry.Get("persona_lore")
+		lore, _ = tool.(*builtin.PersonaLoreTool)
+	}
 	p := prompts.Compose(prompts.ComposeOptions{
+		PersonaLore:    lore != nil,
 		Mode:           prompts.ModeChat,
 		Window:         window,
 		ProjectContext: a.projectContext,
 		GitSnapshot:    a.gitSnapshot,
 		Memories:       a.memories,
 	})
+	if lore != nil {
+		switch p.Profile {
+		case prompts.ProfileFull:
+			lore.SetExcerptBudget(3, 1024)
+		case prompts.ProfileSpine:
+			lore.SetExcerptBudget(2, 768)
+		case prompts.ProfileLite:
+			lore.SetExcerptBudget(1, 512)
+		default:
+			// A tiny-window chat can retain tools even at the off profile.
+			lore.SetExcerptBudget(1, 256)
+		}
+	}
 	a.client.SetSystemPromptParts(p.Static, p.Dynamic)
 	a.promptSet, a.promptWindow = true, window
 	// A new prompt (or the endpoint switch behind it) makes the measured
@@ -501,6 +542,11 @@ func (a *TUIClientAdapter) SwitchEndpoint(endpoint string) error {
 	// Try to load named config for the endpoint
 	cfg, err := config.LoadNamed(endpoint)
 	if err != nil {
+		// A locked keychain or invalid profile must never reroute a prompt.
+		// Only absent built-in profiles have a defined fallback.
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot load profile: %w", err)
+		}
 		// If named config doesn't exist, use a copy of the base config with
 		// a modified base URL (never the base config itself: the chat's
 		// startup config must not change under it).
@@ -511,7 +557,10 @@ func (a *TUIClientAdapter) SwitchEndpoint(endpoint string) error {
 		// For Venice, try to load from skills.json first
 		if endpoint == "venice" {
 			skillsConfig, err := config.LoadSkillsConfig()
-			if err == nil && skillsConfig.VeniceAPIKey != "" {
+			if err != nil {
+				return fmt.Errorf("cannot load Venice credentials: %w", err)
+			}
+			if skillsConfig.VeniceAPIKey != "" {
 				cfg.APIKey = skillsConfig.VeniceAPIKey
 				targetKey = true
 				cfg.BaseURL = skillsConfig.VeniceBaseURL
@@ -547,7 +596,7 @@ func (a *TUIClientAdapter) SwitchEndpoint(endpoint string) error {
 				cfg.BaseURL = url
 				tui.LogInfo(fmt.Sprintf("Using fallback URL for %s: %s", endpoint, url))
 			} else {
-				tui.LogInfo(fmt.Sprintf("Warning: Unknown endpoint '%s', keeping current URL", endpoint))
+				return errors.New("profile not found")
 			}
 		}
 	} else {
@@ -588,17 +637,10 @@ func (a *TUIClientAdapter) SwitchEndpoint(endpoint string) error {
 	a.applySystemPrompt()
 	tui.LogInfo("✓ Celeste persona prompt re-injected after endpoint switch")
 
-	// Log the switch with masked API key
-	maskedKey := "none"
-	if len(cfg.APIKey) > 8 {
-		maskedKey = cfg.APIKey[:4] + "..." + cfg.APIKey[len(cfg.APIKey)-4:]
-	} else if cfg.APIKey != "" {
-		maskedKey = "***"
-	}
 	tui.LogInfo(fmt.Sprintf("✓ Switched endpoint to: %s", endpoint))
 	tui.LogInfo(fmt.Sprintf("  URL: %s", providers.CleanBaseURL(cfg.BaseURL)))
 	tui.LogInfo(fmt.Sprintf("  Model: %s", cfg.Model))
-	tui.LogInfo(fmt.Sprintf("  API Key: %s", maskedKey))
+	tui.LogInfo(fmt.Sprintf("  API Key: %s", maskKey(cfg.APIKey)))
 	return nil
 }
 
@@ -656,6 +698,8 @@ func (a *TUIClientAdapter) ActiveEndpoint() tui.ActiveEndpoint {
 	if b == nil {
 		b = &config.Config{} // CELESTE_PIN_MODEL still counts
 	}
+	ep.ImageInput = b.BaseURL == c.BaseURL && slices.Contains(b.ImageInputModels, c.Model)
+	ep.ContextLimit = c.ContextLimit
 	ep.AgentModel, ep.SmallModel = b.AgentModel, b.SmallModel
 	ep.Pinned = b.ModelPinned()
 	return ep
@@ -685,6 +729,10 @@ func servedAgentModels(cfg *config.Config) *config.Config {
 	}
 	c.AgentModel, c.SmallModel = probe.AgentModel, probe.SmallModel
 	return &c
+}
+
+func (a *TUIClientAdapter) SaveModelChoice(model, expected string) error {
+	return config.SaveModelChoice(a.baseConfig, a.client.GetConfig().BaseURL, model, expected)
 }
 
 // ChangeModel changes the model for the current endpoint.
@@ -717,7 +765,7 @@ func (a *TUIClientAdapter) ListSubagents() []tui.SubagentInfo {
 	if a.subMgr == nil {
 		return nil
 	}
-	runs := a.subMgr.ListRuns()
+	runs := a.subMgr.RunSnapshots()
 	infos := make([]tui.SubagentInfo, len(runs))
 	for i, r := range runs {
 		elapsed := r.EndedAt.Sub(r.StartedAt)
@@ -725,18 +773,31 @@ func (a *TUIClientAdapter) ListSubagents() []tui.SubagentInfo {
 			elapsed = time.Since(r.StartedAt)
 		}
 		infos[i] = tui.SubagentInfo{
-			ID:      r.ID,
-			TaskID:  r.TaskID,
-			Name:    r.Name,
-			Element: r.Element,
-			Status:  r.Status,
-			Turns:   r.Turns,
-			Elapsed: elapsed,
-			Type:    string(r.Type),
-			Summary: r.Summary,
+			ID:       r.ID,
+			TaskID:   r.TaskID,
+			Name:     r.Name,
+			Element:  r.Element,
+			Status:   r.Status,
+			Turns:    r.Turns,
+			Elapsed:  elapsed,
+			Type:     string(r.Type),
+			Summary:  r.Summary,
+			Required: r.DependsOn, Optional: r.Optional,
+		}
+		if h := r.Handoff; h != nil {
+			infos[i].ManagedRun = h.Run
+			infos[i].Owner = h.Owner
+			infos[i].ReturnTo = h.ReturnTo
 		}
 	}
 	return infos
+}
+
+func (a *TUIClientAdapter) ReviewAssembly(ctx context.Context, task string) ([]string, error) {
+	if a.subMgr == nil {
+		return nil, fmt.Errorf("subagents unavailable")
+	}
+	return a.subMgr.Assembly(ctx, task)
 }
 
 // KillSubagent implements tui.SubagentKiller. It cancels a specific in-flight
@@ -899,6 +960,9 @@ func (a *TUIClientAdapter) SummarizeContext(ctx context.Context, msgs []tui.Chat
 	}
 	trigger := tui.CompactionTrigger(ctx)
 	blocked, fired := "", false
+	var native *tui.ProviderBlocks
+	var responsesFit bool
+	var head []tui.ChatMessage
 	hooked := func(ctx context.Context, system, user string) (string, error) {
 		if blocked != "" {
 			return "", errCompactionBlocked
@@ -914,7 +978,29 @@ func (a *TUIClientAdapter) SummarizeContext(ctx context.Context, msgs []tui.Chat
 				return "", errCompactionBlocked
 			}
 			if pre.AdditionalContext != "" {
+				head = nil // native compaction cannot incorporate custom instructions
 				user += "\n\nAdditional instructions from a PreCompact hook:\n" + pre.AdditionalContext
+			}
+		}
+		if len(head) > 0 {
+			prefix := compact.NativeHead(head)
+			if responsesFit {
+				pb, err := a.client.CompactResponses(ctx, prefix)
+				if err != nil {
+					return "", err
+				}
+				if pb != nil {
+					native = pb
+					return compact.FallbackExcerpt(prefix), nil
+				}
+			}
+			text, pb, err := a.client.CompactAnthropic(ctx, prefix)
+			if err != nil {
+				return "", err
+			}
+			if pb != nil {
+				native = pb
+				return text, nil
 			}
 		}
 		return summarize(ctx, system, user)
@@ -934,6 +1020,12 @@ func (a *TUIClientAdapter) SummarizeContext(ctx context.Context, msgs []tui.Chat
 		// must leave room for it, and ContextTokens counts the same value.
 		overhead = ctxmgr.EstimateTokens(a.client.SystemPrompt()) + compact.DefinitionTokens(a.client.GetSkills())
 	}
+	if a.baseConfig != nil && a.baseConfig.NativeCompaction && a.client != nil && focus == "" {
+		head = msgs[:compact.CutIndex(msgs, compact.KeepWithin(window, overhead))]
+		// The standalone Responses endpoint requires its entire input to
+		// fit. Never drop early messages to force a prefix under the cap.
+		responsesFit = window > 0 && overhead+compact.Estimate(head) < window
+	}
 	out, res, err := compact.Summarize(ctx, msgs, compact.SummaryOptions{Focus: focus, Window: window, Overhead: overhead, State: state}, hooked)
 	if blocked != "" {
 		return tui.SummaryOutcome{}, fmt.Errorf("compaction blocked by a PreCompact hook: %s", blocked)
@@ -944,9 +1036,31 @@ func (a *TUIClientAdapter) SummarizeContext(ctx context.Context, msgs []tui.Chat
 	if err != nil {
 		return tui.SummaryOutcome{}, err
 	}
-	a.hooks.PostCompact(ctx, trigger, res.Summary)
 	// out is the summary messages followed by the untouched tail.
 	summaryLen := len(out) - (len(msgs) - res.Cut)
+	if native != nil {
+		// Keep a neutral summary or excerpt for an endpoint switch or
+		// rejected replay. The matching backend sends the intact blocks.
+		first := tui.ChatMessage{Role: "assistant", Content: compact.SummaryText(res.Summary, ""), Timestamp: time.Now()}
+		prefix := []tui.ChatMessage{tui.AttachProviderBlocks(first, native)}
+		if state != "" {
+			prefix = append(prefix, compact.StateMessage(state))
+		}
+		summaryLen = len(prefix)
+		out = append(prefix, msgs[res.Cut:]...)
+		res.TokensAfter = compact.Estimate(out)
+		if strings.HasPrefix(native.Provider, tui.ResponsesCompactPrefix) {
+			// Never trim retained items to force a fit. The complete
+			// window must shrink history and still fit with the tail.
+			if res.TokensAfter >= res.TokensBefore || window > 0 && overhead+res.TokensAfter >= window {
+				return tui.SummaryOutcome{}, tui.ErrNothingToSummarize
+			}
+			tui.LogInfo("OpenAI Responses native compaction accepted")
+		} else {
+			tui.LogInfo("Anthropic native compaction accepted")
+		}
+	}
+	a.hooks.PostCompact(ctx, trigger, res.Summary)
 	return tui.SummaryOutcome{
 		Cut:         res.Cut,
 		Messages:    out[:summaryLen],
@@ -982,10 +1096,15 @@ func (a *TUIClientAdapter) RefreshSystemPrompt() {
 func runConfigCommand(args []string) {
 	fs := flag.NewFlagSet("config", flag.ExitOnError)
 	showConfig := fs.Bool("show", false, "Show current configuration")
+	limits := fs.Bool("limits", false, "Fetch model limits and capabilities as JSON, optionally followed by a model ID")
 	listConfigs := fs.Bool("list", false, "List all config profiles")
 	setDefault := fs.Bool("set-default", false, "Make this profile the default loaded when no -config is given")
 	initConfig := fs.String("init", "", "Create a new config profile (openai, grok, elevenlabs, venice, sakana, digitalocean)")
 	setKey := fs.String("set-key", "", "Set API key")
+	setKeyStdin := fs.Bool("set-key-stdin", false, "Set API key via stdin or a no-echo prompt")
+	deleteKey := fs.Bool("delete-key", false, "Delete this profile's API key")
+	deleteTypeSafe := fs.Bool("delete-typesafe-key", false, "Delete the shared TypeSafe key")
+	migrateKeychain := fs.Bool("migrate-keychain", false, "Migrate profile and TypeSafe credentials to the OS keychain")
 	setURL := fs.String("set-url", "", "Set API URL")
 	setModel := fs.String("set-model", "", "Set model")
 	setMode := fs.String("set-mode", "", "Removed in 2.0 (see MIGRATING-2.0.md)")
@@ -993,7 +1112,7 @@ func runConfigCommand(args []string) {
 	setClawMaxIterations := fs.Int("set-claw-max-iterations", -1, "Deprecated: use --set-max-tool-iterations")
 	setTimeout := fs.Int("set-timeout", -1, "Set the request timeout in seconds: a request fails after this long without data from the provider (0 = default: 60, or 600 for a local server)")
 	setContextLimit := fs.Int("set-context-limit", -1, "Set the context window in tokens (0 clears it and uses the model default). Required for local models, whose window celeste cannot know")
-	setManagementKey := fs.String("set-management-key", "", "Set xAI Management API key for Collections")
+	setManagementKey := fs.Bool("set-management-key", false, "Set xAI Management API key for Collections (read from stdin or a prompt)")
 	skipPersona := fs.String("skip-persona", "", "Removed in 2.0 (see MIGRATING-2.0.md)")
 	simulateTyping := fs.String("simulate-typing", "", "Simulate typing (true/false)")
 	typingSpeed := fs.Int("typing-speed", 0, "Typing speed in chars/sec (1-1000, default 60)")
@@ -1012,9 +1131,82 @@ func runConfigCommand(args []string) {
 	setYouTubeKey := fs.String("set-youtube-key", "", "Set YouTube API key (saved to skills.json)")
 	setYouTubeChannel := fs.String("set-youtube-channel", "", "Set default YouTube channel (saved to skills.json)")
 
+	if err := managementKeyArgError(args); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
 	// Parse flags - exits on error due to ExitOnError flag
 	_ = fs.Parse(args)
 
+	if *limits {
+		if fs.NFlag() != 1 || fs.NArg() > 1 {
+			fmt.Fprintln(os.Stderr, "Usage: celeste [-config profile] config --limits [model]")
+			os.Exit(2)
+		}
+		cfg, err := config.LoadNamed(configName)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Cannot load the requested profile")
+			os.Exit(1)
+		}
+		if err := writeModelLimits(context.Background(), os.Stdout, cfg, fs.Arg(0)); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *deleteTypeSafe {
+		if len(args) != 1 || configName != "" {
+			fmt.Fprintln(os.Stderr, "Use --delete-typesafe-key alone for the shared key")
+			os.Exit(2)
+		}
+		if err := config.DeleteTypeSafeKey(); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		fmt.Println("Saved TypeSafe key removed. TYPESAFE_API_KEY still applies if set.")
+		return
+	}
+	if *migrateKeychain || *deleteKey {
+		if len(args) != 1 || (*migrateKeychain && configName != "") {
+			fmt.Fprintln(os.Stderr, "Use --migrate-keychain alone, or --delete-key with an optional -config profile")
+			os.Exit(2)
+		}
+		var err error
+		if *migrateKeychain {
+			err = config.MigrateKeychain(os.Stdout)
+		} else {
+			profile := configName
+			if profile == "" {
+				profile = config.ResolveDefaultName()
+			}
+			err = config.DeleteAPIKey(profile)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		if *migrateKeychain {
+			fmt.Println("Keychain migration complete")
+		} else {
+			fmt.Println("Provider API key removed")
+		}
+		return
+	}
+	if *setKeyStdin {
+		if *setKey != "" || *setManagementKey || fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "Use --set-key-stdin without a key argument or another stdin setter")
+			os.Exit(2)
+		}
+		fmt.Print("Provider API key: ")
+		line, err := io.ReadAll(io.LimitReader(keyInput(os.Stdin), 16385))
+		fmt.Println()
+		if err != nil || len(line) > 16384 || strings.TrimSpace(string(line)) == "" || strings.ContainsAny(strings.TrimSpace(string(line)), "\r\n") {
+			fmt.Fprintln(os.Stderr, "Enter one nonempty API key")
+			os.Exit(1)
+		}
+		*setKey = strings.TrimSpace(string(line))
+	}
 	if err := setModeError(*setMode); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
@@ -1173,8 +1365,13 @@ func runConfigCommand(args []string) {
 			fmt.Printf("Context limit set to: %d\n", cfg.ContextLimit)
 		}
 	}
-	if *setManagementKey != "" {
-		cfg.XAIManagementAPIKey = *setManagementKey
+	if *setManagementKey {
+		key, err := readManagementKey(keyInput(os.Stdin), os.Stdout)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		cfg.XAIManagementAPIKey = key
 		changed = true
 		fmt.Println("xAI Management API key updated (for Collections)")
 	}
@@ -1296,10 +1493,23 @@ func runConfigCommand(args []string) {
 	}
 
 	if *showConfig || !changed {
+		// Saves rotate the account and atomically publish a new reference.
+		// Report the committed owner, not the pre-save credential snapshot.
+		if skillsChanged || *setKey != "" {
+			if configName == "" {
+				cfg, err = config.Load()
+			} else {
+				cfg, err = config.LoadNamed(configName)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "Settings saved. Cannot verify credential status. Check the OS store and retry config --show.")
+				os.Exit(1)
+			}
+		}
 		fmt.Printf("\nCurrent Configuration:\n")
 		fmt.Printf("  API URL:           %s\n", cfg.BaseURL)
 		fmt.Printf("  Model:             %s\n", cfg.Model)
-		fmt.Printf("  API Key:           %s\n", maskKey(cfg.APIKey))
+		fmt.Printf("  API Key:           %s\n", cfg.CredentialStatus("api_key", cfg.APIKey))
 		fmt.Printf("  Simulate Typing:   %v\n", cfg.SimulateTyping)
 		fmt.Printf("  Typing Speed:      %d chars/sec\n", cfg.TypingSpeed)
 		if providers.OrchestratesServerSide(providers.DetectProvider(cfg.BaseURL), cfg.Model) {
@@ -1312,6 +1522,11 @@ func runConfigCommand(args []string) {
 		if cfg.ContextLimit > 0 {
 			fmt.Printf("  Context Limit:     %d tokens (configured)\n", cfg.ContextLimit)
 		} else {
+			// Keep --show offline for hosted endpoints. Use a fresh catalog
+			// saved by chat or config --limits when available.
+			if provider := providers.DetectProvider(cfg.BaseURL); providers.HasCatalog(provider) {
+				_, _, _ = providers.CachedCatalog(provider, cfg.BaseURL, cfg.APIKey)
+			}
 			limit, src := config.ResolveContextLimitSource(cfg.BaseURL, cfg.Model, 0, cfg.APIKey)
 			if src != config.SourceFallback {
 				fmt.Printf("  Context Limit:     %d tokens (%s)\n", limit, src)
@@ -1319,7 +1534,7 @@ func runConfigCommand(args []string) {
 				fmt.Printf("  Context Limit:     %d tokens (fallback, model unknown, set --set-context-limit)\n", limit)
 			}
 		}
-		fmt.Printf("  Venice API Key:    %s\n", maskKey(cfg.VeniceAPIKey))
+		fmt.Printf("  Venice API Key:    %s\n", cfg.CredentialStatus("venice_api_key", cfg.VeniceAPIKey))
 		fmt.Printf("  Tarot Configured:  %v\n", cfg.TarotAuthToken != "")
 		fmt.Printf("  Twitter Configured:%v\n", cfg.TwitterBearerToken != "")
 		if cfg.WeatherDefaultZipCode != "" {
@@ -1338,7 +1553,7 @@ func runConfigCommand(args []string) {
 			fmt.Printf("  Twitch:            (not configured)\n")
 		}
 		if cfg.YouTubeAPIKey != "" {
-			fmt.Printf("  YouTube API Key:   %s\n", maskKey(cfg.YouTubeAPIKey))
+			fmt.Printf("  YouTube API Key:   %s\n", cfg.CredentialStatus("youtube_api_key", cfg.YouTubeAPIKey))
 			if cfg.YouTubeDefaultChannel != "" {
 				fmt.Printf("  YouTube Channel:   %s\n", cfg.YouTubeDefaultChannel)
 			} else {
@@ -1415,8 +1630,20 @@ func createConfigTemplate(name string) error {
 		return err
 	}
 
-	if err := os.WriteFile(configPath, data, 0600); err != nil { // holds the API key
+	if err := os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
 		return err
+	}
+	f, err := os.OpenFile(configPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 
 	fmt.Printf("Created config '%s' at %s\n", name, configPath)
@@ -1426,23 +1653,22 @@ func createConfigTemplate(name string) error {
 	case "grok":
 		fmt.Println("\nSetup (xAI/Grok):")
 		fmt.Println("  1. Get your API key from https://console.x.ai")
-		fmt.Printf("     celeste -config %s config --set-key YOUR_XAI_KEY\n", name)
+		fmt.Printf("     celeste -config %s config --set-key-stdin\n", name)
 		fmt.Println("\n  2. (Optional) For Collections/RAG support, get a Management API key:")
-		fmt.Printf("     celeste -config %s config --set-management-key YOUR_MGMT_KEY\n", name)
-		fmt.Println("     Then: celeste collections list")
+		fmt.Printf("     celeste -config %s config --set-management-key   (paste the key at the prompt)\n", name)
+		fmt.Printf("     celeste -config %s collections list\n", name)
 	case "openai":
 		fmt.Println("\nSetup (OpenAI):")
 		fmt.Println("  1. Get your API key from https://platform.openai.com/api-keys")
-		fmt.Printf("     celeste -config %s config --set-key YOUR_OPENAI_KEY\n", name)
+		fmt.Printf("     celeste -config %s config --set-key-stdin\n", name)
 	case "venice":
 		fmt.Println("\nSetup (Venice.ai):")
 		fmt.Println("  1. Get your API key from https://venice.ai/settings/api")
-		fmt.Printf("     celeste -config %s config --set-key YOUR_VENICE_KEY\n", name)
-		fmt.Println("  2. Also set in skills.json for NSFW mode:")
-		fmt.Printf("     celeste -config %s config --set-venice-key YOUR_VENICE_KEY\n", name)
+		fmt.Printf("     celeste -config %s config --set-key-stdin\n", name)
+		fmt.Println("  2. In chat use /list-models, /model <name> and /limits refresh.")
 	case "sakana":
 		fmt.Println("\nSetup (Sakana AI / Fugu):")
-		fmt.Printf("     celeste -config %s config --set-url https://api.sakana.ai/v1 --set-key YOUR_SAKANA_KEY --set-model fugu\n", name)
+		fmt.Printf("     celeste -config %s config --set-url https://api.sakana.ai/v1 --set-key-stdin --set-model fugu\n", name)
 		fmt.Println("     (use --set-model fugu-ultra for the Ultra variant)")
 	default:
 		fmt.Printf("\nEdit the file to add your API key, then run:\n")
@@ -1502,7 +1728,7 @@ func runSkillExecuteCommand(args []string) {
 	}
 
 	// Set up registry and executor
-	cfg, err := config.LoadNamedWithEnv(configName)
+	cfg, err := loadRunConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -1510,12 +1736,30 @@ func runSkillExecuteCommand(args []string) {
 
 	registry := tools.NewRegistry()
 	clAdapter := newBuiltinConfigAdapter(config.NewConfigLoader(cfg))
-	execCwd, _ := os.Getwd()
-	builtin.RegisterAll(registry, execCwd, clAdapter, nil, nil, nil)
+	execCwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Cannot resolve workspace")
+		os.Exit(1)
+	}
+	shell := shellrun.Discover(execCwd, cfg.Shell, cfg.ShellOverride)
+	policy := loop.CommandSandbox(execCwd, cfg.Sandbox, false, func(msg string) { fmt.Fprintln(os.Stderr, termsafe.Line(msg)) })
+	builtin.RegisterWithShell(registry, execCwd, clAdapter, nil, nil, &policy, shell)
+	if skillName == "bash" && !shell.Ready() {
+		fmt.Fprintln(os.Stderr, shell.Label(), termsafe.Line(shell.Path), shell.Warning())
+		os.Exit(1)
+	}
 	if homeDir, err := config.HomeDir(); err != nil {
 		fmt.Fprintln(os.Stderr, "Warning: custom skills:", err)
-	} else if err := registry.LoadCustomTools(filepath.Join(homeDir, ".celeste", "skills")); err != nil {
+	} else if err := registry.LoadCommandsWithPolicy(homeDir, shell, &policy, commandNotice); err != nil {
 		fmt.Fprintln(os.Stderr, "Warning: custom skills:", err)
+	}
+
+	// Direct calls bypass loop.Setup. Import the workspace's legacy notes
+	// before the first read or write, just as memories and remember do.
+	if execCwd != "" && (skillName == "recall_memory" || skillName == "save_memory") {
+		if err := memories.NewStore(execCwd).Migrate(); err != nil {
+			fmt.Fprintln(os.Stderr, "Memory migration incomplete:", termsafe.Line(err.Error()))
+		}
 	}
 
 	// Execute skill
@@ -1546,6 +1790,8 @@ func printSkillResult(stdout, stderr io.Writer, terminal bool, name string, res 
 	return 0
 }
 
+func commandNotice(s string) { fmt.Fprintln(os.Stderr, termsafe.Line(s)) }
+
 // runSkillsCommand handles skill-related commands.
 func runSkillsCommand(args []string) {
 	fs := flag.NewFlagSet("skills", flag.ExitOnError)
@@ -1564,12 +1810,12 @@ func runSkillsCommand(args []string) {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
-		skillsDir := filepath.Join(initHome, ".celeste", "skills")
-		if err := os.MkdirAll(skillsDir, 0755); err != nil {
+		skillsDir := filepath.Join(initHome, ".celeste", "commands")
+		if err := os.MkdirAll(skillsDir, 0700); err != nil {
 			fmt.Fprintf(os.Stderr, "Error creating skills directory: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Skills directory ready: %s\n", skillsDir)
+		fmt.Printf("Commands directory ready: %s\n", skillsDir)
 		fmt.Println("Place custom tool JSON files here to extend Celeste.")
 		return
 	}
@@ -1578,13 +1824,21 @@ func runSkillsCommand(args []string) {
 	clAdapter := newBuiltinConfigAdapter(config.NewConfigLoader(cfg))
 	skillsCwd, _ := os.Getwd()
 	registry := tools.NewRegistry()
-	builtin.RegisterAll(registry, skillsCwd, clAdapter, nil, nil, nil)
+	var shell shellrun.Selection
+	if *exec != "" {
+		preference := ""
+		if cfg != nil {
+			preference = cfg.Shell
+		}
+		shell = shellrun.Discover(skillsCwd, preference, shellOverride)
+	}
+	builtin.RegisterWithShell(registry, skillsCwd, clAdapter, nil, nil, nil, shell)
 	homeDir, err := config.HomeDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-	if err := registry.LoadCustomTools(filepath.Join(homeDir, ".celeste", "skills")); err != nil {
+	if err := registry.LoadCommands(homeDir, shell, commandNotice); err != nil {
 		fmt.Fprintln(os.Stderr, "Warning: custom skills:", err)
 	}
 
@@ -1600,7 +1854,18 @@ func runSkillsCommand(args []string) {
 	// Handle delete subcommand
 	if *deleteSkill != "" {
 		// Delete the custom skill JSON file
-		skillFile := filepath.Join(homeDir, ".celeste", "skills", *deleteSkill+".json")
+		if !filepath.IsLocal(*deleteSkill) || filepath.Base(*deleteSkill) != *deleteSkill || strings.ContainsAny(*deleteSkill, "/\\:") {
+			fmt.Fprintln(os.Stderr, "Expected a command name without a path")
+			os.Exit(1)
+		}
+		skillFile := filepath.Join(homeDir, ".celeste", "commands", *deleteSkill+".json")
+		legacy := filepath.Join(homeDir, ".celeste", "skills", *deleteSkill+".json")
+		if _, err := os.Lstat(skillFile); os.IsNotExist(err) {
+			skillFile = legacy
+		} else if _, err := os.Lstat(legacy); err == nil {
+			fmt.Fprintln(os.Stderr, "Both command directories contain this file. Resolve the duplicate before deleting.")
+			os.Exit(1)
+		}
 		if err := os.Remove(skillFile); err != nil {
 			fmt.Fprintf(os.Stderr, "Error deleting skill '%s': %v\n", *deleteSkill, err)
 			os.Exit(1)
@@ -1638,7 +1903,7 @@ func runSkillsCommand(args []string) {
 	if *reload {
 		registry = tools.NewRegistry()
 		builtin.RegisterAll(registry, skillsCwd, clAdapter, nil, nil, nil)
-		if err := registry.LoadCustomTools(filepath.Join(homeDir, ".celeste", "skills")); err != nil {
+		if err := registry.LoadCommands(homeDir, shell, commandNotice); err != nil {
 			fmt.Fprintln(os.Stderr, "Warning: custom skills:", err)
 		}
 		fmt.Printf("Reloaded %d skills from disk\n", registry.Count())
@@ -1776,7 +2041,7 @@ func runCollectionsCommand(args []string) {
 
 // runSingleMessage sends a single message and prints the response.
 func runSingleMessage(message string) {
-	cfg, err := config.LoadNamedWithEnv(configName)
+	cfg, err := loadRunConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -1840,6 +2105,10 @@ func (a *SessionManagerAdapter) NewSession() interface{} {
 	s := a.manager.NewSession()
 	s.Workspace = a.workspace
 	return s
+}
+
+func (a *SessionManagerAdapter) ConsumeChatCap(s *config.Session) error {
+	return a.manager.ConsumeChatCap(s)
 }
 
 func (a *SessionManagerAdapter) Save(session interface{}) error {
@@ -2122,11 +2391,46 @@ func runWalletMonitorCommand(args []string) {
 func runServeCommand(args []string) {
 	serveFlags := flag.NewFlagSet("serve", flag.ExitOnError)
 	sseMode := serveFlags.Bool("sse", false, "Use SSE transport instead of stdio")
+	tokenKeychain := serveFlags.Bool("token-keychain", false, "Use the OS keychain for an SSE bearer")
+	tokenImport := serveFlags.Bool("token-import", false, "Import the default SSE bearer without deleting the client file")
+	tokenStdout := serveFlags.Bool("token-stdout", false, "Pipe the OS keychain SSE bearer to a trusted client")
 	port := serveFlags.Int("port", 8420, "Port for SSE transport")
 	remote := serveFlags.Bool("remote", false, "Bind to 0.0.0.0 for network access (needs --cert and --key)")
 	certFile := serveFlags.String("cert", "", "TLS certificate file")
 	keyFile := serveFlags.String("key", "", "TLS private key file")
+	workspace := serveFlags.String("workspace", "", "Directory to serve (default: the current directory, or ~/celeste-workspace when that is home, a filesystem root or holds .ssh and the like)")
 	_ = serveFlags.Parse(args)
+	if serveFlags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "Unexpected argument to serve")
+		os.Exit(2)
+	}
+	if *tokenImport {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "Use --token-import alone to import the default SSE bearer")
+			os.Exit(2)
+		}
+		if err := server.ImportServerToken(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stderr, "SSE bearer verified in the OS keychain. Start with serve --sse --token-keychain. The private server.token remains in place. Retire it manually only after all clients switch to secure discovery.")
+		return
+	}
+	if *tokenStdout {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "Use --token-stdout alone with a trusted local client")
+			os.Exit(2)
+		}
+		if err := server.WriteServerToken(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *tokenKeychain && !*sseMode {
+		fmt.Fprintln(os.Stderr, "--token-keychain requires --sse")
+		os.Exit(2)
+	}
 
 	// A go install build upgrades in the background for the next launch;
 	// MCP stdio keeps stdout (W5 ruling 28).
@@ -2137,7 +2441,7 @@ func runServeCommand(args []string) {
 		log.Print("[persona] " + n)
 	}
 
-	cfg, err := config.LoadNamedWithEnv(configName)
+	cfg, err := loadRunConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)
@@ -2145,10 +2449,19 @@ func runServeCommand(args []string) {
 
 	serverCfg := server.DefaultConfig()
 	serverCfg.CelesteConfig = cfg
-	serverCfg.Workspace, _ = os.Getwd()
+	ws, warning, err := serveWorkspace(*workspace)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	if warning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
+	}
+	serverCfg.Workspace = ws
 
 	if *sseMode {
 		serverCfg.Transport = "sse"
+		serverCfg.TokenKeychain = *tokenKeychain
 		serverCfg.Port = *port
 		serverCfg.Remote = *remote
 		serverCfg.CertFile = *certFile

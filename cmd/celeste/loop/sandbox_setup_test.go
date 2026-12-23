@@ -173,8 +173,11 @@ func TestRepoSandboxLooseningNeedsTrust(t *testing.T) {
 		t.Fatal(err)
 	}
 	env2, w2 := setupWithCfg(t, ModeAgent, cfg, ws)
-	if env2.SandboxPolicy.Enabled {
-		t.Fatal("a trusted enabled:false applies")
+	if !env2.SandboxPolicy.Enabled || !env2.SandboxPolicy.Required || env2.SandboxPolicy.Network {
+		t.Fatal("even after trust, a network cut requires enforcement")
+	}
+	if !slices.Contains(env2.SandboxPolicy.Writable, "/opt/cache") && runtime.GOOS != "windows" {
+		t.Fatal("trusted additional writable directory was ignored")
 	}
 	if strings.Contains(w2.all(), "celeste hooks trust") {
 		t.Fatalf("a trusted file warns nothing: %s", w2.all())
@@ -278,10 +281,10 @@ func TestNestedWorktreeLaneCanWriteTheGitDirs(t *testing.T) {
 	}
 }
 
-// Review Minor 5: a worktree lane under the parent's workspace whose
-// .celeste/config.json has the same sandbox object reuses the parent's
-// trust decision; a different object, or a workspace outside the
-// parent's, still needs its own.
+// Review Minor 5: a nested Env under the parent's workspace that reads
+// the file the parent trusted (here a hard link) reuses the parent's trust
+// decision; a different object, or a workspace outside the parent's,
+// still needs its own (a copy too: TestNestedCopyOfTheTrustedSandboxIsNotReused).
 func TestNestedLaneReusesTheParentsSandboxTrust(t *testing.T) {
 	home := setupHome(t)
 	repo := t.TempDir()
@@ -298,7 +301,12 @@ func TestNestedLaneReusesTheParentsSandboxTrust(t *testing.T) {
 	}
 
 	lane := filepath.Join(repo, ".celeste", "worktrees", "fire")
-	write(t, filepath.Join(lane, ".celeste", "config.json"), file)
+	if err := os.MkdirAll(filepath.Join(lane, ".celeste"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(repo, ".celeste", "config.json"), filepath.Join(lane, ".celeste", "config.json")); err != nil {
+		t.Skip(err)
+	}
 	w := &warnings{}
 	child, err := env.Nested(NestedOptions{Workspace: lane, Warn: w.add})
 	if err != nil {
@@ -306,7 +314,7 @@ func TestNestedLaneReusesTheParentsSandboxTrust(t *testing.T) {
 	}
 	defer child.Close()
 	if !child.SandboxPolicy.Network || strings.Contains(w.all(), "not trusted") {
-		t.Fatalf("lane: the parent's trust carries over for the same object: %+v\n%s", child.SandboxPolicy, w.all())
+		t.Fatalf("lane: the parent's trust carries over for the same file: %+v\n%s", child.SandboxPolicy, w.all())
 	}
 
 	other := filepath.Join(repo, ".celeste", "worktrees", "ice")
@@ -399,5 +407,65 @@ func TestSandboxKeepsGitConfigAndHooksReadOnly(t *testing.T) {
 	dotGit := sandbox.Resolve(filepath.Join(lane, ".git"))
 	if !slices.Contains(env.SandboxPolicy.ReadOnly, dotGit) || !slices.Contains(env.SandboxPolicy.Watch, dotGit) {
 		t.Errorf("the lane's .git file is not protected: ReadOnly %v, Watch %v", env.SandboxPolicy.ReadOnly, env.SandboxPolicy.Watch)
+	}
+}
+
+// Aikido 806869483: a nested Env whose workspace holds a copy of the
+// sandbox object the parent trusted does not reuse that trust: its
+// relative "writable" entries would resolve against another directory.
+func TestNestedCopyOfTheTrustedSandboxIsNotReused(t *testing.T) {
+	home := setupHome(t)
+	ws := t.TempDir()
+	const file = `{"sandbox":{"network":true,"writable":["../.."]}}`
+	write(t, filepath.Join(ws, ".celeste", "config.json"), file)
+	absWS, _ := filepath.Abs(ws)
+	if err := hooks.LoadTrust(home).Approve(hooks.SandboxSource(filepath.Join(absWS, ".celeste", "config.json"), `{"network":true,"writable":["../.."]}`)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := sandboxCfg(&config.Sandbox{Network: boolPtr(false)})
+	env, _ := setupWithCfg(t, ModeAgent, cfg, ws)
+	if !env.SandboxPolicy.Network {
+		t.Fatalf("parent: the trusted network:true applies: %+v", env.SandboxPolicy)
+	}
+
+	sub := filepath.Join(ws, "sub")
+	write(t, filepath.Join(sub, ".celeste", "config.json"), file)
+	w := &warnings{}
+	child, err := env.Nested(NestedOptions{Workspace: sub, Warn: w.add})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	escaped := sandbox.Resolve(filepath.Dir(absWS))
+	if child.SandboxPolicy.Network || slices.Contains(child.SandboxPolicy.Writable, escaped) || !strings.Contains(w.all(), "not trusted") {
+		t.Fatalf("a copy of the trusted object reused the parent's trust: %+v\n%s", child.SandboxPolicy, w.all())
+	}
+}
+
+// TestNestedLaneCopyInsideTheLaneKeepsTrust: a worktree lane checks out its
+// own copy of the trusted file; when every writable entry stays inside the
+// lane the copy reaches nothing new, so the parent's trust carries over
+// (Aikido 806869483).
+func TestNestedLaneCopyInsideTheLaneKeepsTrust(t *testing.T) {
+	home := setupHome(t)
+	repo := t.TempDir()
+	const file = `{"sandbox":{"network":true,"writable":["build"]}}`
+	write(t, filepath.Join(repo, ".celeste", "config.json"), file)
+	absRepo, _ := filepath.Abs(repo)
+	if err := hooks.LoadTrust(home).Approve(hooks.SandboxSource(filepath.Join(absRepo, ".celeste", "config.json"), `{"network":true,"writable":["build"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	env, _ := setupWithCfg(t, ModeAgent, sandboxCfg(&config.Sandbox{Network: boolPtr(false)}), repo)
+
+	lane := filepath.Join(repo, ".celeste", "worktrees", "fire")
+	write(t, filepath.Join(lane, ".celeste", "config.json"), file)
+	w := &warnings{}
+	child, err := env.Nested(NestedOptions{Workspace: lane, Warn: w.add})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if !child.SandboxPolicy.Network || strings.Contains(w.all(), "not trusted") {
+		t.Fatalf("a lane's copy that stays inside the lane keeps the parent's trust: %+v\n%s", child.SandboxPolicy, w.all())
 	}
 }

@@ -4,6 +4,7 @@
     python3 scripts/sync_persona.py             # rebuild at the pins, seal, install lore
     python3 scripts/sync_persona.py --check     # rebuild at the pins and compare (needs the key)
     python3 scripts/sync_persona.py --no-lore   # leave the local lore alone
+    python3 scripts/sync_persona.py --export-lore DIR   # new private directory, pins only, no key
     PERSONA_CORE_COMMIT=<sha> python3 scripts/sync_persona.py   # move a pin
 
 Needs checkouts of celeste-core-persona and celeste-persona-container
@@ -118,11 +119,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="compare instead of writing")
     ap.add_argument("--no-lore", action="store_true", help="do not install lore")
+    ap.add_argument("--export-lore", type=Path, help="export pinned lore only to a new directory outside the checkout")
     a = ap.parse_args()
+    if a.export_lore and (a.check or a.no_lore):
+        ap.error("--export-lore runs alone")
     core = Path(os.environ.get("PERSONA_CORE", REPO.parent / "celeste-core-persona"))
     container = Path(os.environ.get("PERSONA_CONTAINER", REPO.parent / "celeste-persona-container"))
     pins = json.loads((DEST / "SOURCE.json").read_text()) if (DEST / "SOURCE.json").is_file() else {}
-    if a.check:
+    if a.check or a.export_lore:
         core_ref, cont_ref = pins.get("core_commit"), pins.get("container_commit")
     else:
         core_ref = os.environ.get("PERSONA_CORE_COMMIT") or pins.get("core_commit")
@@ -131,8 +135,13 @@ def main():
         raise SystemExit("no pins: set PERSONA_CORE_COMMIT and PERSONA_CONTAINER_COMMIT for the first sync")
     core_commit = git(core, "rev-parse", "--verify", core_ref + "^{commit}")
     cont_commit = git(container, "rev-parse", "--verify", cont_ref + "^{commit}")
-    lore_dir = Path(os.environ.get("PERSONA_LORE_DIR", Path.home() / ".celeste" / "persona-lore"))
-    if not (a.check or a.no_lore):
+    if a.export_lore:
+        lore_dir = a.export_lore.expanduser().resolve()
+        if inside_repo(lore_dir) or lore_dir.exists() or not lore_dir.parent.is_dir():
+            ap.error("choose a new directory outside this repository under an existing private parent")
+    else:
+        lore_dir = Path(os.environ.get("PERSONA_LORE_DIR", Path.home() / ".celeste" / "persona-lore"))
+    if not (a.check or a.no_lore or a.export_lore):
         check_lore_dir(lore_dir)
     with tempfile.TemporaryDirectory(prefix="persona-sync-") as tmp:
         tmp = Path(tmp)
@@ -140,6 +149,12 @@ def main():
             raise SystemExit("the temporary directory is inside the repository; set TMPDIR elsewhere")
         with_lore = not (a.check or a.no_lore)
         plain, lore, handoff = build(core, container, core_commit, cont_commit, with_lore, tmp)
+        if a.export_lore:
+            # copytree requires a new destination. Never replace installed files
+            # or mark a review copy as owned by the automatic installer.
+            shutil.copytree(lore, lore_dir)
+            print(f"exported {sum(1 for _ in lore_dir.rglob('*.md'))} pinned lore files")
+            return
         if a.check:
             personaseal("check", plain)
             if not HANDOFF.is_file() or HANDOFF.read_bytes() != handoff:

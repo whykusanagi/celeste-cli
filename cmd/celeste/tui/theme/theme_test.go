@@ -24,3 +24,19 @@ func TestUnknownKey(t *testing.T) {
 		t.Errorf("Hex(unknown) = %q, want empty", got)
 	}
 }
+
+func TestThemeRoles(t *testing.T) {
+	if !palette.valid() || Semantic("decoded") != "#ffffff" || Surface("surface") != "#12121a" {
+		t.Fatal("wrong release")
+	}
+	p := palette
+	p.Surfaces = nil
+	if p.valid() {
+		t.Fatal("accepted missing surface")
+	}
+	p = palette
+	p.SemanticUse = map[string]string{"decoded": "cyan"}
+	if p.valid() {
+		t.Fatal("accepted incomplete palette")
+	}
+}

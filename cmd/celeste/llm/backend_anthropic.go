@@ -256,14 +256,16 @@ func (b *AnthropicBackend) build(messages []tui.ChatMessage, tools []tui.SkillDe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	req := anthropicRequest{gen: b.promptGen}
-	if b.promptChanged && hasProviderBlocks(messages) {
+	// A saved chat may predate an opt-out. The compacted prefix has a
+	// neutral summary, but later signatures are bound to its original form.
+	if (b.promptChanged && hasProviderBlocks(messages)) || (!b.config.NativeCompaction && b.hasCompaction(messages)) {
 		messages = tui.StripProviderBlocks(messages)
 		req.stripped = true
 	}
 	req.messages = messages
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(b.config.Model),
-		MaxTokens: b.maxTokens(),
+		MaxTokens: int64(outputLimit(b.config, int(b.maxTokens()))),
 		Messages:  b.convertMessages(messages),
 	}
 
@@ -324,11 +326,14 @@ func (b *AnthropicBackend) open(ctx context.Context, messages []tui.ChatMessage,
 	for {
 		req, opts := b.prepare(messages, tools)
 		if req.stripped {
-			tui.LogInfo("anthropic: the system prompt changed; replayed blocks are dropped from here on")
+			tui.LogInfo("anthropic: the system prompt or compaction policy changed; replayed blocks are dropped from here on")
 			rejected = true
 		}
 		messages = req.messages
 		gen := req.gen
+		if b.config.NativeCompaction && b.hasCompaction(messages) {
+			opts = append(opts, option.WithHeaderAdd("anthropic-beta", compactBeta))
+		}
 		s := b.client.Messages.NewStreaming(ctx, req.params, opts...)
 		if s.Next() {
 			b.clearPromptChanged(gen)
@@ -342,8 +347,8 @@ func (b *AnthropicBackend) open(ctx context.Context, messages []tui.ChatMessage,
 		s.Close()
 		body, bad := anthropicBadRequest(err)
 		switch {
-		case bad && !retriedStrip && b.replays(messages) && isThinkingRejection(body):
-			tui.LogInfo("anthropic: replayed thinking was refused; resending without it")
+		case bad && !retriedStrip && b.replays(messages) && (isThinkingRejection(body) || (b.hasCompaction(messages) && isCompactionRejection(body))):
+			tui.LogInfo("anthropic: provider rejected saved blocks, retrying with plain history")
 			messages = tui.StripProviderBlocks(messages)
 			rejected, retriedStrip = true, true
 		case bad && !retriedBeta && len(opts) > 0 && isBindingBetaRejection(body):
@@ -553,6 +558,12 @@ func (b *AnthropicBackend) applyThinkingConfig(params *anthropic.MessageNewParam
 		if budget <= 0 {
 			budget = 8192 // default budget
 		}
+		if params.MaxTokens > 0 && int64(budget) >= params.MaxTokens {
+			if params.MaxTokens <= 1024 {
+				return
+			}
+			budget = int(params.MaxTokens) - 1
+		}
 		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(budget))
 	}
 }
@@ -635,6 +646,7 @@ func (b *AnthropicBackend) SendMessageSync(ctx context.Context, messages []tui.C
 		inputJSON string
 	}
 	blocks := make(map[int64]*blockState)
+	toolUses := 0 // tool_use blocks so far, for the cap
 	var tracker usageTracker
 
 	for stream.Next() {
@@ -645,6 +657,12 @@ func (b *AnthropicBackend) SendMessageSync(ctx context.Context, messages []tui.C
 		case "content_block_start":
 			cb := event.ContentBlock
 			bs := &blockState{blockType: cb.Type}
+			if cb.Type == "tool_use" {
+				if err := checkToolCallIndex(toolUses); err != nil {
+					return nil, err
+				}
+				toolUses++
+			}
 			switch cb.Type {
 			case "tool_use":
 				bs.id = cb.ID
@@ -661,7 +679,9 @@ func (b *AnthropicBackend) SendMessageSync(ctx context.Context, messages []tui.C
 			case "text":
 				result.Content += event.Delta.Text
 			case "tool_use":
-				bs.inputJSON += event.Delta.PartialJSON
+				if err := appendToolArgs(&bs.inputJSON, event.Delta.PartialJSON); err != nil {
+					return nil, err
+				}
 			}
 
 		case "content_block_stop":
@@ -729,6 +749,7 @@ func (b *AnthropicBackend) SendMessageStream(ctx context.Context, messages []tui
 		inputJSON string
 	}
 	blocks := make(map[int64]*blockState)
+	toolUses := 0 // tool_use blocks so far, for the cap
 	var tracker usageTracker
 
 	for stream.Next() {
@@ -740,6 +761,10 @@ func (b *AnthropicBackend) SendMessageStream(ctx context.Context, messages []tui
 			cb := event.ContentBlock
 			bs := &blockState{blockType: cb.Type}
 			if cb.Type == "tool_use" {
+				if err := checkToolCallIndex(toolUses); err != nil {
+					return err
+				}
+				toolUses++
 				bs.id = cb.ID
 				bs.name = cb.Name
 			}
@@ -758,7 +783,9 @@ func (b *AnthropicBackend) SendMessageStream(ctx context.Context, messages []tui
 				})
 				isFirst = false
 			case "tool_use":
-				bs.inputJSON += event.Delta.PartialJSON
+				if err := appendToolArgs(&bs.inputJSON, event.Delta.PartialJSON); err != nil {
+					return err
+				}
 			}
 
 		case "content_block_stop":
@@ -836,6 +863,7 @@ func (b *AnthropicBackend) SendMessageStreamEvents(ctx context.Context, messages
 		inputJSON string
 	}
 	blocks := make(map[int64]*blockState)
+	toolUses := 0 // tool_use blocks so far, for the cap
 	var tracker usageTracker
 
 	for stream.Next() {
@@ -846,6 +874,12 @@ func (b *AnthropicBackend) SendMessageStreamEvents(ctx context.Context, messages
 		case "content_block_start":
 			cb := event.ContentBlock
 			bs := &blockState{blockType: cb.Type}
+			if cb.Type == "tool_use" {
+				if err := checkToolCallIndex(toolUses); err != nil {
+					return err
+				}
+				toolUses++
+			}
 			switch cb.Type {
 			case "tool_use":
 				bs.id = cb.ID
@@ -873,7 +907,9 @@ func (b *AnthropicBackend) SendMessageStreamEvents(ctx context.Context, messages
 				}
 			case "tool_use":
 				if event.Delta.PartialJSON != "" {
-					bs.inputJSON += event.Delta.PartialJSON
+					if err := appendToolArgs(&bs.inputJSON, event.Delta.PartialJSON); err != nil {
+						return err
+					}
 					callback(StreamEvent{
 						Type:       EventToolUseInputDelta,
 						ToolUseID:  bs.id,
@@ -962,6 +998,9 @@ func (b *AnthropicBackend) convertMessages(messages []tui.ChatMessage) []anthrop
 		switch msg.Role {
 		case "user":
 			var blocks []anthropic.ContentBlockParamUnion
+			for _, im := range msg.Images {
+				blocks = append(blocks, anthropic.NewImageBlockBase64(im.MediaType(), im.Base64()))
+			}
 
 			// Check for image metadata.
 			if img, note, ok := fitToolImage(msg.Metadata, lim); ok {

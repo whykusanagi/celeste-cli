@@ -24,9 +24,7 @@ func TestBashToolProperties(t *testing.T) {
 }
 
 func TestBashToolExecuteSimpleCommand(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash tool uses sh -c which is not available on Windows")
-	}
+
 	bt := NewBashTool(t.TempDir(), nil)
 	result, err := bt.Execute(context.Background(), map[string]any{
 		"command": "echo hello",

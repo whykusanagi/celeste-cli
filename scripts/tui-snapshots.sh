@@ -23,18 +23,25 @@ mkdir -p "$OUT"
 # Absolutize: `go test` runs with cwd = the package dir, so a relative
 # TUI_SNAPSHOT_DIR would resolve under cmd/celeste/tui/, not the repo root.
 OUT="$(cd "$OUT" && pwd)"
-rm -f "$OUT"/*.ansi "$OUT"/*.png 2>/dev/null || true
+work="$(mktemp -d "$OUT/.render.XXXXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
 
 # 1. Render components -> colored .ansi files (forces truecolor in the harness).
-TUI_SNAPSHOT_DIR="$OUT" go test ./cmd/celeste/tui/ -run TestRenderSmoke -count=1 >/dev/null
+env -u NO_COLOR CLICOLOR_FORCE=1 TUI_SNAPSHOT_DIR="$work" go test ./cmd/celeste/tui/ -run TestRenderSmoke -count=1 >/dev/null
 
 # 2. Freeze each .ansi -> .png.
 count=0
-for f in "$OUT"/*.ansi; do
-	freeze --language ansi "$f" -o "${f%.ansi}.png" >/dev/null
+for f in "$work"/*.ansi; do
+	# freeze honors NO_COLOR even for a file with embedded truecolor.
+	# Scope the override to the snapshot commands. Keep CLI preferences intact.
+	env -u NO_COLOR CLICOLOR_FORCE=1 freeze --language ansi "$f" -o "${f%.ansi}.png" >/dev/null
+	mv "${f%.ansi}.png" "$OUT/"
 	count=$((count + 1))
 done
-rm -f "$OUT"/*.ansi
+if ((count == 0)); then
+	echo "error: no TUI snapshots rendered" >&2
+	exit 1
+fi
 
 echo "✅ $count TUI snapshots → $OUT/"
 for p in "$OUT"/*.png; do echo "   $p"; done

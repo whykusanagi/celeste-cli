@@ -190,15 +190,10 @@ func GenerateImage(config Config, prompt string, params map[string]interface{}) 
 	}, nil
 }
 
-// UpscaleImage upscales an image using Venice.ai.
-func UpscaleImage(config Config, imagePath string, params map[string]interface{}) (*MediaResponse, error) {
+// UpscaleImageData upscales image bytes the caller read (the tool reads
+// them no-follow, inside the workspace).
+func UpscaleImageData(config Config, imageData []byte, params map[string]interface{}) (*MediaResponse, error) {
 	url := config.BaseURL + "/image/upscale"
-
-	// Read image file
-	imageData, err := os.ReadFile(imagePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read image: %w", err)
-	}
 
 	// Convert to base64
 	imageBase64 := base64.StdEncoding.EncodeToString(imageData)

@@ -80,7 +80,9 @@ func (defaultCommandRunner) RunACP(args []string)           { runACPCommand(args
 func main() {
 	// A `go install` build becomes the official release binary first (W5
 	// rulings 25–27); on success this does not return on unix.
-	newUpgradeHook().beforeRun(os.Args)
+	if cmd, ok := commandWord(os.Args[1:]); !ok || cmd != "agent" || !managedArgs(os.Args[1:]) {
+		newUpgradeHook().beforeRun(os.Args)
+	}
 	// No home directory fails closed (Aikido 806869780): every
 	// ~/.celeste path would otherwise resolve against the current
 	// directory, trusting a checkout's ./.celeste as the user's own.
@@ -91,6 +93,9 @@ func main() {
 	// A local server's reported context window replaces the 8,192 guess
 	// (#310). Only the binary asks: tests talk to fake servers.
 	config.EnableLocalWindowProbe()
+	// Protect existing profiles when trying a local test binary. A preview
+	// can still exercise the same first-use path in a disposable home.
+	config.EnableCredentialMigration(!strings.Contains(Version, "-test.") || os.Getenv("CELESTE_TEST_KEYCHAIN") == "1")
 	os.Exit(run(os.Args[1:], defaultCommandRunner{}, os.Stdout, os.Stderr))
 }
 
@@ -125,6 +130,10 @@ func run(args []string, runner commandRunner, stdout, stderr io.Writer) int {
 	}
 
 	switch command {
+	case "tui":
+		return runTUISelfCheck(cmdArgs, stdout, stderr)
+	case "shell":
+		return runShellStatus(cmdArgs, stdout, stderr)
 	case "chat":
 		runner.RunChat()
 	case "config":
@@ -229,6 +238,13 @@ var freeTextSubcommands = map[string]bool{
 // of a subcommand with a flag set lists every flag it parses
 // (TestSubcommandUsage_ListsEveryFlag).
 var subcommandUsage = map[string]string{
+	"tui": `Usage: celeste tui selfcheck [--json]
+
+Run offline input and rendering checks without a terminal or provider.`,
+	"shell": `Usage: celeste shell [--json]
+
+Check the active interpreter without starting a chat.
+Use celeste --shell <name> shell to test an explicit selection.`,
 	"message": messageUsage,
 	"msg":     messageUsage,
 	"chat": `Usage: celeste chat
@@ -241,17 +257,22 @@ config.<name>.json with -config <name>).
 
 Profiles:
   --show                     show the current configuration
+  --limits [model]           refresh the profile's model limits and capabilities as JSON
   --list                     list all config profiles
   --init <provider>          create a profile (openai, grok, elevenlabs, venice, sakana, digitalocean)
   --set-default              make this profile the default when no -config is given
 Connection:
-  --set-key <key>            set the API key
+  --set-key <key>            legacy API key argument (visible in shell history)
+  --set-key-stdin            read the API key from a hidden prompt or stdin
+  --delete-key               delete the selected profile's provider API key
+  --delete-typesafe-key      remove the saved shared TypeSafe key
+  --migrate-keychain         migrate profile and TypeSafe credentials (preview)
   --set-url <url>            set the API URL
   --set-model <model>        set the model
   --set-max-tool-iterations N  set the chat's tool-loop turn cap
   --set-context-limit N      set the context window in tokens (0 uses the model default)
   --set-timeout <seconds>    fail a request after this long without data (0 = default: 60, or 600 for a local server)
-  --set-management-key <key> set the xAI Management API key for collections
+  --set-management-key       set the xAI Management API key for collections (read from stdin or a prompt)
   --set-google-credentials <file>  set a Google Cloud service account JSON file
   --use-google-adc           use Google Application Default Credentials
 Chat:
@@ -304,10 +325,16 @@ Lists the AI providers and their default models.
 	"collections": `Usage: celeste collections <list|create|upload|delete|enable|disable|show> [args]
 
 Manages xAI collections (needs an xAI management key:
-celeste config --set-management-key <key>).`,
+celeste config --set-management-key, then paste the key).`,
 	"agent": `Usage: celeste agent --goal "<task>" [flags]
        celeste agent <task words>
        celeste agent --resume <run-id>
+       celeste agent --access review --goal-file - --output jsonl
+       celeste agent --resume <review-id> --max-turns N --output jsonl
+       celeste agent --status <review-id> --output json
+       celeste agent --reconcile <review-id> --output json
+       celeste agent --reverify <review-id> --sandbox required --contract <file> --check ID=COMMAND
+       celeste agent --verify-assembly <review-id> --artifact <digest> --sandbox required --contract <file> --check ID=COMMAND
        celeste agent --list-runs
        celeste agent --eval <cases.json>
        celeste agent --benchmark <suite.json> [--benchmark-out <report.json>]
@@ -315,6 +342,18 @@ celeste config --set-management-key <key>).`,
 Runs an autonomous agent loop until the task is done.
 
 Task:
+  --access review             read-only text snapshot, no shell, hooks or MCP
+  --access edit               one proposed patch with caller-bound checks
+  --contract <path>           JSON contract outside the workspace
+  --sandbox required          mandatory for edit (macOS only)
+  --check <id=command>        trusted /bin/sh check, repeat by criterion
+  --status <review-id>        inspect a managed run in its original workspace
+  --reverify <review-id>      recheck an observed edit with fresh caller bindings
+  --reconcile <review-id>     record interrupted edit evidence without replay
+  --verify-assembly <id>      repeat all bound checks without writing the project
+  --artifact <digest>         required snapshot SHA-256 for assembly verification
+  --repair-attempts <N>       authorize up to two corrections (default zero)
+  --output <jsonl|json>       review event stream or status object
   --goal <text>               the task
   --goal-file <path>          read the task from a file
   --resume <run-id>           resume an earlier run
@@ -358,14 +397,24 @@ Builds or updates the code graph index for the current directory.
   rebuild  delete the index and build it from scratch
   status   show the index's summary without changing it
   reset    delete the index`,
-	"serve": `Usage: celeste [-config <name>] serve [--sse [--port N] [--remote] [--cert <file> --key <file>]]
+	"serve": `Usage: celeste [-config <name>] serve [--workspace <dir>] [--sse [--token-keychain] [--port N] [--remote] [--cert <file> --key <file>]]
 
 Starts the MCP server, on stdio by default.
-  --sse          use the SSE transport instead of stdio
-  --port N       the SSE port (default 8420)
-  --remote       bind to 0.0.0.0 for network access (needs --cert and --key)
-  --cert <file>  TLS certificate file
-  --key <file>   TLS private key file`,
+Its workspace is --workspace, else the current directory. Started without
+--workspace in home, a filesystem root or a directory holding .ssh, .aws,
+.gnupg, .config/gcloud or .kube, it serves ~/celeste-workspace instead.
+A sensitive --workspace is served as chosen, with a warning.
+  --workspace <dir>  the directory to serve
+  --sse              use the SSE transport instead of stdio
+  --token-keychain   new or imported default SSE bearer. Use on every start.
+  --token-import     use alone to transfer an existing private server.token to
+                     the OS keychain. Keep the original until clients switch.
+  --token-stdout     use alone to pipe that keychain bearer to a trusted client.
+                     Never send this pipe to a logger or terminal.
+  --port N           the SSE port (default 8420)
+  --remote           bind to 0.0.0.0 for network access (needs --cert and --key)
+  --cert <file>      TLS certificate file
+  --key <file>       TLS private key file`,
 	"costs": `Usage: celeste costs
 
 Shows the cost breakdown of the current session.`,
@@ -386,7 +435,7 @@ Lists saved chat sessions, or opens the chat UI on the one given.`,
 	"mcp": `Usage: celeste mcp list
        celeste mcp trust [--yes] <server>
        celeste mcp untrust <server>
-       celeste mcp install [--client <name>] [--dry-run] [--port N]
+       celeste mcp install [--client <name>] [--dry-run] [--port N] [--workspace <dir>]
 
 list shows the MCP servers configured in your home and this directory: each
 one's source, transport, enabled and trusted flags, whether a workspace
@@ -400,9 +449,10 @@ approval or decline, so the chat asks again.
 
 install adds celeste to MCP clients' configs.
   --client <name>  all (the default), claude-desktop, claude-code, cursor,
-                   celeste-cli or codex
+                   celeste-cli, codex or agy (codex and agy print setup only)
   --dry-run        print the changes without writing them
-  --port N         configure the SSE transport on this port instead of stdio`,
+  --port N         configure the SSE transport on this port instead of stdio
+  --workspace <dir>  the directory the server works in (warns if sensitive)`,
 	"hooks": strings.TrimRight(hooksUsage, "\n"),
 	"acp": `Usage: celeste [-config <name>] acp
 
@@ -440,7 +490,18 @@ func unknownCommandMessage(word string) string {
 	return b.String()
 }
 
+var shellOverride string
+
+func loadRunConfig() (*config.Config, error) {
+	cfg, err := config.LoadNamedWithEnv(configName)
+	if err == nil {
+		cfg.ShellOverride = shellOverride
+	}
+	return cfg, err
+}
+
 func resetGlobalFlags() {
+	shellOverride = ""
 	configName = ""
 	maxToolIterationsOverride = 0
 }
@@ -477,6 +538,17 @@ func extractGlobalFlags(args []string, stderr io.Writer) ([]string, error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case len(filtered) == 0 && (a == "--shell" || strings.HasPrefix(a, "--shell=")):
+			value, ok := strings.CutPrefix(a, "--shell=")
+			if !ok && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			if value == "" || value == "--shell" || strings.HasPrefix(value, "-") {
+				return nil, errors.New("--shell requires an interpreter name or absolute path")
+			}
+			shellOverride = value
+			continue
 		case a == "-config" && i+1 < len(args):
 			configName = args[i+1]
 			i++

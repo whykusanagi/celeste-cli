@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/atomicfile"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/privfs"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 )
@@ -23,18 +21,22 @@ type TodoItem struct {
 
 // TodoStore is a thread-safe file-backed store for todo items.
 type TodoStore struct {
-	tasks    []TodoItem
-	nextID   int
-	mu       sync.Mutex
-	filePath string // empty = in-memory only
+	tasks     []TodoItem
+	nextID    int
+	mu        sync.Mutex
+	filePath  string // empty = in-memory only
+	workspace string
 }
+
+var todoFile = filepath.Join(".celeste", "tasks.json")
 
 // NewTodoStore creates a TodoStore. If workspace is non-empty, persists to
 // .celeste/tasks.json in the workspace directory.
 func NewTodoStore(workspace string) *TodoStore {
 	s := &TodoStore{nextID: 1}
 	if workspace != "" {
-		s.filePath = filepath.Join(workspace, ".celeste", "tasks.json")
+		s.workspace = workspace
+		s.filePath = filepath.Join(workspace, todoFile)
 		s.load()
 	}
 	return s
@@ -42,7 +44,7 @@ func NewTodoStore(workspace string) *TodoStore {
 
 // load reads tasks from disk.
 func (s *TodoStore) load() {
-	data, err := os.ReadFile(s.filePath)
+	data, err := readStateFile(s.workspace, todoFile)
 	if err != nil {
 		return
 	}
@@ -66,14 +68,13 @@ func (s *TodoStore) save() {
 	if s.filePath == "" {
 		return
 	}
-	// Owner-only; an existing project .celeste directory is left as it is.
-	os.MkdirAll(filepath.Dir(s.filePath), privfs.DirPerm)
 	state := struct {
 		Tasks  []TodoItem `json:"tasks"`
 		NextID int        `json:"next_id"`
 	}{Tasks: s.tasks, NextID: s.nextID}
 	data, _ := json.MarshalIndent(state, "", "  ")
-	_ = atomicfile.Write(s.filePath, data, privfs.FilePerm)
+	// Owner-only; an existing project .celeste directory is left as it is.
+	_ = writeStateFile(s.workspace, todoFile, data, privfs.DirPerm, privfs.FilePerm)
 }
 
 // Create adds a new todo item and returns it.

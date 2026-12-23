@@ -40,3 +40,23 @@ func fakeSessionClock(t *testing.T, base time.Time) string {
 	t.Cleanup(func() { sessionClock = prev })
 	return fmt.Sprintf("%d", base.Add(time.Microsecond).UnixNano())
 }
+
+func TestMergeSessionsKeepsParallelResultsBesideTheirCall(t *testing.T) {
+	stateHome(t)
+	at := func(n int64) time.Time { return time.Unix(n, 0) }
+	a := &Session{Messages: []SessionMessage{
+		{Role: "assistant", Timestamp: at(1), ToolCalls: []SessionToolCall{{ID: "a"}, {ID: "b"}}},
+		{Role: "tool", Timestamp: at(3), ToolCallID: "b"},
+		{Role: "tool", Timestamp: at(5), ToolCallID: "a"},
+		{Role: "assistant", Timestamp: at(6), Content: "done"},
+	}}
+	b := &Session{Messages: []SessionMessage{
+		{Role: "tool", Timestamp: at(1), ToolCallID: "a", Content: "stray"},
+		{Role: "user", Timestamp: at(2), Content: "other"},
+		{Role: "assistant", Timestamp: at(4), Content: "other answer"},
+	}}
+	got := NewSessionManager().MergeSessions(a, b).Messages
+	if len(got) != 6 || len(got[0].ToolCalls) != 2 || got[1].ToolCallID != "b" || got[2].ToolCallID != "a" || got[2].Content != "" || got[3].Content != "other" || got[4].Content != "other answer" || got[5].Content != "done" {
+		t.Fatalf("interleaved tool exchange: %+v", got)
+	}
+}

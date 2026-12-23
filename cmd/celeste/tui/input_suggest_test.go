@@ -15,6 +15,14 @@ func TestSuggestionsCoverHandledCommands(t *testing.T) {
 		{"/dif", "diff"},
 		{"/init ", "init agents"},
 		{"/init a", "init agents"},
+		{"/agents c", "agents check"},
+		{"/attach --c", "attach --clipboard"},
+		{"/limits r", "limits refresh"},
+		{"/links o", "links open"},
+		{"/run d", "run diff"},
+		{"/run i", "run impact"},
+		{"/shell r", "shell refresh"},
+		{"/split o", "split off"},
 	}
 	for _, c := range cases {
 		if got := computeSuggestions(c.input); !slices.Contains(got, c.want) {

@@ -52,10 +52,7 @@ func runHook(ctx context.Context, def Definition, dir string, payload map[string
 
 	var proc *exec.Cmd
 	if def.Protocol == ProtocolV1 {
-		toolName, _ := payload["tool_name"].(string)
-		input, _ := payload["tool_input"].(map[string]any)
-		workspace, _ := payload["workspace"].(string)
-		proc = v1Command(ctx, expandTemplateVars(def.Command, workspace, toolName, input))
+		proc = v1Command(ctx, expandTemplateVars(def.Command))
 	} else {
 		proc = shellCommand(ctx, def.Command)
 	}

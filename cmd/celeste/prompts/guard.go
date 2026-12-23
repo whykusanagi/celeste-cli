@@ -6,18 +6,17 @@ import (
 	"sync"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
+	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 )
 
 // guardDivisor: a persona profile may take at most a quarter of the
 // resolved context window (spec W5 "Small-window guard").
-const guardDivisor = 4
+const guardDivisor = ctxmgr.PersonaDivisor
 
 // offDivisor: lite, the smallest profile with a voice, stays while it fits
-// in half the window, even over a quarter (W5 ruling 1: the built lite is
-// ~3k tokens, and the spec gives chat lite at 8,192). In a window smaller
-// than that the persona falls to off: identity, the honesty rule and the
-// voice boundary (personaStatic), never nothing.
-const offDivisor = 2
+// in half the window, even over a quarter (W5 ruling 1). Below that
+// threshold personaStatic retains identity, honesty and the voice boundary.
+const offDivisor = ctxmgr.LiteDivisor
 
 // stepDown is the order the guard walks, one level at a time. Off is the
 // floor; a prompt asked for at off is never stepped.
@@ -29,8 +28,8 @@ var stepDown = []Profile{ProfileFull, ProfileSpine, ProfileLite}
 // half of it. When it stepped, the second result is the guard's notice:
 // returned once per (want, chosen, window) per process (ruling 7). The
 // guard does not log it: the caller shows it, or logs it when it has
-// nowhere to show it, so each run reports it once (#321). Sizes are the
-// container's estimate, len(system_prompt)/4.
+// nowhere to show it, so each run reports it once (#321). The guard uses
+// the shared context estimator on the loaded system prompt.
 func selectProfile(want Profile, window int) (*PersonaProfile, string) {
 	pp := mustProfile(want)
 	i := slices.Index(stepDown, want)

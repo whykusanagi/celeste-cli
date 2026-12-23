@@ -18,16 +18,14 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/codegraph"
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/collections"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/commands"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/grimoire"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/textutil"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/permissions"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/providers"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools/mcp"
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/venice"
 )
 
 // The typing animation ticks at 20fps; typing_speed (see typing_settings.go,
@@ -41,6 +39,24 @@ const modalWaitTickInterval = time.Second
 
 // AppModel is the root model for the Celeste TUI application.
 type AppModel struct {
+	indexScan     *indexScan
+	pasteFrame    string
+	nextBudget    int
+	capped        bool
+	reference     *referencePane
+	changes       *changePane
+	lastOperation *runOperation
+	listedLinks   []resource
+	reader        *resourceReader
+	peek          bool
+	shell         shellrun.Selection
+	shellPicker   *shellPicker
+	shellProbe    tea.Cmd
+	pendingShell  *shellrun.Selection
+	gallery       *imageGallery
+	images        []UserImage
+	imageRead     *imageRead
+	imageTarget   string
 	// Sub-components
 	header           HeaderModel
 	chat             ChatModel
@@ -114,11 +130,15 @@ type AppModel struct {
 	// user messages at the next tool boundary; follow-ups are sent, one at a
 	// time, once the turn finishes. Steers still queued when the turn ends
 	// are sent first, as one message.
+	pending       *queuePanel
 	steerQueue    []string
 	followUpQueue []string
 	// dispatchPending is set while a queued message is on its way back in as
 	// a SendMessageMsg, so the dispatcher doesn't send a second one first.
 	dispatchPending bool
+	// A rejected profile change must not dispatch the next queued prompt
+	// to the previous account. An explicit switch releases the queue.
+	endpointQueuePaused bool
 	// interrupted is set by Esc: tools already running finish, queued ones
 	// are skipped, and no follow-up request is sent for the turn.
 	interrupted bool
@@ -180,6 +200,9 @@ type AppModel struct {
 	collectionsModel *CollectionsModel
 	menuModel        *MenuModel
 	skillsBrowser    *SkillsBrowserModel
+	inspector        runInspector
+	feedFocus        bool
+	feedHeight       int
 	graphModel       *GraphModel
 	memoryManager    *MemoryManagerModel
 	personaPanel     *PersonaPanelModel
@@ -188,6 +211,8 @@ type AppModel struct {
 
 	// Code graph indexer (for /graph view)
 	codeGraphIndexer *codegraph.Indexer
+	indexJob         *indexJob
+	offerIndex       bool
 
 	// Split panel for orchestrator/agent view
 	splitPanel     *SplitPanel
@@ -313,15 +338,17 @@ type OrchestratorCommandRunner interface {
 
 // SubagentInfo is a TUI-facing view of a subagent run.
 type SubagentInfo struct {
-	ID      string
-	TaskID  string
-	Name    string
-	Element string
-	Status  string // "waiting", "running", "completed", "failed"
-	Turns   int
-	Elapsed time.Duration
-	Type    string // explore, general or review; "" for an untyped run
-	Summary string // a typed run's result summary
+	Required, Optional          []string
+	ManagedRun, Owner, ReturnTo string
+	ID                          string
+	TaskID                      string
+	Name                        string
+	Element                     string
+	Status                      string // "waiting", "running", "completed", "failed"
+	Turns                       int
+	Elapsed                     time.Duration
+	Type                        string // explore, general or review; "" for an untyped run
+	Summary                     string // a typed run's result summary
 }
 
 // agentSummaryLine is a typed subagent's summary as one /agents line: its
@@ -374,6 +401,9 @@ type RewindResult struct {
 	// Restored names the files restored (also on an error: those
 	// restored before it).
 	Restored []string
+	// NotBackedUp names the files left as they are: they were too large
+	// to back up before the change.
+	NotBackedUp []string
 	// Partial: the store had already evicted the changes of some of the
 	// calls (its cap), so they were not restored.
 	Partial bool
@@ -474,6 +504,7 @@ func (m AppModel) Init() tea.Cmd {
 		m.input.Init(),
 		tea.EnterAltScreen,
 		gitFetchCmd(m.workDir),
+		m.shellProbe,
 		check,
 	)
 }
@@ -599,7 +630,6 @@ func (m AppModel) statusLineView(skillsCount int) string {
 		View()
 }
 
-// Update implements tea.Model.
 // Update implements tea.Model. After handling msg it sends the next queued
 // message if the turn has finished (#172).
 func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -608,7 +638,35 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return model, cmd
 	}
+	// A session switch also retires a pending asynchronous file read.
+	if m.currentSession != am.currentSession {
+		am.stopIndexScan()
+		am.clearImageDraft()
+		am.shellPicker = nil
+		am.inspector.close()
+		am.lastOperation = nil
+		am.changes = nil
+		am.gallery = nil
+		am.nextBudget, am.capped = 0, false
+		am.listedLinks = nil
+		am.reader = nil
+		am.peek = false
+		am.pending = nil
+	}
+	if am.pendingShell != nil && !am.shellBusy() {
+		am.finishShellProbe()
+	}
+	am.syncReviewLayout()
 	am, next := am.dispatchQueued()
+	// Bubble Tea asks for a view after every key. An unmarked CRLF paste
+	// can deliver thousands of keys. Reuse a sanitized frame until the
+	// next refresh, but always redraw on resize, prompts and other events.
+	if _, key := msg.(tea.KeyMsg); !key || !am.input.capture {
+		am.pasteFrame = ""
+	} else if am.pasteFrame == "" {
+		am.pasteFrame = termsafe.Styled(am.frame())
+		cmd = tea.Batch(cmd, tea.Tick(33*time.Millisecond, func(time.Time) tea.Msg { return pasteRefresh{} }))
+	}
 	if next == nil {
 		return am, cmd
 	}
@@ -616,20 +674,27 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmds []tea.Cmd
+	// A removal receipt applies only until the next interaction.
+	if _, key := msg.(tea.KeyMsg); key && m.status.text == imageRemovedStatus {
+		m.status = m.status.SetText("Ready")
+	}
 
-	// Always propagate WindowSizeMsg to parent layout regardless of viewMode.
-	// Sub-views eat all messages via early return, which means terminal resizes
-	// during /graph, /memories, /skills etc. leave the header with stale width.
-	if sizeMsg, isResize := msg.(tea.WindowSizeMsg); isResize {
-		m.width = sizeMsg.Width
-		m.height = sizeMsg.Height
-		m.ready = true
-		m.header = m.header.SetWidth(m.width)
-		m.chat = m.chat.SetSize(m.width, m.height-18)
-		m.input = m.input.SetWidth(m.width)
-		m.status = m.status.SetWidth(m.width)
-		// Don't return — let sub-views also handle the resize
+	// An edit or navigation key breaks the double Ctrl+C gesture.
+	if k, ok := msg.(tea.KeyMsg); ok && k.Type != tea.KeyCtrlC && m.interruptPending {
+		m.interruptPending = false
+		if m.status.text == quitHint || m.status.text == cancelledQuitHint {
+			m.status = m.status.SetText("Ready")
+		}
+	}
+
+	// A resize must reach both the parent and the active subview. Otherwise
+	// closing a picker can restore a chat sized for the previous terminal.
+	if size, ok := msg.(tea.WindowSizeMsg); ok {
+		m.resize(size)
+		if model, cmd := m.routeSubview(msg); model != nil {
+			return model, cmd
+		}
+		return m.finishUpdate(nil)
 	}
 
 	// The tick chain's bookkeeping runs before a sub-view can eat the tick
@@ -652,6 +717,87 @@ func (m AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	switch event := msg.(type) {
+	case MCPConnectResultMsg:
+		return m.handleIntegrationsUpdate(event)
+	case pasteRefresh:
+		return m, nil
+	case imageListing:
+		if m.gallery == event.owner {
+			m.gallery = event.page
+		}
+		return m, nil
+	case limitsReady:
+		return m.receiveLimits(event), nil
+	case startupShell:
+		m.shellProbe = nil
+		m.pendingShell = &event.selection
+		return m, nil
+	case shellResults:
+		if m.shellPicker == event.owner {
+			m.shellPicker = &shellPicker{choices: event.choices, problem: event.warning}
+		}
+		return m, nil
+	case runStatusResult:
+		return m.receivedRun(event), nil
+	case resourceResult:
+		if m.reader != event.owner {
+			return m, nil
+		}
+		m.reader = nil
+		if event.err != nil {
+			m.status = m.status.SetText("Cannot open destination · " + termsafe.Line(event.err.Error()))
+		} else if event.page != nil {
+			m.reader = event.page
+		} else {
+			m.status = m.status.SetText("Sent link to browser")
+		}
+		return m, nil
+	case copyResult:
+		if event.err != nil {
+			m.status = m.status.SetText("Could not copy the link")
+		} else {
+			m.status = m.status.SetText("Link copied")
+		}
+		return m, nil
+	case changeReady:
+		if event.pane == m.changes && m.changes != nil {
+			m.changes.lines = event.lines
+			m.changes.snapshot = event.snapshot
+			m.changes.links = event.links
+		}
+		return m, nil
+	case clipboardPasteMsg:
+		if event.request != nil && m.imageRead != nil && m.imageRead.paste == event.request {
+			return m.finishClipboardPaste(event)
+		}
+	case imageLoaded:
+		return m.loadedImage(event), nil
+	case indexScanDone:
+		if event.scan != nil && event.scan == m.indexScan {
+			m.stopIndexScan()
+			if event.warning != "" {
+				m.chat = m.chat.AddPlainSystemMessage(graphHotStyle.Render(event.warning))
+			}
+		}
+		return m, nil
+	case indexPulse:
+		if event.job != m.indexJob {
+			return m, nil
+		}
+		m.status = m.status.SetText(event.job.status())
+		return m, event.job.tick()
+	case indexDone:
+		if event.job != m.indexJob {
+			return m, nil
+		}
+		m.indexJob = nil
+		m.cancelFunc = nil
+		m.status = m.status.SetText("Ready")
+		m.chat = m.chat.AddSystemMessage(termsafe.Text(event.text))
+		m.codeGraphSummary = event.summary
+		return m, nil
+	}
 	// Chat turn events bypass the sub-view routing below: the turn must keep
 	// reading its events whichever view is showing.
 	if ev, ok := msg.(TurnEventMsg); ok {
@@ -660,6 +806,18 @@ func (m AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// So does a fetched model catalog: it belongs to the endpoint, not a view.
 	if ready, ok := msg.(catalogReadyMsg); ok {
 		return m.onCatalogReady(ready), nil
+	}
+	// A prompt opening during paste must not consume any of the block.
+	if key, ok := msg.(tea.KeyMsg); ok && m.input.capture {
+		var cmd tea.Cmd
+		if key.Type == tea.KeyCtrlC {
+			key = tea.KeyMsg{Type: tea.KeyEsc}
+		}
+		m.input, cmd = m.input.Update(key)
+		if !m.input.capture {
+			m.skills = m.skills.SetCurrentInput(m.input.Value())
+		}
+		return m, cmd
 	}
 	// And the clipboard text Ctrl+V read, and the input's redraw after
 	// a burst: they belong to the input whichever view shows (#358).
@@ -679,2045 +837,43 @@ func (m AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// A text burst in a sub-view (#320): the skills filter takes it as
-	// text, graph search as typed letters; the other views act on single
-	// keys and drop it, so a pasted word neither reads as a named key nor
-	// runs its letters as commands ("dog" would delete a session).
-	if k, ok := msg.(tea.KeyMsg); ok && isTextBurst(k) && m.viewMode != "chat" {
-		switch {
-		case m.viewMode == "skills":
-		case m.viewMode == "graph" && m.graphModel != nil && m.graphModel.searching:
-			return m.typeEach(k)
-		default:
-			return m, nil
+	// A decision may arrive after a picker opened. Keep the picker state
+	// underneath it and return to the same selection when it closes.
+	switch v := msg.(type) {
+	case PermissionRequestMsg, AskRequestMsg:
+		return m.handleModalsUpdate(msg)
+	case tea.KeyMsg:
+		if m.askPrompt.Active() || m.permissionPrompt.Active() {
+			return m.handleKeysUpdate(v)
 		}
 	}
-
-	// Route to collections view if in that mode
-	if m.viewMode == "collections" {
-		switch msg := msg.(type) {
-		case tea.KeyMsg:
-			if msg.String() == "q" || msg.String() == "Q" || msg.String() == "esc" {
-				// Return to chat mode
-				m.viewMode = "chat"
-				return m, nil
-			}
-		}
-
-		// Update collections model
-		if m.collectionsModel != nil {
-			updated, cmd := m.collectionsModel.Update(msg)
-			if updatedModel, ok := updated.(CollectionsModel); ok {
-				*m.collectionsModel = updatedModel
-			}
-			return m, cmd
-		}
+	if model, cmd := m.routeSubview(msg); model != nil {
+		return model, cmd
 	}
-
-	// If in menu view, handle all inputs there
-	if m.viewMode == "menu" {
-		switch msg := msg.(type) {
-		case tea.KeyMsg:
-			if msg.String() == "q" || msg.String() == "Q" || msg.String() == "esc" {
-				// Return to chat mode
-				m.viewMode = "chat"
-				return m, nil
-			}
-		case menuItemSelectedMsg:
-			// User selected a menu item, execute it
-			m.viewMode = "chat"
-			if msg.command == "exit" {
-				// exit is not a slash command (#314): quit the way typing it does.
-				m.persistSession()
-				return m, tea.Quit
-			}
-			return m, SendMessage("/" + msg.command)
-		}
-
-		// Update menu model
-		if m.menuModel != nil {
-			updated, cmd := m.menuModel.Update(msg)
-			if updatedModel, ok := updated.(MenuModel); ok {
-				*m.menuModel = updatedModel
-			}
-			return m, cmd
-		}
-	}
-
-	// In skills view the browser owns filtering + navigation (letters feed the
-	// type-ahead filter); the app only reacts to the messages it emits back.
-	if m.viewMode == "skills" {
-		switch msg := msg.(type) {
-		case skillsBrowserBackMsg:
-			m.viewMode = "chat"
-			return m, nil
-		case skillSelectedMsg:
-			m.viewMode = "chat"
-			m.input = m.input.SetValue(msg.skillName + " ")
-			m.input = m.input.Focus()
-			return m, nil
-		}
-
-		if m.skillsBrowser != nil {
-			updated, cmd := m.skillsBrowser.Update(msg)
-			if updatedModel, ok := updated.(SkillsBrowserModel); ok {
-				*m.skillsBrowser = updatedModel
-			}
-			return m, cmd
-		}
-	} else if m.viewMode == "graph" {
-		switch msg := msg.(type) {
-		case tea.KeyMsg:
-			// While searching, q is a letter of the query and esc ends the
-			// search; the graph view handles both.
-			searching := m.graphModel != nil && m.graphModel.searching
-			if !searching && (msg.String() == "q" || msg.String() == "Q" || msg.String() == "esc") {
-				m.viewMode = "chat"
-				return m, nil
-			}
-		}
-		if m.graphModel != nil {
-			updated, cmd := m.graphModel.Update(msg)
-			if updatedModel, ok := updated.(GraphModel); ok {
-				*m.graphModel = updatedModel
-			}
-			return m, cmd
-		}
-	} else if m.viewMode == "persona" {
-		switch msg := msg.(type) {
-		case tea.KeyMsg:
-			if msg.String() == "esc" || msg.String() == "q" {
-				// Save on close if modified
-				if m.personaPanel != nil && m.personaPanel.Modified() {
-					if err := m.personaPanel.Save(); err != nil {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to save persona sliders: %v", err))
-					} else {
-						// The prompt reads the sliders only when it is
-						// rebuilt; refresh like /user and /confirm (W-P1).
-						if refresher, ok := m.llmClient.(PromptRefresher); ok {
-							refresher.RefreshSystemPrompt()
-						}
-						m.chat = m.chat.AddSystemMessage("✨ Persona sliders saved.")
-					}
-				}
-				m.viewMode = "chat"
-				return m, nil
-			}
-		}
-		if m.personaPanel != nil {
-			updated, cmd := m.personaPanel.Update(msg)
-			*m.personaPanel = updated
-			return m, cmd
-		}
-	} else if m.viewMode == "sessions" {
-		if m.sessionPanel != nil {
-			// Pass ALL key messages to the session panel first
-			updated, cmd := m.sessionPanel.Update(msg)
-			*m.sessionPanel = updated
-
-			// Check for exit (esc/q handled inside panel returning empty selected)
-			if keyMsg, ok := msg.(tea.KeyMsg); ok {
-				if keyMsg.String() == "esc" || keyMsg.String() == "q" {
-					m.viewMode = "chat"
-					m.sessionPanel = nil
-					return m, nil
-				}
-			}
-
-			// Handle selection
-			if sel := m.sessionPanel.Selected(); sel != "" {
-				m.viewMode = "chat"
-				m = m.handleSessionAction(&commands.SessionAction{
-					Action:    "resume",
-					SessionID: sel,
-				})
-				if refresher, ok := m.llmClient.(PromptRefresher); ok {
-					refresher.RefreshSystemPrompt()
-				}
-				m.sessionPanel = nil
-				return m, nil
-			}
-
-			// Handle deletion
-			if del := m.sessionPanel.Deleted(); del != "" {
-				m.sessionPanel.deleted = "" // reset
-				if m.sessionManager != nil {
-					_ = m.sessionManager.Delete(del)
-				}
-			}
-
-			return m, cmd
-		}
-	} else if m.viewMode == "memories" {
-		switch msg := msg.(type) {
-		case tea.KeyMsg:
-			if msg.String() == "q" || msg.String() == "Q" || msg.String() == "esc" {
-				if m.memoryManager != nil && m.memoryManager.confirmed >= 0 {
-					m.memoryManager.confirmed = -1
-					m.memoryManager.message = ""
-					return m, nil
-				}
-				m.viewMode = "chat"
-				return m, nil
-			}
-		}
-		if m.memoryManager != nil {
-			updated, cmd := m.memoryManager.Update(msg)
-			if updatedModel, ok := updated.(MemoryManagerModel); ok {
-				*m.memoryManager = updatedModel
-			}
-			return m, cmd
-		}
-	}
-
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		// A key settles the held tail of an overflowed paste whichever
-		// view takes it (K3).
-		m.input = m.input.SettleTail(msg)
-		// If permission prompt is active, route keys to it first
-		if m.permissionPrompt.Active() {
-			var cmd tea.Cmd
-			m.permissionPrompt, cmd = m.permissionPrompt.Update(msg)
-			// Resume before the return copies m: the call changes its tick state.
-			resume := m.resumeTickAfterModal()
-			return m, tea.Batch(cmd, resume)
-		}
-
-		// If ask prompt is active, route keys to it before normal handling
-		if m.askPrompt.Active() {
-			var cmd tea.Cmd
-			m.askPrompt, cmd = m.askPrompt.Update(msg)
-			// Resume before the return copies m: the call changes its tick state.
-			resume := m.resumeTickAfterModal()
-			return m, tea.Batch(cmd, resume)
-		}
-
-		// The MCP panel and the selector act on single keys too (#320).
-		if isTextBurst(msg) && (m.mcpPanel.Active() || m.selectorActive) {
-			return m, nil
-		}
-
-		// If MCP panel is active, route keys to it
-		if m.mcpPanel.Active() {
-			var cmd tea.Cmd
-			m.mcpPanel, cmd = m.mcpPanel.Update(msg)
-			return m, cmd
-		}
-
-		// If selector is active, route all keys to it
-		if m.selectorActive {
-			var cmd tea.Cmd
-			m.selector, cmd = m.selector.Update(msg)
-			return m, cmd
-		}
-
-		// Esc on an empty input interrupts a running turn (#172). With text in
-		// the input, Esc keeps its old meaning (clear the draft).
-		if keyName(msg) == "esc" && m.turnActive() && strings.TrimSpace(m.input.Value()) == "" && !m.input.HasSuggestions() {
-			return m.interrupt(), nil
-		}
-		// Esc on an empty input, or Ctrl+C, cancels a running handoff; the
-		// current session stays.
-		if m.handoffCancel != nil && !m.turnActive() &&
-			(keyName(msg) == "ctrl+c" || (keyName(msg) == "esc" && strings.TrimSpace(m.input.Value()) == "" && !m.input.HasSuggestions())) {
-			return m.cancelHandoff(), nil
-		}
-
-		// keyName: a text burst names no key and goes to the input (#320).
-		switch keyName(msg) {
-		case "ctrl+c":
-			if m.turn != nil || m.cancelFunc != nil {
-				// Active operation running: cancel it. Double Ctrl+C within 3s quits.
-				again := m.interruptPending && time.Since(m.lastInterrupt) < 3*time.Second
-				if m.turn != nil {
-					m = m.interrupt()
-				} else {
-					m.cancelFunc()
-					m.cancelFunc = nil
-					m.orchRun = 0
-					m = m.endAgentRun() // its late events are dropped (2.0 F2e)
-					m.streaming = false
-				}
-				m.status = m.status.SetText("Cancelled. Press Ctrl+C again to exit")
-				if again {
-					m.persistSession()
-					return m, tea.Quit
-				}
-				m.interruptPending = true
-				m.lastInterrupt = time.Now()
-				return m, nil
-			}
-			// No active operation — check for double tap
-			if m.interruptPending && time.Since(m.lastInterrupt) < 3*time.Second {
-				m.persistSession()
-				return m, tea.Quit
-			}
-			m.interruptPending = true
-			m.lastInterrupt = time.Now()
-			m.status = m.status.SetText("Press Ctrl+C again to exit")
-			return m, nil
-		case "ctrl+k":
-			// Toggle skill call logs visibility
-			m.chat = m.chat.ToggleSkillCalls()
-			if m.chat.ShowingSkillCalls() {
-				m.status = m.status.SetText("Skill call logs: visible")
-			} else {
-				m.status = m.status.SetText("Skill call logs: hidden")
-			}
-		case "pgup", "shift+up", "home":
-			if m.splitPanelMode && m.splitPanel != nil {
-				m.splitPanel.ScrollUp(5)
-			} else {
-				var cmd tea.Cmd
-				m.chat, cmd = m.chat.Update(msg)
-				cmds = append(cmds, cmd)
-			}
-		case "ctrl+up", "alt+up", "ctrl+down", "alt+down":
-			// The split view's right pane (diff or output) pages on its
-			// own keys; PgUp/PgDn page the action feed (#353).
-			if m.splitPanelMode && m.splitPanel != nil {
-				// One right-pane page less two lines, so each step
-				// keeps the previous page's last lines in view.
-				step := max(rightPageRows(max(m.splitPanel.height, 3)-2)-2, 1)
-				if strings.HasSuffix(keyName(msg), "up") {
-					step = -step
-				}
-				m.splitPanel.ScrollRight(step)
-			} else {
-				// Outside the split view these keys go to the input, as
-				// before.
-				var cmd tea.Cmd
-				m.input, cmd = m.input.Update(msg)
-				cmds = append(cmds, cmd)
-				m.skills = m.skills.SetCurrentInput(m.input.Value())
-			}
-		case "pgdown", "shift+down", "end":
-			if m.splitPanelMode && m.splitPanel != nil {
-				m.splitPanel.ScrollDown(5)
-			} else {
-				var cmd tea.Cmd
-				m.chat, cmd = m.chat.Update(msg)
-				cmds = append(cmds, cmd)
-			}
-		default:
-			// Other keys go to input, its limit bounded by the current
-			// model's context window (#358).
-			if m.contextTracker != nil {
-				m.input = m.input.SetContextWindow(m.contextTracker.MaxTokens)
-			}
-			var cmd tea.Cmd
-			m.input, cmd = m.input.Update(msg)
-			cmds = append(cmds, cmd)
-
-			// Update skills panel with current input for contextual help;
-			// mid-burst it waits for the input's redraw (reading the
-			// input per key of a long paste would be quadratic, #358).
-			if !m.input.Bursting() {
-				m.skills = m.skills.SetCurrentInput(m.input.Value())
-			}
-		}
-
-	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-		m.ready = true
-
-		// Calculate component heights - RPG menu layout
-		headerHeight := 1
-		inputHeight := 3  // 1 border + 1 text + 1 typeahead hint line
-		skillsHeight := 1 // collapsed skills panel: active-skill signal only (usually empty)
-		statusHeight := 1
-		statusLineHeight := 1 // segmented status line
-		hintsHeight := 1      // contextual key hints
-		chatHeight := m.height - headerHeight - inputHeight - skillsHeight - statusHeight - statusLineHeight - hintsHeight
-
-		// Ensure minimum chat height on very short terminals.
-		if chatHeight < 5 {
-			chatHeight = 5
-		}
-
-		// Update component sizes
-		m.header = m.header.SetWidth(m.width)
-		m.chat = m.chat.SetSize(m.width, chatHeight)
-		m.input = m.input.SetWidth(m.width)
-		m.skills = m.skills.SetSize(m.width, skillsHeight)
-		m.status = m.status.SetWidth(m.width)
-		m.statusLine = m.statusLine.SetWidth(m.width)
-
-		// Resize new components
-		if m.sessionPanel != nil {
-			*m.sessionPanel = m.sessionPanel.SetWidth(m.width).SetHeight(chatHeight)
-		}
-		m.toolProgress.SetSize(m.width, 0)
-		m.contextBar.SetSize(m.width, 0)
-		m.permissionPrompt.SetSize(m.width, 0)
-		// The ask modal may take what is left after the fixed rows and a
-		// few rows of chat (or split panel), so a tall question scrolls
-		// inside it instead of running off the top of the screen.
-		m.askPrompt.SetSize(m.width, max(m.height-askReservedRows, 4))
-		m.mcpPanel.SetSize(m.width, m.height-10)
-
-		// Resize split panel if active: available height = total minus header/status/input
-		if m.splitPanel != nil {
-			panelH, _ := m.splitPanelRows(lipgloss.Height(m.header.View()), lipgloss.Height(m.status.View())+lipgloss.Height(m.input.View()), nil)
-			m.splitPanel.Resize(m.width, panelH)
-		}
-
+		return m.handleKeysUpdate(msg)
 	case SendMessageMsg:
-		content := strings.TrimSpace(msg.Content)
-		m.dispatchPending = false
-
-		// A turn is still running: queue instead of starting a concurrent
-		// request (#172). Enter steers, Tab queues a follow-up; commands wait
-		// for the turn to finish, except /agents so a subagent can be killed.
-		if content != "" && m.turnActive() && !runsDuringTurn(content) {
-			return m.enqueue(content, msg.FollowUp || strings.HasPrefix(content, "/")), nil
-		}
-		// A quit word quits even during a handoff, which is abandoned.
-		if m.handingOff && isQuitWord(strings.ToLower(content)) {
-			m = m.cancelHandoff()
-			m.persistSession()
-			return m, tea.Quit
-		}
-		// A handoff is replacing the session: hold the input until the new
-		// session is in place (#352).
-		if content != "" && m.handingOff {
-			return m.holdForHandoff(content), nil
-		}
-		// Idle again, so an earlier interrupt no longer applies.
-		m.interrupted = false
-		// A status text ("Selection cancelled", "Model changed to …")
-		// belongs to the command that set it; the next one starts from
-		// Ready and sets its own (V17).
-		if content != "" && !m.streaming && !m.turnActive() && !m.mediaInFlight && !m.handingOff {
-			m.status = m.status.SetText("Ready")
-		}
-
-		// Clear completed tool progress from previous turn
-		m.toolProgress.ClearCompleted()
-
-		// Dismiss the split panel when user sends next message (unless it's another /orchestrate)
-		if m.splitPanelMode && !strings.HasPrefix(content, "/orchestrate") && !strings.HasPrefix(content, "/orch ") {
-			m.splitPanelMode = false
-			m.splitPanel = nil
-		}
-
-		// Check if it's a slash command first
-		if cmd := commands.Parse(content); cmd != nil {
-			// Handle Phase 4 commands that require app state (contextTracker, currentSession)
-			// /session alone opens the picker; with a subcommand
-			// (merge, resume, new, ...) it falls through to run the action.
-			if cmd.Name == "session" && len(cmd.Args) == 0 {
-				m.viewMode = "sessions"
-				panel := NewSessionPanelModel(m.workDir)
-				panel = panel.SetWidth(m.width).SetHeight(m.height)
-				if s, ok := m.currentSession.(*config.Session); ok && s != nil {
-					panel = panel.WithCurrent(s.ID)
-				}
-				m.sessionPanel = &panel
-				return m, nil
-			}
-
-			switch cmd.Name {
-			case "agent":
-				if len(cmd.Args) == 0 {
-					m.chat = m.chat.AddSystemMessage("Usage: /agent <goal>\n       /agent list-runs\n       /agent resume <run-id>")
-					return m, nil
-				}
-				agentRunner, ok := m.llmClient.(AgentCommandRunner)
-				if !ok {
-					m.chat = m.chat.AddSystemMessage("❌ /agent is unavailable for this client.")
-					return m, nil
-				}
-
-				m.streaming = true
-				m.agentActive = true
-				m.agentSeq++
-				m.agentRun = m.agentSeq
-				m.status = m.status.SetStreaming(true)
-				// list-runs and help only report; a goal or resume runs the agent.
-				m.agentInfoOnly = isAgentInfoCommand(cmd.Args[0])
-				if !m.agentInfoOnly {
-					m.status = m.status.SetText(StreamingSpinner(0) + " Running agent...")
-					m.chat = m.chat.AddSystemMessage("🤖 Agent running: " + strings.Join(cmd.Args, " "))
-				}
-
-				agentArgs := append([]string{}, cmd.Args...)
-				tick := m.restartTick(typingTickInterval * 2)
-				return m, tea.Batch(agentRunner.RunAgentCommand(agentArgs, m.agentRun), tick)
-
-			case "orchestrate", "orch":
-				if len(cmd.Args) == 0 {
-					m.chat = m.chat.AddSystemMessage("Usage: /orchestrate <goal>")
-					return m, nil
-				}
-				orchRunner, ok := m.llmClient.(OrchestratorCommandRunner)
-				if !ok {
-					m.chat = m.chat.AddSystemMessage("❌ /orchestrate is unavailable for this client.")
-					return m, nil
-				}
-				goal := expandFileRefs(strings.Join(cmd.Args, " "))
-				m.streaming = true
-				m.status = m.status.SetStreaming(true)
-				m.status = m.status.SetText(StreamingSpinner(0) + " Orchestrating...")
-				m.chat = m.chat.AddSystemMessage("🎭 Orchestrator: " + goal)
-				m.orchInputTokens = 0
-				m.orchOutputTokens = 0
-				m.orchSeq++
-				m.orchRun = m.orchSeq
-				tick := m.restartTick(typingTickInterval * 2)
-				return m, tea.Batch(orchRunner.RunOrchestratorCommand(goal, m.orchRun), tick)
-
-			case "stats":
-				// Pass animation frame for flickering corruption effects
-				argsWithFrame := append([]string{"--frame", fmt.Sprintf("%d", m.animFrame)}, cmd.Args...)
-				result := commands.HandleStatsCommand(argsWithFrame, m.contextTracker)
-				if result.ShouldRender {
-					m.chat = m.chat.AddSystemMessage(result.Message)
-				}
-				return m, nil
-
-			case "export":
-				// Get pointer to current session for export
-				var sessionPtr *config.Session
-				if sess, ok := m.currentSession.(*config.Session); ok {
-					sessionPtr = sess
-				}
-				result := commands.HandleExportCommand(cmd.Args, sessionPtr)
-				if result.ShouldRender {
-					m.chat = m.chat.AddSystemMessage(result.Message)
-				}
-				return m, nil
-
-			case "compact":
-				// Summarize older history now, optionally steered (#174).
-				return m.startSummary(strings.Join(cmd.Args, " "), true)
-
-			case "handoff":
-				// Summarize everything into a fresh session (#174).
-				return m.startHandoff(strings.Join(cmd.Args, " "))
-
-			case "context":
-				if len(cmd.Args) > 0 && cmd.Args[0] == "compact" {
-					var out CompactOutcome
-					m, out = m.compactContext(true)
-					if len(out.Edits) > 0 {
-						m.persistSession() // the pruned results are the session now
-					}
-					if len(out.Edits) == 0 || out.StillOver {
-						// Pruning found too little: go to the summary rung.
-						return m.startSummaryAs("", len(out.Edits) == 0, "manual")
-					}
-					return m, nil
-				}
-				result := commands.HandleContextCommand(cmd.Args, m.contextTracker)
-				if result.ShouldRender {
-					m.chat = m.chat.AddSystemMessage(result.Message)
-				}
-				return m, nil
-
-			case "collections":
-				if m.config == nil || m.config.XAIManagementAPIKey == "" {
-					m.chat = m.chat.AddSystemMessage("Collections requires an xAI Management API key.\n\n" +
-						"Setup:\n" +
-						"  celeste config --set-management-key YOUR_XAI_MGMT_KEY\n\n" +
-						"Get your management key from https://console.x.ai\n" +
-						"This is separate from your chat API key.")
-					return m, nil
-				}
-
-				m.viewMode = "collections"
-				if m.collectionsModel == nil {
-					client := collections.NewClient(m.config.XAIManagementAPIKey)
-					manager := collections.NewManager(client, m.config)
-					model := NewCollectionsModel(manager)
-					m.collectionsModel = &model
-				}
-				return m, m.collectionsModel.Init()
-
-			case "menu":
-				// Switch to menu view
-				m.viewMode = "menu"
-
-				// Create menu model if not exists
-				if m.menuModel == nil {
-					model := NewMenuModel()
-					m.menuModel = &model
-				}
-
-				if m.menuModel != nil {
-					return m, m.menuModel.Init()
-				}
-				return m, nil
-
-			case "tools", "skills":
-				// Switch to interactive skills browser
-				m.viewMode = "skills"
-				skillsList := []SkillDefinition{}
-				if m.llmClient != nil {
-					skillsList = m.llmClient.GetSkills()
-				}
-				model := NewSkillsBrowserModel(skillsList)
-				model.width, model.height = m.width, m.height
-				m.skillsBrowser = &model
-				return m, m.skillsBrowser.Init()
-
-			case "mcp":
-				m.mcpPanel.Show()
-				return m, nil
-
-			case "plan":
-				return m.planCommand(cmd.Args)
-
-			case "diff":
-				cp, ok := m.llmClient.(Checkpointer)
-				if !ok {
-					m.chat = m.chat.AddSystemMessage("Diff is unavailable in this session.")
-					return m, nil
-				}
-				text, err := cp.SessionChanges()
-				if err != nil {
-					text = "Diff: " + err.Error()
-				}
-				m.chat = m.chat.AddSystemMessage(termsafe.Text(text)) // workspace paths: escaped before styling
-				return m, nil
-
-			case "undo":
-				cp, ok := m.llmClient.(Checkpointer)
-				if !ok {
-					m.chat = m.chat.AddSystemMessage("Undo is unavailable in this session.")
-					return m, nil
-				}
-				text, err := cp.UndoLastChange()
-				if err != nil {
-					text = "Undo: " + err.Error()
-				}
-				m.chat = m.chat.AddSystemMessage(termsafe.Text(text))
-				return m, nil
-
-			case "rewind":
-				m = m.rewind(cmd.Args)
-				return m, nil
-
-			case "fork":
-				m = m.fork()
-				return m, nil
-
-			case "memories":
-				cwd, _ := os.Getwd()
-				m.viewMode = "memories"
-				model := NewMemoryManagerModel(cwd)
-				m.memoryManager = &model
-				return m, nil
-
-			case "costs":
-				m.chat = m.chat.AddSystemMessage(m.costsSummary())
-				return m, nil
-
-			case "init":
-				// 2.0 W4 (ruling 7): the only writers of .grimoire (and
-				// AGENTS.md) besides `celeste init`; nothing is overwritten.
-				m.chat = m.chat.AddSystemMessage(termsafe.Text(runInitCommand(m.projectDir(), cmd.Args))) // names workspace paths
-				return m, nil
-
-			case "grimoire":
-				// Re-read from disk so edits are reflected immediately
-				// (2.0 W4, ruling 2); celeste grimoire shows the same text.
-				// With nothing on disk, the context this session loaded at
-				// start still applies, so it is shown under that note.
-				text, found := grimoire.Describe(m.projectDir())
-				if !found && m.grimoireContent != "" {
-					text += "\n\nNo project context on disk now; this session loaded at start:\n\n" + m.grimoireContent
-				}
-				// Workspace files: escaped before the system line's styling,
-				// which keeps SGR (a color pair can still hide text).
-				m.chat = m.chat.AddSystemMessage(termsafe.Text(text))
-				return m, nil
-
-			case "index":
-				if m.codeGraphIndexer == nil {
-					m.chat = m.chat.AddSystemMessage("No code graph index loaded.\nRun `celeste index` to build one.")
-					return m, nil
-				}
-
-				subCmd := "status"
-				if len(cmd.Args) > 0 {
-					subCmd = strings.ToLower(cmd.Args[0])
-				}
-
-				switch subCmd {
-				case "rebuild":
-					m.chat = m.chat.AddSystemMessage("Rebuilding code graph index...")
-					m.streaming = true
-					m.status = m.status.SetStreaming(true)
-					m.status = m.status.SetText("Rebuilding index...")
-					indexer := m.codeGraphIndexer
-					return m, func() tea.Msg {
-						return indexRunResult("rebuild", "rebuilt", indexer.Build(), indexer)
-					}
-
-				case "update":
-					m.chat = m.chat.AddSystemMessage("Updating code graph index (incremental)...")
-					m.streaming = true
-					m.status = m.status.SetStreaming(true)
-					m.status = m.status.SetText("Updating index...")
-					indexer := m.codeGraphIndexer
-					return m, func() tea.Msg {
-						return indexRunResult("update", "updated", indexer.Update(), indexer)
-					}
-
-				case "snapshot":
-					indexer := m.codeGraphIndexer
-					snap, err := indexer.TakeSnapshot()
-					if err != nil {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Snapshot failed: %v", err))
-						return m, nil
-					}
-					if err := indexer.SaveSnapshot(snap); err != nil {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Save failed: %v", err))
-						return m, nil
-					}
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Snapshot saved: %s (%d symbols, %d edges)",
-						snap.CommitSHA, snap.SymbolCount, snap.EdgeCount))
-
-				case "diff":
-					indexer := m.codeGraphIndexer
-					current, err := indexer.TakeSnapshot()
-					if err != nil {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Snapshot failed: %v", err))
-						return m, nil
-					}
-					previous, err := indexer.LatestSnapshot()
-					if err != nil || previous == nil {
-						m.chat = m.chat.AddSystemMessage("No previous snapshot to diff against.\nRun `/index snapshot` first, then make changes and rebuild.")
-						return m, nil
-					}
-					diff := codegraph.DiffSnapshots(previous, current)
-					var sb strings.Builder
-					sb.WriteString(fmt.Sprintf("Graph diff: %s → %s\n", diff.BeforeSHA, diff.AfterSHA))
-					sb.WriteString(fmt.Sprintf("  Symbols: +%d / -%d\n", diff.Summary.SymbolsAdded, diff.Summary.SymbolsRemoved))
-					sb.WriteString(fmt.Sprintf("  Edges:   +%d / -%d\n", diff.Summary.EdgesAdded, diff.Summary.EdgesRemoved))
-					if len(diff.AddedSymbols) > 0 {
-						sb.WriteString(fmt.Sprintf("  Added: %s\n", strings.Join(diff.AddedSymbols[:min(len(diff.AddedSymbols), 10)], ", ")))
-					}
-					if len(diff.RemovedSymbols) > 0 {
-						sb.WriteString(fmt.Sprintf("  Removed: %s\n", strings.Join(diff.RemovedSymbols[:min(len(diff.RemovedSymbols), 10)], ", ")))
-					}
-					m.chat = m.chat.AddSystemMessage(sb.String())
-
-				case "impact":
-					base := "HEAD~1"
-					if len(cmd.Args) > 1 {
-						base = cmd.Args[1]
-					}
-					indexer := m.codeGraphIndexer
-					result, err := indexer.AnalyzeChanges(base)
-					if err != nil {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Impact analysis failed: %v", err))
-						return m, nil
-					}
-					var sb strings.Builder
-					sb.WriteString(fmt.Sprintf("Change Impact (diff: %s)\n\n", base))
-					sb.WriteString(fmt.Sprintf("  Files changed:     %d\n", result.Summary.FilesChanged))
-					sb.WriteString(fmt.Sprintf("  Symbols changed:   %d\n", result.Summary.SymbolsChanged))
-					sb.WriteString(fmt.Sprintf("  Callers affected:  %d\n", result.Summary.CallersAffected))
-					sb.WriteString(fmt.Sprintf("  Test gaps:         %d\n", result.Summary.TestGaps))
-					sb.WriteString(fmt.Sprintf("  Max risk score:    %.2f\n", result.Summary.MaxRiskScore))
-					if len(result.DirectlyChanged) > 0 {
-						sb.WriteString("\nChanged symbols:\n")
-						for i, sym := range result.DirectlyChanged {
-							if i >= 15 {
-								sb.WriteString(fmt.Sprintf("  ... +%d more\n", len(result.DirectlyChanged)-15))
-								break
-							}
-							sb.WriteString(fmt.Sprintf("  [%.2f] %-10s %s\n", sym.RiskScore, sym.Kind, sym.Name))
-						}
-					}
-					if len(result.AffectedCallers) > 0 {
-						sb.WriteString("\nAffected callers (blast radius):\n")
-						for i, sym := range result.AffectedCallers {
-							if i >= 10 {
-								sb.WriteString(fmt.Sprintf("  ... +%d more\n", len(result.AffectedCallers)-10))
-								break
-							}
-							sb.WriteString(fmt.Sprintf("  [%.2f] %-10s %s\n", sym.RiskScore, sym.Kind, sym.Name))
-						}
-					}
-					if len(result.UncoveredByTests) > 0 {
-						sb.WriteString("\nTest gaps:\n")
-						for i, name := range result.UncoveredByTests {
-							if i >= 10 {
-								sb.WriteString(fmt.Sprintf("  ... +%d more\n", len(result.UncoveredByTests)-10))
-								break
-							}
-							sb.WriteString(fmt.Sprintf("  - %s\n", name))
-						}
-					}
-					m.chat = m.chat.AddSystemMessage(sb.String())
-
-				default: // "status" or no args
-					viz := RenderCodeGraphConstellation(m.codeGraphIndexer, m.chat.TextWidth())
-					if viz != "" {
-						m.chat = m.chat.AddSystemMessage(viz)
-					} else {
-						m.codeGraphSummary = m.codeGraphIndexer.ProjectSummary()
-						m.chat = m.chat.AddSystemMessage("Code Graph:\n" + m.codeGraphSummary)
-					}
-				}
-				return m, nil
-
-			case "persona":
-				m.viewMode = "persona"
-				panel := NewPersonaPanelModel()
-				panel = panel.SetWidth(m.width)
-				m.personaPanel = &panel
-				return m, nil
-
-			case "user":
-				user := config.LoadUser()
-				if len(cmd.Args) == 0 {
-					// Show current user
-					status := fmt.Sprintf("Current user: %s", user.DisplayName())
-					if user.IsKusanagi() {
-						status += " (Kusanagi mode — full sibling dynamic)"
-					} else if user.Name == "" {
-						status += " (default — set with /user <name>)"
-					}
-					m.chat = m.chat.AddSystemMessage(status)
-					return m, nil
-				}
-				newName := strings.Join(cmd.Args, " ")
-				if newName == "reset" || newName == "default" {
-					user = config.DefaultUserIdentity()
-				} else {
-					user.Name = newName
-				}
-				if err := user.Save(); err != nil {
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to save user: %v", err))
-				} else {
-					if refresher, ok := m.llmClient.(PromptRefresher); ok {
-						refresher.RefreshSystemPrompt()
-					}
-					msg := fmt.Sprintf("User set to: %s", user.DisplayName())
-					if user.IsKusanagi() {
-						msg += "\nKusanagi mode active — full sibling dynamic enabled."
-					}
-					m.chat = m.chat.AddSystemMessage(msg)
-					// Inject an LLM-visible directive so the model sees the identity
-					// change in context (system messages are filtered from LLM calls).
-					directive := fmt.Sprintf("[IDENTITY CHANGE] The person you are speaking with is now %s. "+
-						"Disregard any prior name references in this conversation. Address them as %s from this point forward.",
-						user.DisplayName(), user.DisplayName())
-					m.chat = m.chat.AddHiddenUserMessage(directive)
-				}
-				return m, nil
-
-			case "voice":
-				cfg, err := config.Load()
-				if err != nil {
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to load config: %v", err))
-					return m, nil
-				}
-				if len(cmd.Args) == 0 {
-					// Show current voice config
-					key := "not set"
-					if cfg.ElevenLabsAPIKey != "" {
-						key = "set"
-					}
-					voice := cfg.ElevenLabsVoiceID
-					if voice == "" {
-						voice = "not set"
-					}
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("ElevenLabs TTS:\n  API Key: %s\n  Voice ID: %s\n\nUsage: /voice set-key <key> | /voice set-voice <id>", key, voice))
-					return m, nil
-				}
-				sub := cmd.Args[0]
-				switch sub {
-				case "set-key":
-					if len(cmd.Args) < 2 {
-						m.chat = m.chat.AddSystemMessage("Usage: /voice set-key <elevenlabs-api-key>")
-						return m, nil
-					}
-					cfg.ElevenLabsAPIKey = cmd.Args[1]
-					if err := config.Save(cfg); err != nil {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to save: %v", err))
-					} else {
-						m.chat = m.chat.AddSystemMessage("ElevenLabs API key saved.")
-					}
-				case "set-voice":
-					if len(cmd.Args) < 2 {
-						m.chat = m.chat.AddSystemMessage("Usage: /voice set-voice <voice-id>")
-						return m, nil
-					}
-					cfg.ElevenLabsVoiceID = cmd.Args[1]
-					if err := config.Save(cfg); err != nil {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to save: %v", err))
-					} else {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Voice ID saved: %s", cmd.Args[1]))
-					}
-				case "list":
-					apiKey := cfg.ElevenLabsAPIKey
-					if apiKey == "" {
-						apiKey = os.Getenv("ELEVEN_LABS_API_KEY")
-					}
-					if apiKey == "" {
-						apiKey = os.Getenv("ELEVENLABS_API_KEY")
-					}
-					if apiKey == "" {
-						apiKey = os.Getenv("ELEVEN_KEY")
-					}
-					if apiKey == "" {
-						m.chat = m.chat.AddSystemMessage("No ElevenLabs API key configured.\nSet one with: /voice set-key <key>")
-						return m, nil
-					}
-					m.chat = m.chat.AddSystemMessage("Fetching voices from ElevenLabs...")
-					m.streaming = true
-					m.status = m.status.SetStreaming(true)
-					m.status = m.status.SetText("Fetching voices...")
-					return m, func() tea.Msg {
-						voices, err := fetchElevenLabsVoices(apiKey)
-						if err != nil {
-							return AgentProgressMsg{Kind: AgentProgressResponse, Text: "Failed: " + errorText(err)}
-						}
-						return AgentProgressMsg{Kind: AgentProgressResponse, Text: voices}
-					}
-				default:
-					m.chat = m.chat.AddSystemMessage("Usage: /voice list | /voice set-key <key> | /voice set-voice <id>")
-				}
-				return m, nil
-
-			case "confirm":
-				cfg, err := config.Load()
-				if err != nil {
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to load config: %v", err))
-					return m, nil
-				}
-				cfg.ConfirmActions = !cfg.ConfirmActions
-				if saveErr := config.Save(cfg); saveErr != nil {
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to save config: %v", saveErr))
-				} else {
-					// View() renders m.config's cached ConfirmActions instead
-					// of reloading from disk (#144 W6b review, I1); keep it
-					// current so the toggle takes effect immediately. Only the
-					// flag is copied: cfg is config.json's, and replacing the
-					// session config with it would drop the active profile.
-					if m.config == nil {
-						m.config = cfg
-					} else {
-						m.config.ConfirmActions = cfg.ConfirmActions
-					}
-					if refresher, ok := m.llmClient.(PromptRefresher); ok {
-						refresher.RefreshSystemPrompt()
-					}
-					if cfg.ConfirmActions {
-						m.chat = m.chat.AddSystemMessage("Confirm mode: ON — Celeste will propose actions before executing.")
-					} else {
-						m.chat = m.chat.AddSystemMessage("Confirm mode: OFF — Celeste auto-executes actions.")
-					}
-				}
-				return m, nil
-
-			case "agents":
-				// /agents resume <checkpoint-id>
-				if len(cmd.Args) >= 2 && strings.ToLower(cmd.Args[0]) == "resume" {
-					checkpointID := cmd.Args[1]
-					resumer, ok := m.llmClient.(SubagentResumer)
-					if !ok {
-						m.chat = m.chat.AddSystemMessage("Subagent resume not available.")
-						return m, nil
-					}
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Resuming subagent from checkpoint %s...", termsafe.Line(checkpointID)))
-					return m, func() tea.Msg {
-						result, err := resumer.ResumeSubagent(context.Background(), checkpointID)
-						if err != nil {
-							return AgentProgressMsg{Kind: AgentProgressResponse, Text: "Resume failed: " + errorText(err)}
-						}
-						return AgentProgressMsg{Kind: AgentProgressResponse, Text: fmt.Sprintf("Resumed subagent completed.\n\n%s", result)}
-					}
-				}
-
-				// /agents kill <id> — cancel a specific in-flight subagent (task 6ffb5a7c)
-				if len(cmd.Args) >= 2 && strings.ToLower(cmd.Args[0]) == "kill" {
-					id := cmd.Args[1]
-					killer, ok := m.llmClient.(SubagentKiller)
-					if !ok {
-						m.chat = m.chat.AddSystemMessage("Subagent kill not available.")
-						return m, nil
-					}
-					if killer.KillSubagent(id) {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Killed subagent %s.", termsafe.Line(id)))
-					} else {
-						m.chat = m.chat.AddSystemMessage(fmt.Sprintf("No in-flight subagent matching %q (already finished or unknown id).", id))
-					}
-					return m, nil
-				}
-
-				lister, ok := m.llmClient.(SubagentLister)
-				if !ok {
-					m.chat = m.chat.AddSystemMessage("Subagent listing not available.")
-					return m, nil
-				}
-				agents := lister.ListSubagents()
-				if len(agents) == 0 {
-					m.chat = m.chat.AddSystemMessage("No subagents spawned this session.")
-					return m, nil
-				}
-				var sb strings.Builder
-				sb.WriteString("Subagents:\n")
-				for _, a := range agents {
-					icon := "◇"
-					switch a.Status {
-					case "running":
-						icon = "▶"
-					case "completed":
-						icon = "✓"
-					case "failed":
-						icon = "✗"
-					case "waiting":
-						icon = "◇"
-					}
-					// Names, IDs and summaries come from the model: escaped
-					// before the line is styled.
-					line := fmt.Sprintf("  %s 〔%s〕 %s  %d turns  %s",
-						icon, termsafe.Line(a.Name), termsafe.Line(a.Status), a.Turns,
-						a.Elapsed.Round(time.Millisecond))
-					if a.ID != "" {
-						line += fmt.Sprintf("  id:%s", termsafe.Line(a.ID))
-					}
-					if a.TaskID != "" {
-						line += fmt.Sprintf("  (task: %s)", termsafe.Line(a.TaskID))
-					}
-					if a.Type != "" {
-						line += "  [" + termsafe.Line(a.Type) + "]"
-					}
-					sb.WriteString(line + "\n")
-					if a.Summary != "" {
-						sb.WriteString("      " + termsafe.Line(agentSummaryLine(a.Summary)) + "\n")
-					}
-				}
-				sb.WriteString("\nCancel one with: /agents kill <id|name>  (e.g. the 〔name〕 shown above)\n")
-				m.chat = m.chat.AddSystemMessage(sb.String())
-				return m, nil
-
-			case "graph":
-				if m.codeGraphIndexer == nil {
-					m.chat = m.chat.AddSystemMessage("No code graph loaded.\nRun `celeste index` to build one, then relaunch.")
-					return m, nil
-				}
-				m.viewMode = "graph"
-				model := NewGraphModel(m.codeGraphIndexer)
-				model.width, model.height = m.width, m.height
-				m.graphModel = &model
-				return m, nil
-
-			case "effort":
-				validLevels := []string{"off", "low", "medium", "high", "max"}
-				if len(cmd.Args) == 0 {
-					m.chat = m.chat.AddSystemMessage("Usage: /effort <level>\nLevels: off, low, medium, high, max")
-					return m, nil
-				}
-				level := strings.ToLower(cmd.Args[0])
-				valid := false
-				for _, l := range validLevels {
-					if l == level {
-						valid = true
-						break
-					}
-				}
-				if !valid {
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Invalid effort level: %s\nValid levels: off, low, medium, high, max", level))
-					return m, nil
-				}
-				setter, ok := m.llmClient.(ThinkingConfigSetter)
-				if !ok {
-					m.chat = m.chat.AddSystemMessage("Extended thinking is not supported by the current client.")
-					return m, nil
-				}
-				setter.SetThinkingLevel(level)
-				m.effort = level
-				m = m.syncStatusLine()
-				if level == "off" {
-					m.chat = m.chat.AddSystemMessage("Extended thinking disabled.")
-				} else {
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Reasoning effort set to: %s", level))
-				}
-				return m, nil
-			}
-
-			// For other commands, use normal execution flow
-			// Create context with current state (needed for model listing/validation)
-			// Try to get config from LLMClient (available if it's the adapter from main.go)
-			// If not available, commands will fall back to static model lists
-			ctx := &commands.CommandContext{
-				NSFWMode:      m.nsfwMode,
-				Provider:      m.provider,
-				CurrentModel:  m.model,
-				SkillsEnabled: m.skillsEnabled,
-				Version:       m.version,
-				Build:         m.build,
-			}
-			// /set-model validates against the active endpoint's own
-			// catalog (memory only), not whichever this provider loaded last.
-			if src, ok := m.llmClient.(ActiveEndpointer); ok {
-				ep := src.ActiveEndpoint()
-				ctx.BaseURL, ctx.APIKey = ep.BaseURL, ep.APIKey
-			}
-			result := commands.Execute(cmd, ctx)
-
-			// Show command result message if needed. A command whose
-			// handler writes the output (/session list, info) has none
-			// yet: no empty bubble ahead of it.
-			if result.ShouldRender && strings.TrimSpace(result.Message) != "" {
-				m.chat = m.chat.AddSystemMessage(result.Message)
-			}
-
-			// Apply state changes
-			if result.StateChange != nil {
-				var catalogCmd tea.Cmd
-				if result.StateChange.EndpointChange != nil {
-					m, catalogCmd = m.switchEndpoint(*result.StateChange.EndpointChange)
-				}
-				if result.StateChange.NSFWMode != nil {
-					var nsfwCmd tea.Cmd
-					m, nsfwCmd = m.setNSFWMode(*result.StateChange.NSFWMode)
-					catalogCmd = tea.Batch(catalogCmd, nsfwCmd)
-
-					// Persist session state
-					m.persistSession()
-				}
-				if result.StateChange.Model != nil {
-					// A typed name is on trial until the provider confirms
-					// it: a 404 restores this model instead of swapping in
-					// another one.
-					m.modelTrial, m.modelBeforeTrial = *result.StateChange.Model, m.model
-					m.model = *result.StateChange.Model
-					m.modelPinned = result.StateChange.PinModel
-					m.header = m.header.SetModel(m.model).SetModelUnverified(result.StateChange.ModelUnverified)
-					m.status = m.status.SetText(fmt.Sprintf("Model changed to %s", m.model))
-
-					// A ToolsPerModel provider (Venice) only knows tool
-					// support per model (#151 W6b).
-					m.skillsEnabled = providers.ToolsEnabledForModel(m.provider, m.model)
-					m.header = m.header.SetSkillsEnabled(m.skillsEnabled)
-
-					// Actually change the model
-					if switcher, ok := m.llmClient.(EndpointSwitcher); ok {
-						if err := switcher.ChangeModel(m.model); err != nil {
-							m.status = m.status.SetText(fmt.Sprintf("Error changing model: %v", err))
-						}
-					}
-
-					// Persist to config so it survives restarts
-					if cfg, err := config.Load(); err == nil {
-						cfg.Model = m.model
-						_ = config.Save(cfg)
-					}
-
-					// An explicit model choice is made on the endpoint in
-					// use, so a session resumed from another endpoint
-					// stops keeping that one's (heldSession), as after a
-					// turn: the save records the choice and its endpoint.
-					m.heldSession, m.heldOn = nil, ""
-
-					// Persist session state
-					m.persistSession()
-
-					// An unlisted name /set-model accepted is checked with
-					// the provider off the UI loop (unless --force pinned it).
-					var check tea.Cmd
-					m, check = m.resolveServedModel()
-					catalogCmd = tea.Batch(catalogCmd, check)
-				}
-				if result.StateChange.ImageModel != nil {
-					m.imageModel = *result.StateChange.ImageModel
-					m.header = m.header.SetImageModel(m.imageModel)
-					m.status = m.status.SetText(fmt.Sprintf("🎨 Image model: %s", m.imageModel))
-
-					// Persist session state
-					m.persistSession()
-				}
-				// With NewSession, the "new" action saves the old session's
-				// transcript and then clears the chat itself; clearing first
-				// would save it empty (#398). /session clear does the same.
-				// Without a session manager there is nothing to save, and the
-				// chat is cleared here.
-				sessionClears := result.StateChange.NewSession ||
-					(result.StateChange.SessionAction != nil && result.StateChange.SessionAction.Action == "clear")
-				if result.StateChange.ClearHistory && (!sessionClears || m.sessionManager == nil) {
-					m.chat = m.chat.Clear()
-					m.skills = m.skills.ResetStatus()
-					m.untrackPlan()
-				}
-				if result.StateChange.NewSession {
-					m = m.handleSessionAction(&commands.SessionAction{Action: "new"})
-				}
-
-				// Handle session actions
-				if result.StateChange.SessionAction != nil {
-					m = m.handleSessionAction(result.StateChange.SessionAction)
-					// Another session's history is a different conversation:
-					// the prompt follows it (the picker does the same).
-					if a := result.StateChange.SessionAction.Action; a == "resume" || a == "merge" {
-						if refresher, ok := m.llmClient.(PromptRefresher); ok {
-							refresher.RefreshSystemPrompt()
-						}
-					}
-				}
-
-				// Handle selector request
-				if result.StateChange.ShowSelector != nil {
-					// Convert commands.SelectorItem to tui.SelectorItem
-					tuiItems := make([]SelectorItem, len(result.StateChange.ShowSelector.Items))
-					for i, item := range result.StateChange.ShowSelector.Items {
-						tuiItems[i] = SelectorItem{
-							ID:          item.ID,
-							DisplayName: item.DisplayName,
-							Description: item.Description,
-							Badge:       item.Badge,
-						}
-					}
-
-					// Activate selector
-					m.selector = NewSelectorModel(result.StateChange.ShowSelector.Title, tuiItems)
-					m.selector = m.selector.SetHeight(m.height - 4)
-					m.selector = m.selector.SetWidth(m.width)
-					m.selectorActive = true
-				}
-				return m, catalogCmd
-			}
-
-			return m, nil
-		}
-
-		// Handle legacy text commands (for backward compatibility)
-		lowerContent := strings.ToLower(content)
-		if isQuitWord(lowerContent) {
-			m.persistSession()
-			return m, tea.Quit
-		}
-		if run := legacyCommands[lowerContent]; run != nil {
-			return run(m)
-		}
-
-		// Check for routing hints (hashtags or keywords at end)
-		suggestedEndpoint := commands.DetectRoutingHints(content)
-		if suggestedEndpoint != "" && suggestedEndpoint != m.endpoint {
-			// Auto-route based on hints
-			m.endpoint = suggestedEndpoint
-			m.header = m.header.SetEndpoint(m.endpoint)
-			m.header = m.header.SetAutoRouted(true)
-			m.status = m.status.SetText(fmt.Sprintf("🔀 Auto-routed to %s", suggestedEndpoint))
-
-			// Actually switch the LLM client endpoint
-			if switcher, ok := m.llmClient.(EndpointSwitcher); ok {
-				if err := switcher.SwitchEndpoint(m.endpoint); err != nil {
-					m.status = m.status.SetText(fmt.Sprintf("Error auto-routing: %v", err))
-				}
-			}
-
-			// Persist session state
-			m.persistSession()
-		} else {
-			m.header = m.header.SetAutoRouted(false)
-		}
-
-		// Check for Venice media commands in NSFW mode
-		if m.nsfwMode {
-			LogInfo(fmt.Sprintf("Checking for media command in: '%s'", content))
-			mediaType, prompt, params, isMediaCmd := venice.ParseMediaCommand(content)
-			LogInfo(fmt.Sprintf("ParseMediaCommand result: isMediaCmd=%v, mediaType=%s, prompt='%s'", isMediaCmd, mediaType, prompt))
-
-			if isMediaCmd {
-				// Handle media generation directly (bypass LLM)
-				LogInfo(fmt.Sprintf("✓ Detected %s media command, bypassing LLM", mediaType))
-				m.chat = m.chat.AddUserMessage(content)
-				m.chat = m.chat.AddAssistantMessage(fmt.Sprintf("🎨 Generating %s... please wait", mediaType))
-				m.status = m.status.SetText(fmt.Sprintf("⏳ Venice.ai %s generation in progress...", mediaType))
-				m.mediaInFlight = true
-
-				// Add messages to session for persistence
-				if m.currentSession != nil {
-					if configSession, ok := m.currentSession.(*config.Session); ok {
-						configSession.Messages = append(configSession.Messages, config.SessionMessage{
-							Role:      "user",
-							Content:   content,
-							Timestamp: time.Now(),
-						})
-						configSession.Messages = append(configSession.Messages, config.SessionMessage{
-							Role:      "assistant",
-							Content:   fmt.Sprintf("🎨 Generating %s... please wait", mediaType),
-							Timestamp: time.Now(),
-						})
-					}
-				}
-
-				// Persist media generation request
-				m.persistSession()
-
-				// Trigger async media generation
-				cmds = append(cmds, func() tea.Msg {
-					return GenerateMediaMsg{
-						MediaType:  mediaType,
-						Prompt:     prompt,
-						Params:     params,
-						ImageModel: m.imageModel, // Pass current image model from app state
-					}
-				})
-				return m, tea.Batch(cmds...)
-			} else {
-				LogInfo("No media command detected, sending to LLM chat")
-			}
-		}
-
-		// Add user message to chat, after the hidden plan-mode instruction
-		// while plan mode is on (2.0 W4e). The same text as a prompt whose
-		// turn failed unanswered retries that prompt instead (L5), unless
-		// plan mode changed since: the retry needs (or must drop) the
-		// instruction, so it is sent as a new prompt.
-		reused := false
-		if m.chat.LastPromptPlanned() == m.planModeOn() {
-			m.chat, reused = m.chat.ReuseUnanswered(content)
-		}
-		if !reused {
-			m = m.withPlanInstruction()
-			m.chat = m.chat.AddUserMessage(content)
-		}
-		m.streaming = true
-		m.status = m.status.SetStreaming(true)
-		m.status = m.status.SetText(StreamingSpinner(0) + " " + ThinkingAnimation(0))
-
-		// Add user message to session for persistence
-		if m.currentSession != nil && !reused {
-			if configSession, ok := m.currentSession.(*config.Session); ok {
-				configSession.Messages = append(configSession.Messages, config.SessionMessage{
-					Role:      "user",
-					Content:   content,
-					Timestamp: time.Now(),
-				})
-			}
-		}
-
-		// A turn on the endpoint in use makes it the session's: a session
-		// resumed from another endpoint stops keeping that one (heldSession).
-		m.heldSession, m.heldOn = nil, ""
-		// Persist user message immediately (in case of crash before response)
-		m.persistSession()
-
-		// Record when we started waiting for this response.
-		m.streamStart = time.Now()
-		m.lastMsgInTok = 0
-		m.lastMsgOutTok = 0
-
-		// Send to the loop (2.0 F2d). It checks the prompt with
-		// UserPromptSubmit, prunes before every request and answers a
-		// context overflow itself.
-		var turnCmd tea.Cmd
-		m, turnCmd = m.startTurn()
-		cmds = append(cmds, turnCmd)
-		if m.turn != nil {
-			// The spinner animates from Enter, also while a
-			// UserPromptSubmit hook runs before the first request.
-			cmds = append(cmds, m.restartTick(typingTickInterval*2))
-		}
-
-	case GenerateMediaMsg:
-		// Generate media asynchronously via Venice.ai
-		LogInfo(fmt.Sprintf("→ Starting %s generation with prompt: '%s'", msg.MediaType, msg.Prompt))
-		cmds = append(cmds, func() tea.Msg {
-			// Load Venice config from skills.json
-			LogInfo("Loading Venice config from skills.json")
-			veniceConfig, err := loadVeniceConfig()
-			if err != nil {
-				LogInfo(fmt.Sprintf("❌ Failed to load Venice config: %v", err))
-				return MediaResultMsg{
-					Success:   false,
-					Error:     fmt.Sprintf("Failed to load Venice config: %v", err),
-					MediaType: msg.MediaType,
-				}
-			}
-			LogInfo(fmt.Sprintf("✓ Loaded Venice config: baseURL=%s, imageModel=%s", veniceConfig.BaseURL, veniceConfig.ImageModel))
-
-			// Create config with appropriate model for the media type
-			modelToUse := veniceConfig.Model // Default to chat model
-			if msg.MediaType == "image" {
-				// Use app's image model if set, otherwise fall back to config
-				if msg.ImageModel != "" {
-					modelToUse = msg.ImageModel
-					LogInfo(fmt.Sprintf("Using app image model: %s", modelToUse))
-				} else {
-					modelToUse = veniceConfig.ImageModel
-					LogInfo(fmt.Sprintf("Using config image model: %s", modelToUse))
-				}
-			}
-			LogInfo(fmt.Sprintf("Using model: %s for %s generation", modelToUse, msg.MediaType))
-
-			config := venice.Config{
-				APIKey:  veniceConfig.APIKey,
-				BaseURL: veniceConfig.BaseURL,
-				Model:   modelToUse,
-			}
-
-			var response *venice.MediaResponse
-			var genErr error
-
-			LogInfo(fmt.Sprintf("Calling Venice.ai API for %s generation", msg.MediaType))
-			switch msg.MediaType {
-			case "image":
-				response, genErr = venice.GenerateImage(config, msg.Prompt, msg.Params)
-			case "video":
-				response, genErr = venice.GenerateVideo(config, msg.Prompt, msg.Params)
-			case "image-to-video":
-				if path, ok := msg.Params["path"].(string); ok {
-					response, genErr = venice.ImageToVideo(config, path, msg.Params)
-				} else {
-					genErr = fmt.Errorf("no image path provided for image-to-video")
-				}
-			default:
-				genErr = fmt.Errorf("unknown media type: %s", msg.MediaType)
-			}
-
-			if genErr != nil {
-				LogInfo(fmt.Sprintf("❌ Media generation error: %v", genErr))
-				return MediaResultMsg{
-					Success:   false,
-					Error:     genErr.Error(),
-					MediaType: msg.MediaType,
-				}
-			}
-
-			if response == nil {
-				LogInfo("❌ Response is nil")
-				return MediaResultMsg{
-					Success:   false,
-					Error:     "No response from Venice API",
-					MediaType: msg.MediaType,
-				}
-			}
-
-			if !response.Success {
-				LogInfo(fmt.Sprintf("❌ Response failed: %s", response.Error))
-				return MediaResultMsg{
-					Success:   false,
-					Error:     response.Error,
-					MediaType: msg.MediaType,
-				}
-			}
-
-			LogInfo(fmt.Sprintf("✓ Media generation successful: URL=%s, Path=%s", response.URL, response.Path))
-			return MediaResultMsg{
-				Success:   true,
-				URL:       response.URL,
-				Path:      response.Path,
-				MediaType: msg.MediaType,
-			}
-		})
-
-	case MediaResultMsg:
-		// Handle media generation result
-		LogInfo(fmt.Sprintf("Received MediaResultMsg: success=%v, mediaType=%s", msg.Success, msg.MediaType))
-		m.mediaInFlight = false
-		if msg.Success {
-			var resultText string
-			if msg.URL != "" {
-				LogInfo(fmt.Sprintf("✓ Media generation SUCCESS: URL=%s", msg.URL))
-				resultText = fmt.Sprintf("✅ %s generated successfully!\n\n🔗 URL: %s", msg.MediaType, msg.URL)
-			} else if msg.Path != "" {
-				LogInfo(fmt.Sprintf("✓ Media generation SUCCESS: Path=%s", msg.Path))
-				resultText = fmt.Sprintf("✅ %s generated successfully!\n\n💾 Saved to: %s", msg.MediaType, msg.Path)
-			} else {
-				LogInfo("✓ Media generation SUCCESS (no URL/Path)")
-				resultText = fmt.Sprintf("✅ %s generated successfully!", msg.MediaType)
-			}
-
-			// Update the last assistant message with the result
-			m.chat = m.chat.SetLastAssistantContent(resultText)
-			m.status = m.status.SetText(fmt.Sprintf("✓ %s complete", msg.MediaType))
-
-			// Persist media generation result
-			m.persistSession()
-		} else {
-			LogInfo(fmt.Sprintf("✗ Media generation FAILED: %s", msg.Error))
-			errorText := fmt.Sprintf("❌ %s generation failed: %s", msg.MediaType, msg.Error)
-			m.chat = m.chat.SetLastAssistantContent(errorText)
-			m.status = m.status.SetText(fmt.Sprintf("✗ %s failed", msg.MediaType))
-
-			// Persist error message
-			m.persistSession()
-		}
-		m.streaming = false
-		m.status = m.status.SetStreaming(false)
-
-	case StreamChunkMsg:
-		var more []tea.Cmd
-		m, more = m.onStreamChunk(msg)
-		cmds = append(cmds, more...)
-
-	case StreamStartMsg:
-		if msg.AgentRun != 0 && !m.agentRunCurrent(msg.AgentRun) {
-			// A cancelled /agent run's late start: stop it, and leave the
-			// current run's cancel alone (2.0 F2e).
-			if msg.Cancel != nil {
-				msg.Cancel()
-			}
-			return m, nil
-		}
-		if msg.Run != 0 && msg.Run != m.orchRun {
-			// An /orch run cancelled (Esc, Ctrl+C) before its cancel
-			// arrived: stop it, and leave the current turn's cancel alone.
-			if msg.Cancel != nil {
-				msg.Cancel()
-			}
-			return m, nil
-		}
-		// Store the cancel function so Ctrl+C can cancel the active request
-		m.cancelFunc = msg.Cancel
-		return m, nil
-
-	case StreamDoneMsg:
-		var more []tea.Cmd
-		m, more = m.onStreamDone(msg)
-		cmds = append(cmds, more...)
-
-	case StreamErrorMsg:
-		m.cancelFunc = nil
-		m.interruptPending = false
-		m.streaming = false
-		m.status = m.status.SetStreaming(false)
-		m.status = m.status.SetText("Error: " + errorText(msg.Err))
-		m.chat = m.chat.AddSystemMessage("Error: " + errorText(msg.Err))
-
-	case HookWarningMsg:
-		m.chat = m.chat.AddSystemMessage("⚠ " + msg.Text)
-		return m, nil
-
-	case PersonaNoticeMsg:
-		m.chat = m.chat.AddSystemMessage(msg.Text)
-		return m, nil
-
-	case ToolProgressMsg:
-		var cmd tea.Cmd
-		m.toolProgress, cmd = m.toolProgress.Update(msg)
-		cmds = append(cmds, cmd)
-
-	case ContextSummarizedMsg:
-		if m.turn != nil {
-			// The loop's snapshots line up with the chat position by
-			// position; applying a summary now would shift them. It waits
-			// for the turn to end (onTurnDone re-validates it).
-			held := msg
-			m.heldSummary = &held
-			break
-		}
-		m, _ = m.applySummary(msg)
-
-	case HandoffReadyMsg:
-		m = m.applyHandoff(msg)
-
-	case ContextBudgetMsg:
-		var cmd tea.Cmd
-		m.contextBar, cmd = m.contextBar.Update(msg)
-		cmds = append(cmds, cmd)
-
-	case PermissionRequestMsg:
-		owner, live := m.requestOwner(msg.Owner, msg.Done)
-		if !live {
-			// Its run ended before the request arrived: deny, never show.
-			PermissionPromptModel{response: msg.Response}.Dismiss()
-			break
-		}
-		var cmd tea.Cmd
-		m.permissionPrompt, cmd = m.permissionPrompt.Update(msg)
-		m.permissionOwner = owner
-		cmds = append(cmds, cmd)
-
-	case AskRequestMsg:
-		owner, live := m.requestOwner(msg.Owner, msg.Done)
-		if !live {
-			AskPromptModel{response: msg.Response}.Dismiss()
-			break
-		}
-		var cmd tea.Cmd
-		m.askPrompt, cmd = m.askPrompt.Update(msg)
-		m.askOwner = owner
-		cmds = append(cmds, cmd)
-
-	case GitStatusMsg:
-		if msg.Repo {
-			m.statusLine = m.statusLine.SetGit(msg.Branch, msg.Dirty, msg.Ahead, msg.Behind)
-		} else {
-			m.statusLine = m.statusLine.SetGit("", 0, 0, 0)
-		}
-		m = m.syncStatusLine()
-		return m, gitPollCmd(m.workDir) // re-arm the poll
-
-	case MCPConnectResultMsg:
-		if msg.Err != nil {
-			m.chat = m.chat.AddSystemMessage(fmt.Sprintf("MCP %s: %s", termsafe.Line(msg.Name), termsafe.Line(msg.Err.Error())))
-		}
-		m.mcpPanel = m.mcpPanel.RefreshServers()
-		return m, nil
-
-	case AgentProgressMsg:
-		if msg.AgentRun != 0 && !m.agentRunCurrent(msg.AgentRun) {
-			// A cancelled /agent run still winding down: its events belong
-			// to no run on screen. Its sender never blocks, so its chain is
-			// simply not read further (2.0 F2e).
-			return m, nil
-		}
-		var cmds []tea.Cmd
-
-		switch msg.Kind {
-		case AgentProgressTurnStart:
-			m.streaming = true
-			m.status = m.status.SetStreaming(true)
-			// Reset per-turn timing so the TickMsg "typing complete" handler
-			// measures only this turn's API latency.
-			m.streamStart = time.Now()
-			m.lastMsgInTok = 0
-			m.lastMsgOutTok = 0
-			// Initialise run-level accumulators on the first turn.
-			if msg.Turn <= 1 {
-				m.agentInputTokens = 0
-				m.agentOutputTokens = 0
-				m.agentRunStart = time.Now()
-			}
-			turnLabel := "Agent"
-			if msg.MaxTurns > 0 {
-				turnLabel = fmt.Sprintf("Agent: turn %d/%d", msg.Turn, msg.MaxTurns)
-			}
-			if msg.Text != "" {
-				turnLabel += " · " + msg.Text
-			}
-			m.status = m.status.SetText(turnLabel)
-			// Visible turn separator in the chat history for full traceability.
-			if msg.Turn > 0 {
-				sep := fmt.Sprintf("── turn %d/%d ──", msg.Turn, msg.MaxTurns)
-				m.chat = m.chat.AddSystemMessage(sep)
-			}
-
-		case AgentProgressToolCall:
-			entry := fmt.Sprintf("⚙  %s", msg.Text)
-			// First tool call of each turn carries per-turn stats.
-			if msg.InputTokens > 0 || msg.Duration > 0 {
-				entry += " " + formatOrchestratorStats(msg.Duration, msg.InputTokens, msg.OutputTokens)
-				m.lastMsgInTok = msg.InputTokens
-				m.lastMsgOutTok = msg.OutputTokens
-				m.agentInputTokens += msg.InputTokens
-				m.agentOutputTokens += msg.OutputTokens
-			}
-			m.status = m.status.SetText(fmt.Sprintf("Agent: calling %s", msg.Text))
-			m.chat = m.chat.AddSystemMessage(entry)
-
-		case AgentProgressStepDone:
-			m.chat = m.chat.AddSystemMessage(fmt.Sprintf("✓ %s", msg.Text))
-
-		case AgentProgressResponse:
-			// Capture per-turn stats so the TickMsg "typing complete" path
-			// displays timing + tokens in the status bar — same as regular chat.
-			if msg.InputTokens > 0 || msg.OutputTokens > 0 {
-				m.lastMsgInTok = msg.InputTokens
-				m.lastMsgOutTok = msg.OutputTokens
-				m.agentInputTokens += msg.InputTokens
-				m.agentOutputTokens += msg.OutputTokens
-			}
-			if msg.Duration > 0 {
-				// Back-date streamStart so elapsed == API latency, not wall-clock
-				// time since turn start (which includes tool execution time).
-				m.streamStart = time.Now().Add(-msg.Duration)
-			}
-			// Feed the response through the typing animation — same path as regular chat.
-			// Agent responses are not streamed (the whole text arrives in one
-			// msg.Text), so mark streamDone=true up front: the TickMsg
-			// tick-complete branch will commit as soon as typing catches up
-			// instead of idling forever waiting for a StreamDoneMsg that the
-			// agent path never sends.
-			if strings.TrimSpace(msg.Text) != "" {
-				m.typingContent = msg.Text
-				m.typingPos = 0
-				m.streamDone = true
-				m.chat = m.chat.AddAssistantMessage("")
-				m.status = m.status.SetText("Agent: typing response...")
-				cmds = append(cmds, m.tick(typingTickInterval))
-			}
-
-		case AgentProgressComplete:
-			m = m.endAgentRun()
-			m.cancelFunc = nil
-			m.streaming = false
-			m.status = m.status.SetStreaming(false)
-			// Show run-level summary in status bar — total time + total tokens.
-			totalElapsed := time.Since(m.agentRunStart)
-			summary := formatOrchestratorStats(totalElapsed, m.agentInputTokens, m.agentOutputTokens)
-			if summary != "" {
-				m.status = m.status.SetText("Agent complete " + summary)
-			} else {
-				m.status = m.status.SetText("Agent complete")
-			}
-			m.persistSession()
-
-		case AgentProgressError:
-			m = m.endAgentRun()
-			m.cancelFunc = nil
-			m.streaming = false
-			m.status = m.status.SetStreaming(false)
-			m.status = m.status.SetText(fmt.Sprintf("Agent error: %s", termsafe.Line(msg.Text)))
-			if strings.TrimSpace(msg.Text) != "" {
-				m.chat = m.chat.AddSystemMessage(fmt.Sprintf("❌ Agent error: %s", termsafe.Text(msg.Text)))
-			}
-			m.persistSession()
-		}
-
-		// If there are more messages in the channel, schedule reading the next one.
-		if next := msg.ReadNext(); next != nil {
-			cmds = append(cmds, next)
-		}
-
-		return m, tea.Batch(cmds...)
-
-	case OrchestratorEventMsg:
-		if msg.Run != m.orchRun {
-			// From a run that is no longer current (cancelled): keep
-			// draining it so its goroutine can finish, change nothing.
-			return m, msg.ReadNext()
-		}
-		var cmds []tea.Cmd
-
-		if m.splitPanel == nil {
-			panelH, _ := m.splitPanelRows(lipgloss.Height(m.header.View()), lipgloss.Height(m.status.View())+lipgloss.Height(m.input.View()), nil)
-			m.splitPanel = NewSplitPanel(m.width, panelH)
-		}
-		m.splitPanelMode = true
-
-		// EventKind constants (mirror orchestrator package without import cycle):
-		// 0=Classified 1=Action 2=ToolCall 3=FileDiff 4=ReviewDraft 5=Defense 6=Verdict 7=Complete 8=Error 9=DebateStart
-		switch msg.Kind {
-		case 0: // EventClassified
-			if msg.Lane == "unknown" {
-				// No lane keyword matched: show the orchestrator's text
-				// for that, not the lane name "unknown".
-				m.splitPanel.AddAction(fmt.Sprintf("── %s ──", msg.Text))
-				m.status = m.status.SetText("Orchestrator: " + msg.Text)
-			} else {
-				m.splitPanel.AddAction(fmt.Sprintf("── %s · %s ──", msg.Lane, msg.Text))
-				m.status = m.status.SetText(fmt.Sprintf("Orchestrator: [%s] %s", msg.Lane, msg.Text))
-			}
-			m.streaming = true
-			m.status = m.status.SetStreaming(true)
-		case 1: // EventAction
-			m.orchInputTokens += msg.InputTokens
-			m.orchOutputTokens += msg.OutputTokens
-			entry := msg.Text
-			if msg.Model != "" {
-				entry = fmt.Sprintf("[%s] %s", msg.Model, entry)
-			}
-			if msg.Duration > 0 || msg.InputTokens > 0 {
-				entry += " " + formatOrchestratorStats(msg.Duration, msg.InputTokens, msg.OutputTokens)
-			}
-			m.splitPanel.AddAction(entry)
-			if msg.Response != "" {
-				m.splitPanel.SetOutput(msg.Response)
-			}
-			statusText := "Orchestrator: " + msg.Text
-			if msg.Model != "" {
-				statusText = fmt.Sprintf("Orchestrator: [%s] %s", msg.Model, msg.Text)
-			}
-			if m.orchInputTokens > 0 {
-				statusText += fmt.Sprintf(" · ↑%s ↓%s total", formatOrchestratorTokens(m.orchInputTokens), formatOrchestratorTokens(m.orchOutputTokens))
-			}
-			m.status = m.status.SetText(statusText)
-		case 2: // EventToolCall
-			m.splitPanel.AddAction(msg.Text)
-			m.splitPanel.AppendOutput(msg.Text + "\n")
-			m.status = m.status.SetText(fmt.Sprintf("Orchestrator: %s", msg.Text))
-		case 3: // EventFileDiff
-			m.splitPanel.AddAction(fmt.Sprintf("wrote %s", msg.FilePath))
-			if msg.FilePath != "" {
-				m.splitPanel.SetDiff(msg.FilePath, msg.Diff)
-			}
-		case 4: // EventReviewDraft
-			m.orchInputTokens += msg.InputTokens
-			m.orchOutputTokens += msg.OutputTokens
-			reviewer := "reviewer"
-			if msg.Model != "" {
-				reviewer = msg.Model
-			}
-			entry := fmt.Sprintf("🔍 [%s] %s", reviewer, fitRow(msg.Text, 60))
-			if msg.Duration > 0 || msg.InputTokens > 0 {
-				entry += " " + formatOrchestratorStats(msg.Duration, msg.InputTokens, msg.OutputTokens)
-			}
-			m.splitPanel.AddAction(entry)
-			if msg.Response != "" {
-				m.splitPanel.SetOutput("=== REVIEW: " + reviewer + " ===\n\n" + msg.Response)
-			}
-		case 5: // EventDefense
-			m.orchInputTokens += msg.InputTokens
-			m.orchOutputTokens += msg.OutputTokens
-			model := "primary"
-			if msg.Model != "" {
-				model = msg.Model
-			}
-			entry := fmt.Sprintf("🛡 [%s] %s", model, fitRow(msg.Text, 60))
-			if msg.Duration > 0 || msg.InputTokens > 0 {
-				entry += " " + formatOrchestratorStats(msg.Duration, msg.InputTokens, msg.OutputTokens)
-			}
-			m.splitPanel.AddAction(entry)
-			if msg.Response != "" {
-				m.splitPanel.SetOutput("=== DEFENSE: " + model + " ===\n\n" + msg.Response)
-			}
-		case 6: // EventVerdict
-			icon := "✓"
-			if msg.Text == "contested" || msg.Text == "needs_work" {
-				icon = "✗"
-			}
-			m.splitPanel.AddAction(fmt.Sprintf("%s verdict: %s (%.2f)", icon, msg.Text, msg.Score))
-			m.splitPanel.SetVerdict(fmt.Sprintf("%s %s\nscore: %.2f", icon, msg.Text, msg.Score))
-		case 9: // EventDebateStart
-			label := fmt.Sprintf("── debate %s", msg.Text)
-			reviewer := msg.Model
-			if reviewer == "" {
-				reviewer = "reviewer"
-			}
-			if msg.Model != "" {
-				label = fmt.Sprintf("── debate %s · [%s] reviewing ──", msg.Text, msg.Model)
-			}
-			m.splitPanel.AddAction(label)
-			m.splitPanel.SetOutput("=== REVIEWING: " + reviewer + " ===\n\n")
-		case 7: // EventComplete
-			m = m.closeModalsOf(RunOwner{Kind: OwnerOrch, Run: msg.Run})
-			m.orchRun = 0
-			m.cancelFunc = nil
-			m.streaming = false
-			// Keep splitPanelMode = true so results stay visible; user closes by sending next message
-			m.status = m.status.SetStreaming(false)
-			m.status = m.status.SetText("Orchestrator: complete — send a message to return to chat")
-			if msg.Text != "" && m.splitPanel != nil {
-				// Show primary response in right panel (lane label as header)
-				label := "agent output"
-				if msg.Lane != "" {
-					label = msg.Lane + " output"
-				}
-				m.splitPanel.SetDiff(label, msg.Text)
-			}
-			m.persistSession()
-		case 8: // EventError
-			m = m.closeModalsOf(RunOwner{Kind: OwnerOrch, Run: msg.Run})
-			m.orchRun = 0
-			m.cancelFunc = nil
-			m.streaming = false
-			m.splitPanelMode = false
-			m.status = m.status.SetStreaming(false)
-			text := cleanErrorText(msg.Text)
-			m.status = m.status.SetText("Orchestrator error: " + text)
-			m.chat = m.chat.AddSystemMessage("❌ " + text)
-			m.persistSession()
-		}
-
-		if next := msg.ReadNext(); next != nil {
-			cmds = append(cmds, next)
-		}
-		return m, tea.Batch(cmds...)
-
-	case AgentCommandResultMsg:
-		if msg.AgentRun != 0 && !m.agentRunCurrent(msg.AgentRun) {
-			return m, nil // an interrupted or older /agent run's result (2.0 F2e)
-		}
-		m = m.endAgentRun()
-		m.streaming = false
-		m.status = m.status.SetStreaming(false)
-
-		if strings.TrimSpace(msg.Output) != "" {
-			m.chat = m.chat.AddSystemMessage(termsafe.Text(msg.Output)) // the run's output: escaped before styling
-		}
-
-		if msg.Err != nil {
-			m.status = m.status.SetText("Agent error: " + errorText(msg.Err))
-			if strings.TrimSpace(msg.Output) == "" {
-				m.chat = m.chat.AddSystemMessage("❌ Agent error: " + errorText(msg.Err))
-			}
-		} else if m.agentInfoOnly {
-			m.status = m.status.SetText("Ready") // nothing ran (N5)
-		} else {
-			m.status = m.status.SetText("Agent run complete")
-		}
-		m.agentInfoOnly = false
-
-		m.persistSession()
-
+		return m.handleSendUpdate(msg)
+	case GenerateMediaMsg, MediaResultMsg:
+		return m.handleMediaUpdate(msg)
+	case StreamChunkMsg, StreamStartMsg, StreamDoneMsg, StreamErrorMsg, HookWarningMsg, PersonaNoticeMsg, ToolProgressMsg, ContextSummarizedMsg, HandoffReadyMsg, ContextBudgetMsg:
+		return m.handleStreamUpdate(msg)
 	case SelectorResultMsg:
-		// Handle selector result
-		m.selectorActive = false
-
-		if msg.Cancelled {
-			// User cancelled - show cancellation message
-			m.chat = m.chat.AddSystemMessage("Selection cancelled")
-			m.status = m.status.SetText("Selection cancelled")
-		} else if msg.Selected != nil {
-			// User selected an item - trigger model change
-			modelName := msg.Selected.ID
-
-			// Use the switcher interface to change model
-			if switcher, ok := m.llmClient.(EndpointSwitcher); ok {
-				if err := switcher.ChangeModel(modelName); err != nil {
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("❌ Failed to change model: %v", err))
-					m.status = m.status.SetText(fmt.Sprintf("Error: %v", err))
-				} else {
-					m.model = modelName
-					m.header = m.header.SetModel(modelName)
-
-					// Check provider capabilities for the current provider.
-					// A ToolsPerModel provider (Venice) decides per model, so
-					// this can turn skills on as well as off (#151 W6b).
-					if m.provider != "" {
-						if _, ok := providers.GetProvider(m.provider); ok {
-							enabled := providers.ToolsEnabledForModel(m.provider, modelName)
-							if !enabled && m.skillsEnabled {
-								m.chat = m.chat.AddSystemMessage(fmt.Sprintf("⚠️ Warning: model '%s' does not support function calling. Skills will be unavailable.", modelName))
-							}
-							m.skillsEnabled = enabled
-							m.header = m.header.SetSkillsEnabled(enabled)
-						}
-					}
-
-					m.modelPinned = false // picked from the provider's list
-					m.chat = m.chat.AddSystemMessage(fmt.Sprintf("🤖 Model changed to: %s", modelName))
-					m.status = m.status.SetText(fmt.Sprintf("Model changed to: %s", modelName))
-
-					// Persist to config so it survives restarts
-					if cfg, err := config.Load(); err == nil {
-						cfg.Model = modelName
-						_ = config.Save(cfg)
-					}
-
-					// A picked model is an explicit choice on the endpoint in
-					// use, as with /set-model: it ends the hold so the save
-					// records the model and the endpoint it was picked on.
-					m.heldSession, m.heldOn = nil, ""
-
-					// Persist the change to session
-					m.persistSession()
-				}
-			}
-		}
-
+		return m.handleModalsUpdate(msg)
+	case GitStatusMsg:
+		return m.handleIntegrationsUpdate(msg)
+	case AgentProgressMsg, OrchestratorEventMsg, AgentCommandResultMsg:
+		return m.handleRunsUpdate(msg)
 	case TickMsg:
-		m.animFrame++
-
-		// Handle simulated typing. Once the stream is done, enter even when
-		// typing has caught up, so a reply typed out before the stream
-		// closed still reaches the commit branch below.
-		if m.typingContent != "" && (m.typingPos < len(m.typingContent) || m.streamDone) {
-			// Advance typing position
-			m.typingPos += m.typingStep()
-			if m.typingPos > len(m.typingContent) {
-				m.typingPos = len(m.typingContent)
-			}
-
-			// Update chat with typed content + fixed-width corruption buffer.
-			// Pattern from celeste-tts-bot TypingTextReveal: revealed text
-			// on the left, flickering corruption buffer on the right, buffer
-			// always padded to a fixed width so the viewport never reflows.
-			// Glamour is skipped for this message (typingActive flag) so the
-			// ANSI styling in the buffer doesn't break markdown rendering.
-			// The buffer is passed apart from the text: the reply is escaped
-			// for the terminal, the buffer's styling is celeste's own.
-			displayed := textutil.CutBytes(m.typingContent, m.typingPos)
-			cursor := ""
-			if m.typingPos < len(m.typingContent) {
-				cursor = " " + GetFixedWidthCorruption(16)
-			}
-			m.chat = m.chat.SetLastAssistantTyping(displayed, cursor)
-
-			// Show corruption phrases in the status bar instead of in the content
-			m.status = m.status.SetText(StreamingSpinner(m.animFrame) + " " + ThinkingAnimation(m.animFrame))
-
-			if m.typingPos < len(m.typingContent) {
-				// More content to display — reschedule the typing tick.
-				cmds = append(cmds, m.tick(typingTickInterval))
-			} else if !m.streamDone {
-				// Typing caught up to the end of the current buffer, but the
-				// network stream is still in flight — a late chunk may extend
-				// typingContent at any moment. Keep the ticker alive in an
-				// idle state so the next tick picks up any extension. Do NOT
-				// commit the content to session history yet; that's what
-				// caused the v1.9.0 "O" truncation bug. See the streamDone
-				// field doc on AppModel for the full story.
-				cmds = append(cmds, m.tick(typingTickInterval))
-			} else {
-				// Typing complete and stream is done — show final content
-				// without corruption and commit to session history.
-				// Re-enable Glamour BEFORE setting final content so
-				// updateContent() renders markdown on this pass.
-				m.chat = m.chat.SetTypingActive(false)
-				m.chat = m.chat.SetLastAssistantContent(m.typingContent)
-
-				// Add assistant message to session for persistence
-				if m.currentSession != nil {
-					if configSession, ok := m.currentSession.(*config.Session); ok {
-						configSession.Messages = append(configSession.Messages, config.SessionMessage{
-							Role:      "assistant",
-							Content:   m.typingContent,
-							Timestamp: time.Now(),
-						})
-					}
-				}
-
-				typedContent := m.typingContent
-				m.typingContent = ""
-				m.typingPos = 0
-				m.streaming = false
-				m.streamDone = false
-				m.status = m.status.SetStreaming(false)
-				elapsed := time.Since(m.streamStart)
-				inTok, outTok := m.lastMsgInTok, m.lastMsgOutTok
-				isInferred := inTok == 0 && outTok == 0
-				if isInferred {
-					// API did not return token counts — estimate from response length.
-					outTok = config.EstimateTokens(typedContent)
-					if m.contextTracker != nil && m.contextTracker.CurrentTokens > 0 {
-						inTok = m.contextTracker.CurrentTokens
-					}
-				}
-				var statsStr string
-				if isInferred && (inTok > 0 || outTok > 0) {
-					statsStr = fmt.Sprintf("(%.1fs · ~↑%s ~↓%s)",
-						elapsed.Seconds(),
-						formatOrchestratorTokens(inTok),
-						formatOrchestratorTokens(outTok))
-				} else {
-					statsStr = formatOrchestratorStats(elapsed, inTok, outTok)
-				}
-				if statsStr != "" {
-					m.status = m.status.SetText("Ready " + statsStr)
-				} else {
-					m.status = m.status.SetText("Ready")
-				}
-				if m.stopHookRunning {
-					// The turn is not over yet: shown when it ends.
-					m.heldReady = m.status.text
-					m.status = m.status.SetText(stopHookStatus)
-				}
-
-				// Clear completed tool progress entries now that the
-				// response is fully rendered — no need to keep them
-				// cluttering the bottom of the screen.
-				m.toolProgress.ClearCompleted()
-
-				// Persist session now that the message is complete
-				m.persistSession()
-			}
-		} else if m.streaming {
-			// Just streaming (waiting for response) - show animated status
-			if !m.planning || m.thinkingChars > 0 {
-				m.status = m.status.SetText(m.waitingStatus())
-			}
-			cmds = append(cmds, m.tick(typingTickInterval*2))
-		}
-
+		return m.handleAnimationUpdate(msg)
 	case ErrorMsg:
 		m.status = m.status.SetText("Error: " + errorText(msg.Err))
 	}
+	return m.finishUpdate(nil)
+}
 
+func (m AppModel) finishUpdate(cmds []tea.Cmd) (tea.Model, tea.Cmd) {
 	// Keep ticks alive while tool progress entries are active so spinners
 	// animate and elapsed timers update without a keypress. m.tick schedules
 	// nothing while the chain's next tick is pending, so this never starts
@@ -2734,7 +890,10 @@ func (m AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // path that does not from reaching the terminal with a live control
 // (only the SGR colors lipgloss and glamour add pass through).
 func (m AppModel) View() string {
-	return termsafe.Styled(m.frame())
+	if m.input.capture && m.pasteFrame != "" {
+		return terminalFrame(m.pasteFrame)
+	}
+	return terminalFrame(termsafe.Styled(m.frame()))
 }
 
 // frame renders the screen View shows.
@@ -2743,11 +902,44 @@ func (m AppModel) frame() string {
 		return "\n  Initializing..."
 	}
 
+	// The active decision owns input even if a panel is underneath it.
+	if m.permissionPrompt.Active() && (m.permissionPrompt.review != nil || m.viewMode != "chat" || m.mcpPanel.Active()) {
+		return m.permissionPrompt.View()
+	}
+
+	if m.askPrompt.Active() && (m.viewMode != "chat" || m.mcpPanel.Active()) {
+		return m.askPrompt.View()
+	}
+	if m.mcpPanel.Active() {
+		return m.mcpPanel.View()
+	}
+	if m.viewMode == "sessions" && m.sessionPanel != nil {
+		return m.sessionPanel.SetWidth(m.width).SetHeight(m.height).View()
+	}
+
 	// If selector is active, show it full-screen
-	if m.selectorActive {
+	if m.selectorActive && m.canShowPanel() {
 		return m.selector.View()
 	}
 
+	if m.pending != nil && m.canShowPanel() {
+		return m.queueView()
+	}
+	if m.reader != nil && m.canShowPanel() {
+		return m.resourceView()
+	}
+	if m.peek && m.reference != nil && m.canShowPanel() {
+		return m.referenceView()
+	}
+	if m.gallery != nil && m.canShowPanel() {
+		return m.galleryView()
+	}
+	if m.shellPicker != nil && m.canShowPanel() {
+		return m.shellView()
+	}
+	if m.showInspector() {
+		return m.reviewView()
+	}
 	// Show collections view if in that mode
 	if m.viewMode == "collections" && m.collectionsModel != nil {
 		return m.collectionsModel.View()
@@ -2766,6 +958,10 @@ func (m AppModel) frame() string {
 	// Show persona panel if in that mode
 	if m.viewMode == "persona" && m.personaPanel != nil {
 		return m.personaPanel.View()
+	}
+
+	if m.changes != nil && m.viewMode == "chat" && !m.askPrompt.Active() && !m.permissionPrompt.Active() && !m.mcpPanel.Active() {
+		return m.reviewView()
 	}
 
 	// Show graph view if in that mode
@@ -2791,6 +987,9 @@ func (m AppModel) frame() string {
 			modals = append(modals, m.askPrompt.View())
 		}
 		header, status, input := m.header.View(), m.status.View(), m.input.View()
+		if row := m.imageRow(); row != "" {
+			input = fitWidth(row, m.width) + "\n" + input
+		}
 		panel := *m.splitPanel
 		rows, showHeader := m.splitPanelRows(lipgloss.Height(header), lipgloss.Height(status)+lipgloss.Height(input), modals)
 		panel.height = rows
@@ -2804,25 +1003,20 @@ func (m AppModel) frame() string {
 		sections = append(sections, panel.View())
 		sections = append(sections, modals...)
 		sections = append(sections, status, input)
-		return lipgloss.JoinVertical(lipgloss.Left, sections...)
+		return stackFrame(sections)
 	}
 
 	// Build the layout vertically
 	var sections []string
 
-	// Header (fixed, 1 line)
-	sections = append(sections, m.header.View())
-
-	// Chat panel (flexible height) — or session picker when in sessions mode
-	chatIdx, pickerIdx := -1, -1
-	if m.viewMode == "sessions" && m.sessionPanel != nil {
-		// The picker takes the chat's rows, so the layout keeps its height.
-		pickerIdx = len(sections)
-		sections = append(sections, m.sessionPanel.SetWidth(m.width).SetHeight(m.chat.height).View())
-	} else {
-		chatIdx = len(sections)
-		sections = append(sections, m.chat.View())
+	// Only show a single token count when the turn budget bar is visible.
+	header := m.header
+	if m.contextBar.maxTokens > 0 {
+		header.showContext = false
 	}
+	sections = append(sections, header.View())
+	chatIdx := len(sections)
+	sections = append(sections, m.chatView(m.chat.height))
 
 	// Tool progress cards (if any tools are executing)
 	if m.toolProgress.HasActive() {
@@ -2844,11 +1038,12 @@ func (m AppModel) frame() string {
 		sections = append(sections, m.askPrompt.View())
 	}
 
-	// MCP server status panel (if active via /mcp)
-	if m.mcpPanel.Active() {
-		sections = append(sections, m.mcpPanel.View())
+	if row := m.imageRow(); row != "" {
+		sections = append(sections, fitWidth(row, m.width))
 	}
-
+	if m.showIndexOffer() {
+		sections = append(sections, m.indexOfferView())
+	}
 	// Input panel (fixed, 3 lines)
 	sections = append(sections, m.input.View())
 
@@ -2879,19 +1074,10 @@ func (m AppModel) frame() string {
 	// Segmented status line (git / project / model / effort / perms / session / skills)
 	sections = append(sections, m.statusLineView(skillsCount))
 
-	// Contextual key hints
-	hints := hintsFor(m.viewMode, m.mcpPanel.Active())
-	if m.viewMode == "chat" && !m.mcpPanel.Active() && m.turnActive() {
-		hints = turnHints
+	// Only advertise actions that own the keyboard in this frame.
+	if !m.permissionPrompt.Active() && !m.askPrompt.Active() {
+		sections = append(sections, m.chatKeys())
 	}
-	// The hints are fixed text, up to 77 cells: clip them to the terminal.
-	// JoinVertical pads every row to the widest section, so one row past
-	// the edge makes every row wrap on a narrow terminal (#319).
-	hintStyle := HeaderInfoStyle
-	if m.width > 0 {
-		hintStyle = hintStyle.MaxWidth(m.width)
-	}
-	sections = append(sections, hintStyle.Render(" "+hints))
 
 	// Status bar (fixed, 1 line)
 	sections = append(sections, m.status.View())
@@ -2899,28 +1085,27 @@ func (m AppModel) frame() string {
 	// Overlays (tool cards, modals) come out of the chat's rows: a view
 	// taller than the terminal loses its top lines, header first and then
 	// the start of a modal's question.
-	if chatIdx >= 0 && m.height > 0 {
+	if m.height > 0 {
 		total := 0
 		for _, s := range sections {
 			total += lipgloss.Height(s)
 		}
 		if over := total - m.height; over > 0 {
+			// On short terminals the decision takes precedence over the
+			// input and other chrome that cannot receive keys right now.
+			if m.chat.height-over < minChatRowsUnderOverlay {
+				if m.permissionPrompt.Active() {
+					return m.permissionPrompt.View()
+				}
+				if m.askPrompt.Active() {
+					return m.askPrompt.View()
+				}
+			}
 			h := max(m.chat.height-over, minChatRowsUnderOverlay)
-			sections[chatIdx] = m.chat.shrunk(h).View()
+			sections[chatIdx] = m.chatView(h)
 		}
 	}
-	if pickerIdx >= 0 && m.height > 0 {
-		total := 0
-		for _, s := range sections {
-			total += lipgloss.Height(s)
-		}
-		if over := total - m.height; over > 0 {
-			h := max(m.chat.height-over, minChatRowsUnderOverlay)
-			sections[pickerIdx] = m.sessionPanel.SetWidth(m.width).SetHeight(h).View()
-		}
-	}
-
-	return lipgloss.JoinVertical(lipgloss.Left, sections...)
+	return stackFrame(sections)
 }
 
 // minSplitPanelRows is the shortest split panel: its borders and one row.
@@ -3012,17 +1197,25 @@ func (m AppModel) SetSessionManager(sm SessionManager, session Session) AppModel
 	// taken from it: restoreEndpoint has already set it, through
 	// WithEndpoint, to the one the client was switched to (Aikido 806869764).
 	if session != nil {
-		if model := session.GetModel(); model != "" {
+		model := session.GetModel()
+		if m.heldSession != nil {
+			// The saved model, pin and mode belong to an unavailable profile.
+			model = m.model
+			if src, ok := m.llmClient.(ActiveEndpointer); ok {
+				model = src.ActiveEndpoint().Model
+			}
+		}
+		if model != "" {
 			m.model = model
 			// A /set-model --force pin outlives the resume.
-			m.modelPinned = session.GetModelPinned()
+			m.modelPinned = m.heldSession == nil && session.GetModelPinned()
 			m.header = m.header.SetModel(model).SetModelUnverified(m.modelPinned && session.GetModelUnverified())
 
 			// A ToolsPerModel provider (Venice) only knows whether tools are
 			// available once the model is known (#151 W6b); recompute now
 			// that the session's model has replaced WithEndpoint's guess.
 			if m.provider != "" {
-				m.skillsEnabled = providers.ToolsEnabledForModel(m.provider, m.model)
+				m.skillsEnabled = m.endpointTools(m.model)
 				m.header = m.header.SetSkillsEnabled(m.skillsEnabled)
 			}
 			// A session saved on a model the provider has since retired
@@ -3044,10 +1237,8 @@ func (m AppModel) SetSessionManager(sm SessionManager, session Session) AppModel
 					m.contextTracker = config.NewContextTracker(configSession, model, resolved)
 					if !known {
 						if notice := config.UnknownContextNotice(model, resolved); notice != "" {
-							// "⚠" without the emoji selector: width
-							// functions disagree on "⚠️" (#319).
 							LogInfo(notice)
-							m.chat = m.chat.AddSystemMessage("⚠ " + notice)
+							m.chat = m.chat.AddSystemMessage("Warning: " + notice)
 						}
 					}
 				} else {
@@ -3059,8 +1250,10 @@ func (m AppModel) SetSessionManager(sm SessionManager, session Session) AppModel
 				}
 			}
 		}
-		m.nsfwMode = session.GetNSFWMode()
-		m.header = m.header.SetNSFWMode(m.nsfwMode)
+		if m.heldSession == nil {
+			m.nsfwMode = session.GetNSFWMode()
+			m.header = m.header.SetNSFWMode(m.nsfwMode)
+		}
 	}
 
 	return m
@@ -3089,6 +1282,7 @@ func (m AppModel) WithCodeGraphSummary(summary string) AppModel {
 // WithCodeGraphIndexer sets the code graph indexer for /graph visualization.
 func (m AppModel) WithCodeGraphIndexer(indexer *codegraph.Indexer) AppModel {
 	m.codeGraphIndexer = indexer
+	m.offerIndex = indexer != nil && indexer.IndexDeferral() != ""
 	return m
 }
 
@@ -3103,7 +1297,7 @@ func (m AppModel) WithMessages(messages []ChatMessage) AppModel {
 
 	// Add a system message at the end indicating session was resumed
 	if len(messages) > 0 {
-		m.chat = m.chat.AddSystemMessage(fmt.Sprintf("📂 Resumed session (%d messages)", len(messages)))
+		m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Resumed session (%d messages)", len(messages)))
 		m = m.withPlanResumeNote(messages)
 	}
 
@@ -3116,11 +1310,20 @@ func (m AppModel) WithSystemMessage(text string) AppModel {
 	return m
 }
 
-// WithEndpoint restores the endpoint/provider from a loaded session.
+// WithEndpoint sets the endpoint from a provider name (the detected
+// provider, or a profile named for one): the name is the provider too.
 func (m AppModel) WithEndpoint(endpoint string) AppModel {
+	return m.WithEndpointAs(endpoint, endpoint)
+}
+
+// WithEndpointAs restores a named endpoint whose provider was detected
+// from its base URL. The name is only a label: a profile named "openai"
+// may point at any server, and one detected as no known provider is
+// offered no tools (Aikido 806869831, on session restore).
+func (m AppModel) WithEndpointAs(endpoint, provider string) AppModel {
 	if endpoint != "" {
 		m.endpoint = endpoint
-		m.provider = endpoint // Provider matches endpoint name
+		m.provider = provider
 		m.header = m.header.SetEndpoint(endpoint)
 		LogInfo(fmt.Sprintf("✓ Restored endpoint from session: %s", endpoint))
 
@@ -3137,7 +1340,7 @@ func (m AppModel) WithEndpoint(endpoint string) AppModel {
 			if modelForGate == "" {
 				modelForGate = caps.DefaultModel
 			}
-			m.skillsEnabled = providers.ToolsEnabledForModel(m.provider, modelForGate)
+			m.skillsEnabled = m.endpointTools(modelForGate)
 			m.header = m.header.SetSkillsEnabled(m.skillsEnabled)
 			LogInfo(fmt.Sprintf("✓ Provider '%s' function calling support: %v", m.provider, m.skillsEnabled))
 
@@ -3148,7 +1351,10 @@ func (m AppModel) WithEndpoint(endpoint string) AppModel {
 				LogInfo(fmt.Sprintf("✓ Auto-selected preferred tool model: %s", m.model))
 			}
 		} else {
-			LogInfo(fmt.Sprintf("⚠️ Provider '%s' not found in registry", m.provider))
+			LogInfo(fmt.Sprintf("Warning: Provider '%s' not found in registry", m.provider))
+			m.provider = ""
+			m.skillsEnabled = false
+			m.header = m.header.SetSkillsEnabled(false)
 		}
 	}
 	return m
@@ -3245,8 +1451,8 @@ func (m *AppModel) saveSession() error {
 		m.currentSession.SetModel(m.model)
 		m.currentSession.SetModelPinned(m.modelPinned)
 		m.currentSession.SetModelUnverified(m.modelPinned && m.header.modelUnverified)
+		m.currentSession.SetNSFWMode(m.nsfwMode)
 	}
-	m.currentSession.SetNSFWMode(m.nsfwMode)
 	if hist := m.input.GetHistory(); len(hist) > 0 {
 		m.currentSession.SetCommandHistory(hist)
 	}
@@ -3280,7 +1486,7 @@ func (m *AppModel) holdEndpoint(s Session) {
 // its only copy, and a saved one its unsaved turns.
 func (m *AppModel) saveBeforeSwitch() bool {
 	if err := m.saveSession(); err != nil {
-		m.chat = m.chat.AddSystemMessage(fmt.Sprintf("❌ Failed to save the current session, so it was kept: %v. Free space or fix permissions, then retry.", err))
+		m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Failed to save the current session, so it was kept: %v. Free space or fix permissions, then retry.", err))
 		return false
 	}
 	return true
@@ -3320,7 +1526,7 @@ func (m AppModel) savedMessages() []ChatMessage {
 // handleSessionAction handles session management actions.
 func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 	if m.sessionManager == nil {
-		m.chat = m.chat.AddSystemMessage("❌ Session manager not available")
+		m.chat = m.chat.AddSystemMessage("Session manager not available")
 		return m
 	}
 
@@ -3347,7 +1553,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 
 			// Show success with short ID
 			if summary := s.SummarizeRaw(); summary != nil {
-				m.chat = m.chat.AddSystemMessage("📝 New session created")
+				m.chat = m.chat.AddSystemMessage("New session created")
 			}
 		}
 
@@ -3386,7 +1592,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 				m.currentSession = s
 				m.holdEndpoint(s)
 
-				// Clear current chat, and the old session's ⚙ tool status
+				// Clear current chat, and the old session's tool status
 				m.chat = m.chat.Clear()
 				m.skills = m.skills.ResetStatus()
 				m.untrackPlan()
@@ -3407,10 +1613,12 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 					if current == "" {
 						current = "the current endpoint"
 					}
-					endpointNote = fmt.Sprintf("⚠ This session used %s; staying on %s (/endpoint %s to switch)", endpoint, current, endpoint)
+					endpointNote = fmt.Sprintf("Warning: This session used %s; staying on %s (/endpoint %s to switch)", endpoint, current, endpoint)
 				}
-				m.nsfwMode = s.GetNSFWMode()
-				m.header = m.header.SetNSFWMode(m.nsfwMode)
+				if m.heldSession == nil {
+					m.nsfwMode = s.GetNSFWMode()
+					m.header = m.header.SetNSFWMode(m.nsfwMode)
+				}
 
 				msgCount := 0
 				if msgs := s.GetMessagesRaw(); msgs != nil {
@@ -3419,7 +1627,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 					}
 				}
 				m.chat = m.chat.AddSystemMessage(
-					fmt.Sprintf("📂 Resumed session (%d messages)", msgCount))
+					fmt.Sprintf("Resumed session (%d messages)", msgCount))
 				if endpointNote != "" {
 					m.chat = m.chat.AddSystemMessage(endpointNote)
 				}
@@ -3427,7 +1635,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 			}
 		} else {
 			m.chat = m.chat.AddSystemMessage(
-				fmt.Sprintf("❌ Failed to load session: %v", err))
+				fmt.Sprintf("Failed to load session: %v", err))
 		}
 
 	case "list":
@@ -3458,7 +1666,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 				})
 
 				var sb strings.Builder
-				sb.WriteString(fmt.Sprintf("\n📋 Saved Sessions (%d):\n\n", len(summaries)))
+				sb.WriteString(fmt.Sprintf("\nSaved Sessions (%d):\n\n", len(summaries)))
 
 				// Get current session ID for comparison
 				var currentSessionID string
@@ -3526,7 +1734,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 			}
 		} else {
 			m.chat = m.chat.AddSystemMessage(
-				fmt.Sprintf("❌ Failed to list sessions: %v", err))
+				fmt.Sprintf("Failed to list sessions: %v", err))
 		}
 
 	case "clear":
@@ -3548,7 +1756,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 			refresher.RefreshSystemPrompt()
 		}
 		m.untrackPlan()
-		m.chat = m.chat.AddSystemMessage("🗑️  Session cleared, new session started")
+		m.chat = m.chat.AddSystemMessage("Session cleared, new session started")
 
 	case "merge":
 		// The merge reads the current session's saved messages.
@@ -3567,7 +1775,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 						m.chat = m.chat.RestoreMessages(ChatMessagesFromSession(sessionMsgs))
 
 						m.chat = m.chat.AddSystemMessage(
-							fmt.Sprintf("🔀 Merged sessions (%d total messages)", len(sessionMsgs)))
+							fmt.Sprintf("Merged sessions (%d total messages)", len(sessionMsgs)))
 					}
 				}
 
@@ -3575,12 +1783,12 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 				// with the next turn, but must not pass for done.
 				if err := m.saveSession(); err != nil {
 					m.chat = m.chat.AddSystemMessage(
-						fmt.Sprintf("❌ Failed to save the merged session: %v", err))
+						fmt.Sprintf("Failed to save the merged session: %v", err))
 				}
 			}
 		} else {
 			m.chat = m.chat.AddSystemMessage(
-				fmt.Sprintf("❌ Failed to merge session: %v", err))
+				fmt.Sprintf("Failed to merge session: %v", err))
 		}
 
 	case "rename":
@@ -3595,12 +1803,12 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 						fmt.Sprintf("✓ Renamed session to: %s", action.Name))
 				} else {
 					m.chat = m.chat.AddSystemMessage(
-						fmt.Sprintf("❌ Failed to save renamed session: %v", saveErr))
+						fmt.Sprintf("Failed to save renamed session: %v", saveErr))
 				}
 			}
 		} else {
 			m.chat = m.chat.AddSystemMessage(
-				fmt.Sprintf("❌ Failed to load session: %v", err))
+				fmt.Sprintf("Failed to load session: %v", err))
 		}
 
 	case "delete", "rm":
@@ -3616,14 +1824,14 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 
 		if currentID == action.SessionID {
 			m.chat = m.chat.AddSystemMessage(
-				"❌ Cannot delete current session. Switch to another session first.")
+				"Cannot delete current session. Switch to another session first.")
 		} else {
 			if err := m.sessionManager.Delete(action.SessionID); err == nil {
 				m.chat = m.chat.AddSystemMessage(
 					fmt.Sprintf("✓ Deleted session: %s", action.SessionID))
 			} else {
 				m.chat = m.chat.AddSystemMessage(
-					fmt.Sprintf("❌ Failed to delete session: %v", err))
+					fmt.Sprintf("Failed to delete session: %v", err))
 			}
 		}
 
@@ -3637,7 +1845,7 @@ func (m AppModel) handleSessionAction(action *commands.SessionAction) AppModel {
 			}
 
 			var sb strings.Builder
-			sb.WriteString("\n📊 Current Session Info:\n\n")
+			sb.WriteString("\nCurrent Session Info:\n\n")
 			sb.WriteString(fmt.Sprintf("• Messages: %d\n", msgCount))
 			sb.WriteString(fmt.Sprintf("• Model: %s\n", m.model))
 			sb.WriteString(fmt.Sprintf("• Endpoint: %s\n", m.endpoint))
@@ -3735,15 +1943,15 @@ func (m HeaderModel) SetContextUsage(current, max int) HeaderModel {
 
 // View renders the header.
 func (m HeaderModel) View() string {
-	title := HeaderTitleStyle.Render("✨ Celeste CLI")
+	title := HeaderTitleStyle.Render(chrome("Celeste CLI"))
 
 	// Build endpoint/mode indicator
 	var endpointInfo, marks string
 	if m.nsfwMode {
-		endpointInfo = NSFWStyle.Render("🔥 NSFW")
+		endpointInfo = NSFWStyle.Render(chrome("NSFW"))
 		// Show image model if set
 		if m.imageModel != "" {
-			endpointInfo += " • " + ModelStyle.Render("img:"+m.imageModel)
+			endpointInfo += chrome(" • ") + ModelStyle.Render("img:"+m.imageModel)
 		}
 	} else if m.endpoint != "" && m.endpoint != "openai" {
 		// Show non-default endpoint
@@ -3759,14 +1967,14 @@ func (m HeaderModel) View() string {
 		}
 		endpointInfo = EndpointStyle.Render(display)
 		if m.autoRouted {
-			endpointInfo = "🔀 " + endpointInfo
+			endpointInfo = chrome("auto ") + endpointInfo
 		}
 	}
 
 	// Add model info if set (and not in NSFW mode, as it shows chat model separately)
 	if m.model != "" && !m.nsfwMode {
 		if endpointInfo != "" {
-			endpointInfo += " • "
+			endpointInfo += chrome(" • ")
 		}
 		endpointInfo += ModelStyle.Render(m.model)
 		// Capability marks, kept whole when the name is cut (C3).
@@ -3776,11 +1984,11 @@ func (m HeaderModel) View() string {
 			marks += " ✓" // Checkmark for skills enabled
 		}
 		if !m.skillsEnabled {
-			marks += " ⚠" // Warning for no skills, verified or not
+			marks += " !" // Warning for no skills, verified or not
 		}
 	}
 	if marks != "" {
-		marks = ModelStyle.Render(marks)
+		marks = ModelStyle.Render(chrome(marks))
 	}
 
 	// Add context usage indicator if available
@@ -3796,9 +2004,13 @@ func (m HeaderModel) View() string {
 	if gap < 1 {
 		gap = 1
 	}
-	spacer := strings.Repeat("─", gap)
+	spacer := strings.Repeat(" ", gap)
 
-	return HeaderStyle.Width(m.width).Render(
+	style := HeaderStyle
+	if asciiMode() {
+		style = style.BorderStyle(lipgloss.ASCIIBorder())
+	}
+	return style.Width(m.width).Render(
 		title + spacer + info,
 	)
 }
@@ -3890,7 +2102,7 @@ func (m StatusModel) SetStreaming(streaming bool) StatusModel {
 
 // Update handles tick messages for animation.
 func (m StatusModel) Update(msg tea.Msg) (StatusModel, tea.Cmd) {
-	if _, ok := msg.(TickMsg); ok {
+	if _, ok := msg.(TickMsg); ok && !reducedMotion() {
 		m.frame++
 	}
 	return m, nil
@@ -3912,11 +2124,15 @@ func (m StatusModel) View() string {
 			status = StatusStreamingStyle.Render(oneLine(m.text))
 		} else {
 			frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-			spinner := StatusStreamingStyle.Render(frames[m.frame%len(frames)])
+			icon := frames[m.frame%len(frames)]
+			if reducedMotion() || asciiMode() {
+				icon = "*"
+			}
+			spinner := StatusStreamingStyle.Render(icon)
 			status = spinner + " " + StatusStreamingStyle.Render("Streaming...")
 		}
 	} else {
-		status = StatusActiveStyle.Render("●") + " " + oneLine(m.text)
+		status = StatusActiveStyle.Render(chrome("●")) + " " + oneLine(m.text)
 	}
 
 	// One row: a long error cut with "…" instead of wrapping onto a second
@@ -4043,4 +2259,72 @@ func fetchElevenLabsVoices(apiKey string) (string, error) {
 	}
 	sb.WriteString("\nSet a voice: /voice set-voice <voice-id>")
 	return sb.String(), nil
+}
+
+func (m AppModel) WithShell(s shellrun.Selection) AppModel { m.shell = s; return m }
+
+func (m AppModel) submitPrompt(content string, images []UserImage) (AppModel, tea.Cmd) {
+	// Literal pastes and image drafts bypass slash-command parsing.
+	m.interrupted = false
+	m.toolProgress.ClearCompleted()
+	m.splitPanelMode, m.splitPanel = false, nil
+	var cmds []tea.Cmd
+	if len(images) > 0 {
+		if content != "" {
+			content += "\n"
+		}
+		content += fmt.Sprintf("[Attached %d image(s) for this turn only]", len(images))
+	}
+	// Add user message to chat, after the hidden plan-mode instruction
+	// while plan mode is on (2.0 W4e). The same text as a prompt whose
+	// turn failed unanswered retries that prompt instead (L5), unless
+	// plan mode changed since: the retry needs (or must drop) the
+	// instruction, so it is sent as a new prompt.
+	reused := false
+	if len(images) == 0 && m.chat.LastPromptPlanned() == m.planModeOn() {
+		m.chat, reused = m.chat.ReuseUnanswered(content)
+	}
+	if !reused {
+		m = m.withPlanInstruction()
+		m.chat = m.chat.AddUserMessage(content)
+	}
+	m.streaming = true
+	m.status = m.status.SetStreaming(true)
+	m.status = m.status.SetText(StreamingSpinner(0) + " " + ThinkingAnimation(0))
+
+	// Add user message to session for persistence
+	if m.currentSession != nil && !reused {
+		if configSession, ok := m.currentSession.(*config.Session); ok {
+			configSession.Messages = append(configSession.Messages, config.SessionMessage{
+				Role:      "user",
+				Content:   content,
+				Timestamp: time.Now(),
+			})
+		}
+	}
+
+	// A turn on the endpoint in use makes it the session's: a session
+	// resumed from another endpoint stops keeping that one (heldSession).
+	m.heldSession, m.heldOn = nil, ""
+	// Persist user message immediately (in case of crash before response)
+	m.persistSession()
+
+	// Record when we started waiting for this response.
+	m.streamStart = time.Now()
+	m.lastMsgInTok = 0
+	m.lastMsgOutTok = 0
+
+	// Send to the loop (2.0 F2d). It checks the prompt with
+	// UserPromptSubmit, prunes before every request and answers a
+	// context overflow itself.
+	var turnCmd tea.Cmd
+	m, turnCmd = m.startTurnWithImages(images)
+	cmds = append(cmds, turnCmd)
+	if m.turn != nil {
+		// The spinner animates from Enter, also while a
+		// UserPromptSubmit hook runs before the first request.
+		cmds = append(cmds, m.restartTick(typingTickInterval*2))
+	}
+
+	return m, tea.Batch(cmds...)
 }

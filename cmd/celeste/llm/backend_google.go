@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"cloud.google.com/go/auth/credentials"
 	genai "google.golang.org/genai"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
@@ -71,7 +72,24 @@ func NewGoogleBackend(config *Config) (*GoogleBackend, error) {
 		if _, err := os.Stat(config.GoogleCredentialsFile); os.IsNotExist(err) {
 			return nil, fmt.Errorf("Google credentials file not found: %s", config.GoogleCredentialsFile)
 		}
-		os.Setenv("GOOGLE_APPLICATION_CREDENTIALS", config.GoogleCredentialsFile)
+		// Hand the credentials to the client, not to the process
+		// environment: GOOGLE_APPLICATION_CREDENTIALS set here would be
+		// inherited by every child, model-run bash included (Aikido
+		// 806869839).
+		// The file is the user's own config, so the type it declares is
+		// trusted; the env var accepted any type (an authorized-user file
+		// from gcloud auth application-default login too), and so does this.
+		credType, err := googleCredentialsType(config.GoogleCredentialsFile)
+		if err != nil {
+			return nil, err
+		}
+		creds, err := credentials.NewCredentialsFromFile(credType, config.GoogleCredentialsFile, &credentials.DetectOptions{
+			Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("load Google credentials file %s: %w", config.GoogleCredentialsFile, err)
+		}
+		clientConfig.Credentials = creds
 	}
 	// Method 3 & 4: Environment variable or ADC (handled automatically by SDK)
 
@@ -139,7 +157,7 @@ func (b *GoogleBackend) thinking() ThinkingConfig {
 // request builds the contents and generation config every send uses.
 func (b *GoogleBackend) request(messages []tui.ChatMessage, tools []tui.SkillDefinition) ([]*genai.Content, *genai.GenerateContentConfig) {
 	contents := b.convertMessagesToGenAI(messages)
-	genConfig := &genai.GenerateContentConfig{}
+	genConfig := &genai.GenerateContentConfig{MaxOutputTokens: int32(outputLimit(b.config, 0))}
 	if prompt := b.prompt(); prompt != "" {
 		// System instruction doesn't need a role - it's handled differently
 		genConfig.SystemInstruction = genai.NewContentFromText(prompt, "user")
@@ -230,6 +248,7 @@ func (b *GoogleBackend) streamEvents(ctx context.Context, messages []tui.ChatMes
 	contents, genConfig := b.request(messages, tools)
 	var lastFinishReason string
 	var usage *TokenUsage
+	calls := 0 // function calls so far, for the cap
 	for chunk, err := range b.client.Models.GenerateContentStream(ctx, b.config.Model, contents, genConfig) {
 		if err != nil {
 			return err
@@ -261,6 +280,10 @@ func (b *GoogleBackend) streamEvents(ctx context.Context, messages []tui.ChatMes
 				// Extract function calls — Google sends them complete
 				for _, part := range candidate.Content.Parts {
 					if part.FunctionCall != nil {
+						if err := checkToolCallIndex(calls); err != nil {
+							return err
+						}
+						calls++
 						toolCall := b.convertFunctionCallToResult(part.FunctionCall, part.ThoughtSignature)
 						// Emit start then immediately done. The signature must
 						// ride on the events: the accumulator rebuilds
@@ -355,6 +378,17 @@ func (b *GoogleBackend) convertMessagesToGenAI(messages []tui.ChatMessage) []*ge
 			role = genai.RoleUser
 		}
 
+		if role == genai.RoleUser && len(msg.Images) > 0 {
+			var parts []*genai.Part
+			if msg.Content != "" {
+				parts = append(parts, genai.NewPartFromText(msg.Content))
+			}
+			for _, im := range msg.Images {
+				parts = append(parts, genai.NewPartFromBytes(im.Data, im.MediaType()))
+			}
+			contents = append(contents, genai.NewContentFromParts(parts, genai.RoleUser))
+			continue
+		}
 		// Handle tool responses (function responses)
 		if msg.Role == "tool" {
 			// Tool responses need special handling in Google format
@@ -607,4 +641,19 @@ func googleUsage(m *genai.GenerateContentResponseUsageMetadata) *TokenUsage {
 		u.TotalTokens = u.PromptTokens + completion
 	}
 	return u
+}
+
+// googleCredentialsType reads the "type" a Google credentials file declares.
+func googleCredentialsType(path string) (credentials.CredType, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read Google credentials file %s: %w", path, err)
+	}
+	var f struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil || f.Type == "" {
+		return "", fmt.Errorf("Google credentials file %s has no \"type\" field", path)
+	}
+	return credentials.CredType(f.Type), nil
 }

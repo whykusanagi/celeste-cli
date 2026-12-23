@@ -14,6 +14,8 @@ import (
 
 // PermissionPromptModel renders an inline permission dialog.
 type PermissionPromptModel struct {
+	review       *toolApprovalPanel
+	height       int
 	active       bool
 	toolName     string
 	inputSummary string
@@ -51,8 +53,15 @@ func (m PermissionPromptModel) Init() tea.Cmd {
 }
 
 // SetSize updates the component width.
-func (m *PermissionPromptModel) SetSize(width, _ int) {
-	m.width = width
+func (m *PermissionPromptModel) SetSize(width, height int) {
+	m.width, m.height = width, height
+	if m.simpleTooSmall() {
+		m.pick = PermissionResponse{}
+	}
+	if m.review != nil {
+		m.review.layout(width, height)
+		m.pick = PermissionResponse{}
+	}
 }
 
 // Active returns whether the permission prompt is currently displayed.
@@ -65,6 +74,11 @@ func (m PermissionPromptModel) Update(msg tea.Msg) (PermissionPromptModel, tea.C
 	switch msg := msg.(type) {
 	case PermissionRequestMsg:
 		m.active = true
+		m.review = nil
+		if msg.Digest != "" {
+			m.review = &toolApprovalPanel{req: msg}
+			m.review.layout(m.width, m.height)
+		}
 		m.toolName = msg.ToolName
 		m.inputSummary = msg.InputSummary
 		m.riskLevel = msg.RiskLevel
@@ -75,6 +89,23 @@ func (m PermissionPromptModel) Update(msg tea.Msg) (PermissionPromptModel, tea.C
 	case tea.KeyMsg:
 		if !m.active {
 			break
+		}
+		if m.review != nil {
+			return m.reviewKey(msg), nil
+		}
+		// A hidden decision must never arm a permission change. Esc still denies.
+		if key := msg.String(); key == "a" || key == "A" || key == "D" || key == "enter" {
+			if _, fits := m.simpleView(); !fits {
+				m.pick = PermissionResponse{}
+				return m, nil
+			}
+		}
+		if m.simpleTooSmall() {
+			if msg.Type == tea.KeyEsc || msg.Type == tea.KeyCtrlC {
+				return m.Dismiss(), nil
+			}
+			m.pick = PermissionResponse{}
+			return m, nil
 		}
 		printable := msg.Paste || msg.Type == tea.KeySpace || msg.Type == tea.KeyRunes
 		if printable && (msg.Paste || msg.Type == tea.KeySpace || m.typed || m.pick.Decision != "") {
@@ -148,6 +179,7 @@ func (m PermissionPromptModel) Dismiss() PermissionPromptModel {
 		}
 	}
 	m.active = false
+	m.review = nil
 	m.response = nil
 	return m
 }
@@ -166,13 +198,28 @@ func (m PermissionPromptModel) buildPattern() string {
 // prompt; the rest are counted in a marker row.
 const maxPromptSummaryRows = 16
 
-// View renders the permission prompt dialog: a closed box exactly as wide
-// as the terminal (44 columns at least), long lines wrapped inside it.
+func (m PermissionPromptModel) simpleTooSmall() bool {
+	return (m.width > 0 && m.width < 44) || (m.height > 0 && m.height < 12)
+}
+
+// View keeps the tool and decision keys visible even when the summary
+// is larger than the available terminal.
 func (m PermissionPromptModel) View() string {
 	if !m.active {
 		return ""
 	}
 
+	if m.review != nil {
+		return m.reviewView()
+	}
+	view, _ := m.simpleView()
+	return view
+}
+
+func (m PermissionPromptModel) simpleView() (string, bool) {
+	if m.simpleTooSmall() {
+		return fitWidth("Esc deny · resize to 44×12", m.width), false
+	}
 	w := max(m.width, 44)
 	inner := w - 2     // between the side borders
 	textW := inner - 4 // two columns of padding on each side
@@ -214,15 +261,10 @@ func (m PermissionPromptModel) View() string {
 	// command or grow past the terminal (which shows only its bottom).
 	summary := strings.Split(lipgloss.NewStyle().Width(textW).Render(
 		fmt.Sprintf("%s wants to run: %s", termsafe.Line(m.toolName), termsafe.Text(m.inputSummary))), "\n")
-	if len(summary) > maxPromptSummaryRows {
-		hidden := len(summary) - (maxPromptSummaryRows - 1)
-		summary = append(summary[:maxPromptSummaryRows-1],
-			fmt.Sprintf("... [%d more rows not shown; deny if unsure]", hidden))
+	// Measure the controls first. Wrapping varies with the terminal and tool.
+	if m.riskLevel != "" {
+		row(textStyle.Render("Risk: ") + riskStyle.Render(termsafe.Line(m.riskLevel)))
 	}
-	for _, l := range summary {
-		row(textStyle.Render(l))
-	}
-	row(textStyle.Render("Risk: ") + riskStyle.Render(termsafe.Line(m.riskLevel)))
 	lines = append(lines, side+strings.Repeat(" ", inner)+side)
 
 	pattern := m.buildPattern()
@@ -241,5 +283,20 @@ func (m PermissionPromptModel) View() string {
 	}
 
 	lines = append(lines, borderStyle.Render("╰"+strings.Repeat("─", inner)+"╯"))
-	return strings.Join(lines, "\n")
+	limit := maxPromptSummaryRows
+	if m.height > 0 {
+		limit = min(limit, m.height-len(lines))
+	}
+	if len(summary) > limit {
+		if limit < 2 {
+			return fitWidth("Esc deny · enlarge terminal for details", w), false
+		}
+		summary = append(summary[:limit-1], fmt.Sprintf("... %d rows not shown. Deny if unsure.", len(summary)-limit+1))
+	}
+	controls := lines[1:]
+	lines = lines[:1:1]
+	for _, l := range summary {
+		row(textStyle.Render(l))
+	}
+	return strings.Join(append(lines, controls...), "\n"), true
 }

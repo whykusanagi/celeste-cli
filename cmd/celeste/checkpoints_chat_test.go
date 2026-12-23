@@ -469,3 +469,63 @@ func TestChatAdapterRewindReportsEvictedChanges(t *testing.T) {
 		t.Fatalf("nothing evicted among these: %+v, %v", res, err)
 	}
 }
+
+// bigChange checkpoints a file over the backup cap and appends to it.
+func bigChange(t *testing.T, sm *checkpoints.SnapshotManager, path, callID string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(16<<20 + 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := sm.Checkpoint(path, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A file too large to back up is left as it is by /undo and /rewind, and
+// they say so instead of deleting it or claiming it was restored.
+func TestChatUndoAndRewindReportAFileNotBackedUp(t *testing.T) {
+	checkpointHome(t)
+	ws := t.TempDir()
+	f := filepath.Join(ws, "big.bin")
+	sm := checkpoints.NewSnapshotManager("chat-big")
+	a := &TUIClientAdapter{snapshots: sm, workspace: ws}
+
+	bigChange(t, sm, f, "call_1")
+	msg, err := a.UndoLastChange()
+	if err != nil || !strings.Contains(msg, "big.bin was not restored") || !strings.Contains(msg, "16777217 bytes") {
+		t.Fatalf("/undo = %q, %v", msg, err)
+	}
+	if info, err := os.Stat(f); err != nil || info.Size() != 16<<20+2 {
+		t.Fatalf("/undo changed the file: %v", err)
+	}
+
+	bigChange(t, sm, f, "call_2")
+	res, err := a.RewindTo([]string{"call_2"})
+	if err != nil || len(res.Restored) != 0 || len(res.NotBackedUp) != 1 || res.NotBackedUp[0] != "big.bin" {
+		t.Fatalf("rewind = %+v, %v", res, err)
+	}
+	if _, err := os.Stat(f); err != nil {
+		t.Fatal("/rewind deleted the file")
+	}
+}

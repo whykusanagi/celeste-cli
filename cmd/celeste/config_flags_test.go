@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 )
 
 func TestSetModeErrorPointsToMigrationGuide(t *testing.T) {
@@ -89,6 +93,79 @@ func TestRemovedTemplatesError(t *testing.T) {
 	require.NoError(t, createConfigTemplate("openai"), "live templates still work")
 }
 
+// configCommandEnv makes TestConfigCommandHelper run `celeste config`, so a
+// test can watch its exit status, output and stdin from outside the process.
+const configCommandEnv = "CELESTE_TEST_CONFIG_COMMAND"
+
+// TestConfigCommandHelper runs runConfigCommand with the arguments after
+// "--" when a test re-executes this binary; otherwise it does nothing.
+func TestConfigCommandHelper(t *testing.T) {
+	if os.Getenv(configCommandEnv) != "1" {
+		return
+	}
+	args := os.Args
+	for i, a := range args {
+		if a == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+	runConfigCommand(args)
+	os.Exit(0)
+}
+
+// runConfigSubprocess runs `celeste config args...` in a child process with
+// HOME set to home and stdin fed from stdin.
+func runConfigSubprocess(t *testing.T, home, stdin string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestConfigCommandHelper$", "--"}, args...)...)
+	cmd.Env = append(os.Environ(), configCommandEnv+"=1", "HOME="+home, "USERPROFILE="+home)
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// The management key never travels on argv, where the process list and
+// shell history show it (Aikido 806869630): a value given there is
+// refused and nothing is saved.
+func TestSetManagementKeyRefusesValueOnArgv(t *testing.T) {
+	home := t.TempDir()
+	for _, args := range [][]string{
+		{"--set-management-key", "xai-argv-secret"},
+		{"--set-management-key=xai-argv-secret"},
+		{"-set-management-key", "xai-argv-secret"},
+	} {
+		out, err := runConfigSubprocess(t, home, "", args...)
+		require.Error(t, err, "%v must fail; output:\n%s", args, out)
+		assert.Contains(t, out, "no longer takes the key", args)
+		assert.Contains(t, out, "celeste config --set-management-key <", args)
+	}
+	data, _ := os.ReadFile(filepath.Join(home, ".celeste", "config.json"))
+	assert.NotContains(t, string(data), "xai-argv-secret")
+}
+
+// A key piped on stdin is read and saved to the profile.
+func TestSetManagementKeyReadsPipedStdin(t *testing.T) {
+	home := t.TempDir()
+	out, err := runConfigSubprocess(t, home, "xai-piped-secret\n", "--set-management-key")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "xAI Management API key updated")
+	assert.NotContains(t, out, "xai-piped-secret", "the key is not echoed")
+
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	cfg, err := config.Load()
+	require.NoError(t, err)
+	assert.Equal(t, "xai-piped-secret", cfg.XAIManagementAPIKey)
+}
+
+// An empty stdin is an error, not an empty key saved over the old one.
+func TestSetManagementKeyRefusesEmptyInput(t *testing.T) {
+	out, err := runConfigSubprocess(t, t.TempDir(), "", "--set-management-key")
+	require.Error(t, err, out)
+	assert.Contains(t, out, "no xAI Management API key given")
+}
+
 func TestSkipPersonaErrorPointsToMigrationGuide(t *testing.T) {
 	assert.NoError(t, skipPersonaError(""))
 	err := skipPersonaError("true")
@@ -110,4 +187,24 @@ func TestCreateConfigTemplateRejectsInvalidProfileName(t *testing.T) {
 		require.Error(t, err, name)
 		assert.Contains(t, err.Error(), "invalid profile name", name)
 	}
+}
+
+func TestVeniceFirstRunAndModelChoice(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	require.NoError(t, createConfigTemplate("venice"))
+	require.Error(t, createConfigTemplate("venice"))
+	cfg, err := config.LoadNamed("venice")
+	require.NoError(t, err)
+	require.Equal(t, "https://api.venice.ai/api/v1", cfg.BaseURL)
+	cfg.APIKey = "in-memory-fixture"
+	require.NoError(t, config.SaveModelChoice(cfg, cfg.BaseURL, "deepseek-v4-1-flash", ""))
+	require.Error(t, config.SaveModelChoice(cfg, "https://other.invalid", "wrong", ""))
+	require.Error(t, config.SaveModelChoice(cfg, cfg.BaseURL, "wrong", "rejected-trial"))
+	data, err := os.ReadFile(config.NamedConfigPath("venice"))
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "in-memory-fixture")
+	require.Contains(t, string(data), "deepseek-v4-1-flash")
+	require.NoFileExists(t, filepath.Join(home, ".celeste", "config.json"))
 }

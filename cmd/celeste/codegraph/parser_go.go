@@ -23,6 +23,11 @@ type RawEdge struct {
 	// (Symbol.Scope), so same-named methods of different classes keep
 	// their own edges. Empty for a function outside any class and for Go.
 	SourceScope string
+	// Python @property methods share a name and class. Distinguish both
+	// the method making a call and the accessor an attribute use invokes.
+	sourceAccessor, targetAccessor string
+	// Constructor is the simple receiver class candidate in Python C(...).m().
+	Constructor string
 	TargetName  string
 	Kind        EdgeKind
 	// SelfCall marks a call on the caller's own object written without

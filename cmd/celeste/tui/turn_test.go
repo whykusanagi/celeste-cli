@@ -116,7 +116,7 @@ func TestCompactedEventIsShown(t *testing.T) {
 	m, _ = feed(t, m, CompactedMsg{Line: "pruned 1 old tool results"})
 	assert.Equal(t, 1, m.contextTracker.CompactionCount)
 	msgs := m.chat.GetMessages()
-	assert.Equal(t, "🗜 Context compacted: pruned 1 old tool results", msgs[len(msgs)-1].Content)
+	assert.Equal(t, "Context compacted: pruned 1 old tool results", msgs[len(msgs)-1].Content)
 }
 
 // When the loop's pruning is not enough, a summary starts when the turn
@@ -502,9 +502,11 @@ func TestSwitchesAndContextCompactWaitForTheTurn(t *testing.T) {
 	m, _ = step(t, m, SendMessageMsg{Content: "steer this #venice"})
 	assert.Empty(t, client.switches, "an endpoint switch ran during the turn")
 	assert.Empty(t, client.calls, "/context compact pruned during the turn")
-	assert.Equal(t, []string{"/endpoint openai", "/config work", "/context compact"}, m.followUpQueue)
+	assert.Equal(t, []string{"/endpoint openai", "/config work", "/context compact", "steer this #venice"}, m.followUpQueue)
 
-	m, cmd := feed(t, m, TurnDoneMsg{Stop: "done", Leftover: []string{"steer this #venice"}})
+	// A hint for a different endpoint waits with the commands, so it
+	// cannot be consumed as a steer by the previous provider.
+	m, cmd := feed(t, m, TurnDoneMsg{Stop: "done"})
 	for i := 0; i < 5; i++ {
 		next, sent := queuedSend(cmd)
 		if !sent {
@@ -515,7 +517,7 @@ func TestSwitchesAndContextCompactWaitForTheTurn(t *testing.T) {
 			m, cmd = feed(t, m, TurnDoneMsg{Stop: "done"})
 		}
 	}
-	assert.Equal(t, []string{"venice", "openai", "work"}, client.switches, "the queued switches ran after the turn, in order")
+	assert.Equal(t, []string{"openai", "work", "venice"}, client.switches, "the queued switches ran after the turn, in order")
 	assert.NotEmpty(t, client.calls, "/context compact ran after the turn")
 }
 

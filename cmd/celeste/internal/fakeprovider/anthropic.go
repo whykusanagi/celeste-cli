@@ -54,11 +54,17 @@ func hasImageOver(v any, n int) bool {
 }
 
 func writeAnthropic(w http.ResponseWriter, turn Turn) {
+	WriteAnthropic(w, turn, map[string]int{"input_tokens": 100, "output_tokens": 0})
+}
+
+// WriteAnthropic streams a turn with request-dependent message_start usage
+// from a custom test handler. The final delta reports output tokens only.
+func WriteAnthropic(w http.ResponseWriter, turn Turn, usage map[string]int) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	message := map[string]any{
 		"id": "msg_fake", "type": "message", "role": "assistant", "model": "fake-model",
 		"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-		"usage": map[string]any{"input_tokens": 100, "output_tokens": 0},
+		"usage": usage,
 	}
 	if turn.Transformations != "" {
 		message["input_transformations"] = json.RawMessage(turn.Transformations)

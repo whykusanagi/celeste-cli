@@ -18,11 +18,17 @@
 
 ---
 
+**[What’s new in 2.1.0](docs/WHATS-NEW-2.1.md)** · [Upgrade from 2.0](docs/MIGRATING-2.1.md) · [Managed runs](docs/MANAGED-RUNS.md) · [All guides](docs/README.md)
+
+> **Before upgrading**, back up your Celeste configuration. Ordinary 2.1 builds
+> can migrate credentials to the OS store on first configuration use.
+> See [storage options and rollback](docs/MIGRATING-2.1.md) before opening a profile.
+
 ## ✨ What is Celeste CLI?
 
 Celeste CLI is a **full standalone agentic development tool** with her own persona, featuring:
 - 🎨 **Premium TUI** - Flicker-free rendering with corrupted-theme aesthetics
-- 🔮 **48 Built-in Tools** - File I/O, shell, web search, code graph, code review, collections search, git, crypto, subagent orchestration, and more
+- 🔮 **49 Built-in Tools** - File I/O, shell, web search, code graph, code review, collections search, git, crypto, subagent orchestration, and more
 - 📖 **`.grimoire` Project Context** - Persona-themed project config files with auto-discovery; `AGENTS.md` / `CLAUDE.md` are read too
 - 🧠 **Code Graph + Semantic Search** - MinHash + BM25 fused ranking with LSH band table for sub-linear queries, structural rerank; tree-sitter parsing (TypeScript, PHP, Python, Rust, Java, C/C++ and Ruby) for accurate call-graph edges in release binaries (a `CGO_ENABLED=0` source build falls back to regex parsers); embedded celeste-stopwords v1.0.0 noise filter
 - 🔍 **Graph-Based Code Review** - Structural analysis detecting stubs, lazy redirects, placeholders, error swallowing, and hardcoded values
@@ -43,7 +49,7 @@ Celeste CLI is a **full standalone agentic development tool** with her own perso
 
 | Mode | Command | What it does |
 |------|---------|-------------|
-| **Chat** | `celeste chat` (default) | Interactive chat with auto-looping tool calls (25-turn safety cap). |
+| **Chat** | `celeste chat` (default) | Interactive chat with a configurable default (25-turn safety cap). Use `/budget` to change it. |
 | **Agent** | `/agent <goal>` (in TUI) or `celeste agent --goal "..."` | Fully autonomous multi-turn agent with planning, file I/O, checkpointing, and resume. For long-running tasks. |
 | **Orchestrator** | `/orchestrate <goal>` (in TUI) | Agent run with a second reviewer model that critiques and debates the output. For high-quality deliverables. |
 
@@ -109,7 +115,13 @@ cd celeste-cli
 
 # Build + install to ~/.local/bin (handles macOS code-signing for you)
 make install
+export PATH="$HOME/.local/bin:$PATH"
+celeste version
 ```
+
+Keep the PATH line in your shell profile to use this build in new terminals.
+Development builds show the last release version until release-please updates
+it. Check the commit in brackets to identify the checkout.
 
 The code graph's tree-sitter parsers are C, so a source build compiles them with CGo and
 needs a C compiler (Xcode's command line tools, `gcc`, or MinGW-w64 on Windows). With
@@ -152,38 +164,40 @@ download: [VERIFY.md](VERIFY.md).
 **Sakana/Fugu (the shipped default):** a fresh install already points at
 `https://api.sakana.ai/v1` with model `fugu`, so you only need a key.
 ```bash
-celeste config --set-key YOUR_SAKANA_KEY
+celeste config --set-key-stdin
 celeste chat
 ```
 
-**xAI/Grok:** not the default any more, so set the URL too or your key goes to
-Sakana and you get a confusing `401`.
+**xAI/Grok** uses a named profile to keep its endpoint, model and keys together.
+Skip initialization if you already have this profile.
+
 ```bash
-celeste config --set-url https://api.x.ai/v1
-celeste config --set-key YOUR_XAI_KEY
-celeste chat
+celeste config --init grok
+celeste -config grok config --set-key-stdin
+celeste -config grok chat
 ```
 
-**With Collections (RAG):**
+**With xAI Collections** use the same profile. Replace `COLLECTION_ID` with
+an ID from the list.
+
 ```bash
-celeste config --set-key YOUR_XAI_KEY
-celeste config --set-management-key YOUR_XAI_MANAGEMENT_KEY
-celeste collections list          # see available collections
-celeste collections enable <id>   # enable for chat
-celeste chat
+celeste -config grok config --set-management-key
+celeste -config grok collections list
+celeste -config grok collections enable COLLECTION_ID
+celeste -config grok chat
 ```
 
 **OpenAI:**
 ```bash
 celeste config --init openai
-celeste -config openai config --set-key YOUR_OPENAI_KEY
+celeste -config openai config --set-key-stdin
 celeste -config openai chat
 ```
 
 **Sakana (Fugu):**
 ```bash
 celeste config --init sakana
-celeste -config sakana config --set-url https://api.sakana.ai/v1 --set-key YOUR_SAKANA_KEY --set-model fugu
+celeste -config sakana config --set-url https://api.sakana.ai/v1 --set-key-stdin --set-model fugu
 celeste -config sakana chat
 ```
 Get a key from the Fugu install (`curl -fsSL https://sakana.ai/fugu/install | bash`)
@@ -194,17 +208,149 @@ or your Sakana account. Use `--set-model fugu-ultra` for the heavier multi-agent
 ### Project Setup
 
 Celeste reads a project's `.grimoire` and its `AGENTS.md` / `CLAUDE.md` (from the
-workspace up to the git root) into every session. It writes nothing into your
-project on its own; create the files when you want them:
+workspace up to the git root) into every session. Create these instruction files explicitly when you need them.
 ```bash
 cd your-project
 celeste init           # create .grimoire
 celeste init --agents  # also create AGENTS.md (build and test commands)
 celeste index          # build code graph
 celeste index status   # check graph stats
+celeste index status --json  # inspect the index from another tool
 ```
 
 In the chat, `/init` and `/init agents` do the same. An existing file is never overwritten.
+Use `/index` to check the workspace, coverage and source changes. Open `/graph` to [follow calls and inspect source](docs/CODEGRAPH.md#explore-a-project). Start Celeste in the project you want to trace.
+
+Chat automatically indexes small projects. At filesystem roots and recognized
+homes automatic indexing is skipped. Large, slow or uncertain scans can defer
+indexing. **Ctrl+G** accepts an indexing offer and **Esc** dismisses it.
+Keep typing to chat without a fresh graph, or use `/index update` later.
+See [preflight thresholds and recovery](docs/CODEGRAPH.md).
+
+**Long chat tasks**
+
+Use `/budget` to see the next chat limit. `/budget 40` changes one
+request. `/budget session 60` saves a preference in this chat, including
+after resume. One request takes precedence over the session setting, then
+the startup flag, profile and default of 25. `/budget reset` clears both
+chat overrides. After hitting the cap, `/continue 40` starts one more bounded
+turn from the current history. These overrides accept 1–200 model turns
+and preserve the existing stall, cost, cancellation and permission checks.
+ACP keeps its configured limit. Agent runs use `--max-turns` and subagents
+retain their own limits.
+
+**Checking your work**
+
+Use `/menu` then **/** to filter the command list. Open a saved result with
+`/run <review-id>`. **F2** reopens checks, **F3** shows tracked changes and
+**F4** traces callers against the working tree. At 120×28 and above, **Tab** moves
+between the conversation and the inspector. Press **m** in F2 to see task
+memory. Press **Esc** to go back.
+See [review, status and checked edits](docs/MANAGED-RUNS.md).
+
+If a managed edit stops during a write, [reconcile the saved operation](docs/MANAGED-RUNS.md#recover-an-interrupted-edit)
+before considering another attempt.
+
+**Pasting a long message**
+
+If the terminal sends line breaks as Enter keys, press **F6** before pasting.
+Press **Ctrl+R** or **F6** to review the whole draft, then **Enter** to send once.
+**Esc** cancels capture. Celeste also enters paste mode when it detects a
+rapid multiline burst. The same review and cancel keys work there.
+Multiline pastes are sent as literal text, including lines that start with
+a slash. Wait for the current response to finish before sending one.
+
+**Attaching screenshots**
+
+Copy a screenshot and press **Ctrl+V** in chat if your terminal passes
+that key to Celeste. Celeste prefers text if the clipboard provides both
+formats. Use `/attach --clipboard` to request the image explicitly.
+
+Some terminals paste a temporary file path with **⌘V** or drag and drop.
+When a single absolute PNG or JPEG path arrives as a marked paste, Celeste
+stages the image alongside your draft. If you see a bare path in the
+composer, press **Enter** with just that path to stage it. For a relative
+path, use `/attach "path to/screenshot.png"` from the workspace.
+
+Check the filename and dimensions, then press **Enter** with your question
+to send the images together. To discuss a path as text, include it in a
+sentence. Multiline pasted blocks remain literal text.
+
+If Enter holds the draft, press **Esc** or **F8** in the composer. This
+cancels a pending image load or removes the last attachment. Your text
+stays in place. Repeat for any remaining images, then press **Enter** to
+send the text alone. **F7** opens the preview. Use **↑/↓** to select a
+copy and **Backspace**, **Delete** or **F8** to remove it. **Esc** in the
+preview returns to the draft. The original file stays on disk.
+
+With an empty composer, `/detach` removes the last image and `/detach 2`
+removes the second. When no attachments or panels remain, **Esc** clears
+a nonempty draft. Press **Ctrl+C** twice in succession to quit chat.
+
+Staging reads a local file. Only the submitted turn carries image data to
+the provider. Saved chat messages retain a text receipt. Reattach the file
+to use it again. The limit is four PNG or JPEG files, each up to 12 MiB
+and 12 megapixels. Celeste fits them to a maximum edge of 2,000 pixels and
+allows 8 MiB combined after fitting.
+
+Use `/limits` to check image support. For `fugu` at `https://api.sakana.ai/v1`,
+Celeste uses a verified model default when the catalog omits image support.
+If a provider explicitly rejects images, that decision takes precedence.
+Celeste holds the draft if the target changes or support is unknown.
+For a compatible endpoint that omits this capability from its catalog, list
+the exact models in your profile, for example
+`"image_input_models": ["my-vision-model"]`.
+
+**Comparing sessions and following links**
+
+Use `/session list`, then `/split <session-id>` to pin a read-only snapshot.
+**Alt+↑/↓** scrolls the reference. **PgUp/PgDn** scrolls the active chat.
+Only the active conversation goes to the model. The reference hides below
+110 columns and returns when you widen the terminal. Close it with `/split off`.
+
+`/links` lists Markdown links from the last reply. Use `/links copy 2` to
+copy the second destination. Celeste accepts HTTP(S) and relative file links
+and never opens them automatically.
+
+**Offline TUI diagnostics**
+
+Run `celeste tui selfcheck --json` to exercise paste handling, image preview
+and removal, inspector resizing, navigation and approval prompts without a
+provider. The command returns a versioned JSON report and exits nonzero on
+failure. It feeds simulated events to the installed TUI. Actual terminal key
+delivery, system clipboard access and live chat need a separate test.
+
+**Choosing a shell**
+
+Use `celeste shell` to inspect the interpreter or `celeste shell --json` for
+automation. In chat, use `/shell`. Windows tries PowerShell 7, Windows
+PowerShell 5.1, then Bash. On macOS and Linux, Celeste checks a supported
+login shell first, then prefers zsh on macOS and Bash on Linux.
+
+```sh
+celeste --shell pwsh chat   # PowerShell 7 on Windows
+celeste --shell bash chat   # includes Git Bash on Windows
+celeste --shell none chat   # disable shell-backed tools and checks
+```
+
+Set `"shell": "bash"` in your personal profile to keep a preference.
+The launch flag takes precedence. Use `/shell` to switch within a session.
+Windows chat checks shells in the background. File tools work while it checks.
+Successful checks are cached for five minutes. Windows shares validated
+results between invocations under `%LOCALAPPDATA%\celeste\shell-probes-v1`.
+Other platforms keep results in memory for the current process.
+Use `/shell refresh` to force a new check.
+
+Each interpreter gets 20 seconds on Windows and 2 seconds elsewhere, subject
+to a shared discovery budget of twice that limit plus one second. Set
+`CELESTE_SHELL_PROBE_TIMEOUT` to a duration from `100ms` to `2m`, such as
+`30s`, to override the per-interpreter limit. Invalid values use the default.
+`celeste shell --json` shows `cached`, `timeout_ms` and `timeout_source`.
+`celeste shell --json` reports a timeout with exit 1, `state=timeout`,
+`executable`, `elapsed_ms` and `timeout_ms`. Command execution limits are unchanged.
+
+If detection fails, Celeste warns at startup and leaves file tools available.
+The tool name stays `bash` for compatibility. Hooks keep their own interpreters.
 
 ---
 
@@ -262,14 +408,14 @@ For security issues, see our [Security Policy](SECURITY.md) or contact security@
 - [Installation](#-quick-start)
 - [Security & Verification](#-security--verification)
 - [Features](#-features)
-- [Tool System (48 Tools)](#-tool-system-48-tools)
+- [Tool System (49 Tools)](#-tool-system-49-tools)
 - [Claude Code Integration](#-claude-code-integration)
 - [Comparison](#-how-celeste-compares)
 - [LLM Provider Compatibility](#-llm-provider-compatibility)
 - [Function Calling Flow](#-function-calling-flow-mermaid-diagram)
-- [Configuration](#%EF%B8%8F-configuration)
+- [Configuration](#-configuration)
 - [Usage](#-usage)
-- [Architecture](#%EF%B8%8F-architecture)
+- [Architecture](#-architecture)
 - [Documentation](#-documentation)
 - [Contributing](#-contributing)
 
@@ -287,9 +433,13 @@ For security issues, see our [Security Policy](SECURITY.md) or contact security@
 - **Markdown Rendering** - glamour-powered markdown with corrupted theme (code blocks, tables, headers, bold)
 
 ### Tool System
-**48 built-in tools** powered by AI function calling. 41 are always on. A further 6
-code-graph tools appear once you index a project, plus collections search when you
-configure collections:
+**49 built-in tools** powered by the standard registry. Of these, 42 are always on
+in the full registry. A further 6 code-graph tools require a project index, and
+collections search requires an active collection.
+
+Tool availability depends on the mode, workspace, model and context window.
+Chat offers all 49 when fully configured. Agent runs offer 25 built-ins in that configuration.
+
 - Dev Tools (bash, read/write/patch files, search, list files)
 - Code Graph (semantic search with MinHash+BM25 fusion, code review, symbol analysis, tree-sitter parsing)
 - Direct Codegraph MCP Tools (`celeste_index`, `celeste_code_search`, `celeste_code_review`, `celeste_code_graph`, `celeste_code_symbols` — verbatim, no chat-LLM round-trip)
@@ -301,12 +451,12 @@ configure collections:
 - Blockchain (IPFS, Alchemy, wallet security)
 - Subagent Orchestration (`spawn_agent`, `post_message`)
 
-Chat offers all 48, plus `spawn_agent` and `post_message`, which the chat registers
-itself. Agent runs offer 24 of them: the dev, git, web and code-graph tools, `save_memory`,
-`todo`, `ask`, `find_tools`, `audio_render` and collections search. `celeste message`
-sends none. Tools from MCP servers and custom skills come on top, in both modes.
+Chat can coordinate workers with `spawn_agent` and `post_message`.
+Agent runs use a narrower set of development and verification tools.
+On small windows, `find_tools` brings additional tools into context on demand.
+`celeste message` sends no tools. Managed reviews use a restricted read-only set.
 
-[See complete tool list below](#-tool-system-48-tools)
+[See the tool reference](#-tool-system-49-tools)
 
 ### Collections Support (xAI RAG)
 - **Upload Custom Documents** - Create knowledge bases with your own documentation
@@ -344,7 +494,7 @@ celeste uses the model the provider serves now. At startup it reads the provider
 - ✅ **Sakana AI** (fugu, fugu-ultra) - **DEFAULT** - 1M context, OpenAI-compatible chat completions, deep reasoning • Token tracking ✓
 - ✅ **Local** (mlx-vlm, Ollama, LM Studio, llama.cpp) - any OpenAI-compatible server on this machine or the local network, any port; tools supported. No `api_key` needed at all • Cost tracked as $0
 
-Nine chat providers: eight with tool calling, and Venice, whose tool calling depends on the selected model.
+Use `/limits` to inspect the active model's context window, response limit, tools and image support. `/limits refresh` queries the current provider. For JSON use `celeste -config venice config --limits deepseek-v4-1-flash`. Fields vary by provider and model. See [model discovery](docs/LLM_PROVIDERS.md#model-discovery) and the [Windows Venice test guide](docs/WINDOWS-2.1-TEST.md).
 `celeste providers` lists 11: these nine plus DigitalOcean (its tools run in its own
 cloud) and ElevenLabs (voice).
 
@@ -363,7 +513,7 @@ cloud) and ElevenLabs (voice).
 
 ---
 
-## 🔮 Tool System (48 Tools)
+## 🔮 Tool System (49 Tools)
 
 Celeste CLI uses **OpenAI-compatible function calling** to power its tools. You don't invoke tools directly — you chat naturally, and the AI decides when to call them.
 
@@ -542,25 +692,14 @@ Celeste: Note 'groceries' saved successfully!
 
 ### Skills Configuration
 
-Skill-specific API keys are stored in `~/.celeste/skills.json`:
+Shared provider settings live in `~/.celeste/skills.json`. With OS storage
+enabled, supported credentials use references. Keep this file private.
+Use [the migration guide](docs/MIGRATING-2.1.md) for existing credentials
+and [the commands guide](docs/COMMANDS.md) for executable JSON files.
 
-```json
-{
-  "venice_api_key": "your-venice-key",
-  "tarot_auth_token": "Basic xxx",
-  "weather_default_zip_code": "12345",
-  "twitch_client_id": "your-client-id",
-  "youtube_api_key": "your-youtube-key"
-}
-```
-
-**Configure via CLI:**
 ```bash
-celeste config --set-venice-key <key>
 celeste config --set-weather-zip 12345
-celeste config --set-twitch-client-id <id>
-celeste config --set-youtube-key <key>
-celeste config --set-tarot-token <token>
+celeste config --set-twitch-streamer example
 ```
 
 ### 🔒 Permission Gate
@@ -630,10 +769,27 @@ celeste mcp install --client claude-desktop  # one client
 MCP servers in TOML, so `--client codex` prints the block to paste into
 `~/.codex/config.toml`.
 
+For **Antigravity**, run `celeste mcp install --client agy --workspace .`
+from the project. Review the printed `agy mcp add` command and run it in
+a POSIX shell or, on Windows, PowerShell. Check the registration with
+`agy mcp list`. Celeste prints the stdio setup without changing your client
+settings. The default `all` target skips Antigravity and Codex.
+
 After installing for **Claude Desktop**, quit it (Cmd-Q on macOS) and reopen it
 so it loads the new config; the `celeste_*` tools then appear in its tool list.
 **Claude Code** picks up changes on its next launch, or wire it by hand since it
 inherits your PATH: `claude mcp add celeste celeste serve`.
+
+`celeste serve` works in one directory, its workspace: the file tools only
+reach files under it. Set it with `--workspace <dir>` (or
+`celeste mcp install --workspace <dir>`, which writes the flag into each
+client's config). Without the flag it uses the directory the client starts it
+in. Clients often start servers in your home directory or `/`, where an agent
+could read `~/.ssh` or `~/.aws`, so when that directory is home, a filesystem
+root, or holds `.ssh`, `.aws`, `.gnupg`, `.config/gcloud` or `.kube`, serve
+works in `~/celeste-workspace` instead and says so. A `--workspace` you choose
+is always honoured, with a warning if it is one of those: in a container,
+`--workspace /opt/app` or `/home/agent` works as expected.
 
 Inside the TUI, `/mcp` lists configured servers and lets you connect, disconnect,
 reconnect, toggle or approve a server at runtime (`c` / `d` / `r` / `space` / `a`). Celeste also
@@ -767,9 +923,9 @@ Celeste prints a **loud warning at agent start** if the resolved agent model doe
 
 **Setup:**
 ```bash
-celeste config -config grok --set-url https://api.x.ai/v1
-celeste config -config grok --set-model grok-4.20-0309-non-reasoning
-celeste config -config grok --set-key your-xai-key
+celeste -config grok config --set-url https://api.x.ai/v1
+celeste -config grok config --set-model grok-4.20-0309-non-reasoning
+celeste -config grok config --set-key-stdin
 celeste -config grok chat
 ```
 
@@ -779,10 +935,10 @@ xAI's default model is `grok-4.20-0309-non-reasoning` — reliable tool calling 
 
 **Setup:**
 ```bash
-celeste config --set-key sk-your-openai-key
-celeste config --set-url https://api.openai.com/v1
-celeste config --set-model gpt-4.1-mini
-celeste chat
+celeste config --init openai
+celeste -config openai config --set-key-stdin
+celeste -config openai config --set-model gpt-4.1-mini
+celeste -config openai chat
 ```
 
 ### ⚠️ Limited Support: DigitalOcean
@@ -870,19 +1026,31 @@ sequenceDiagram
 
 ---
 
-## ⚙️ Configuration
+## ⚙ Configuration
+
+Before upgrading to 2.1, see [credential migration and rollback](docs/MIGRATING-2.1.md).
+Use a disposable profile and isolated OS account for keychain tests.
+Ordinary builds migrate recognized JSON credentials on first configuration
+use. Set `"secret_store": "file"` in the main config before upgrading to opt
+out. Private test builds default to the previous behavior unless enrolled.
+New SSE servers can opt in with `celeste serve --sse --token-keychain`.
+For an existing default bearer, follow the [client handover steps](docs/MIGRATING-2.1.md#hand-over-an-existing-default-bearer)
+before retiring the original file.
 
 ### Configuration Files
 
-Celeste CLI uses three config files in `~/.celeste/`:
+Common files under `~/.celeste/` include the following.
 
 | File | Purpose | Example |
 |------|---------|---------|
 | **config.json** | Main configuration | API endpoint, model, timeouts |
-| **secrets.json** | API keys (backward compat) | OpenAI API key only |
+| **config.NAME.json** | Named profile | Separate endpoint, model and key reference |
+| **secrets.json** | Legacy credentials | Backward-compatible key lookup |
 | **skills.json** | Skill-specific configs | Venice.ai key, weather zip code |
 
 ### Main Config (`~/.celeste/config.json`)
+
+This example uses Grok. A fresh install defaults to Sakana Fugu.
 
 ```json
 {
@@ -899,15 +1067,12 @@ Celeste CLI uses three config files in `~/.celeste/`:
 
 ```json
 {
-  "venice_api_key": "your-venice-key",
   "venice_base_url": "https://api.venice.ai/api/v1",
   "venice_model": "venice-uncensored-1-2",
   "tarot_function_url": "https://your-tarot-api",
-  "tarot_auth_token": "Basic xxx",
   "weather_default_zip_code": "10001",
   "twitch_client_id": "your-twitch-client-id",
   "twitch_default_streamer": "whykusanagi",
-  "youtube_api_key": "your-youtube-key",
   "youtube_default_channel": "UC..."
 }
 ```
@@ -934,6 +1099,12 @@ A blank variable is ignored. `VENICE_API_KEY` is only a fallback for the
 animation; `false` shows each reply at once. `typing_speed` is characters per
 second, 1-1000 (default 60, about 3 characters per animation tick). The animation moves at least one character per 50ms tick, so speeds below 20 behave as 20. A saved `typing_speed` of 40 or 25 (old celeste defaults that were never read) is removed at startup so those configs keep the default pace.
 
+Set `CELESTE_REDUCED_MOTION=1` to reveal replies immediately and use static
+progress. `CELESTE_ASCII=1` simplifies interface markers and graph connectors
+while preserving Unicode content. A nonempty `NO_COLOR` removes styling from
+the final chat frame. Leave these unset for Celeste's usual Lip Gloss colors
+and animation.
+
 ### Config Commands
 
 ```bash
@@ -941,9 +1112,7 @@ second, 1-1000 (default 60, about 3 characters per animation tick). The animatio
 celeste config --show
 
 # Main config settings
-celeste config --set-key sk-xxx
-celeste config --set-url https://api.openai.com/v1
-celeste config --set-model gpt-4o-mini
+celeste config --set-key-stdin
 celeste config --simulate-typing true
 celeste config --typing-speed 60
 
@@ -969,20 +1138,19 @@ Create separate configs for different providers:
 # Create OpenAI config. Every --set-* MUST carry -config <name>, or it writes
 # to the DEFAULT config.json instead and silently builds a broken mix.
 celeste config --init openai
-celeste -config openai config --set-key sk-openai-key
+celeste -config openai config --set-key-stdin
 celeste -config openai config --set-model gpt-4o-mini
 
 # Create Grok config
 celeste config --init grok
-celeste -config grok config --set-key xai-grok-key
-celeste -config grok config --set-url https://api.x.ai/v1
-celeste -config grok config --set-model grok-beta
+celeste -config grok config --set-key-stdin
+celeste -config grok config --show
 
 # Use specific config
 celeste -config grok chat
 ```
 
-**Available templates**: `openai`, `grok`, `elevenlabs`, `venice`, `digitalocean`
+Available templates include `openai`, `grok`, `elevenlabs`, `venice`, `sakana` and `digitalocean`.
 
 ---
 
@@ -1006,8 +1174,13 @@ celeste -config grok chat
 | `PgUp/PgDown` | Scroll chat history (full page) |
 | `Shift+↑/↓` | Scroll chat (3 lines at a time) |
 | `↑/↓` | Navigate input history (previous messages) |
-| `Enter` | Send message |
-| `Esc` | Clear current input; on an empty input it interrupts the running turn |
+| `Enter` / `Shift+Enter` | Send a ready draft or insert a newline |
+| `F2` / `F3` / `F4` | Saved checks, tracked diff or caller impact |
+| `F6` / `Ctrl+R` | Capture a paste or review the captured draft |
+| `F7` / `F8` | Preview images or remove the last one from the composer |
+| `F9` | Inspect queued follow-ups |
+| `Ctrl+G` | Accept a visible indexing offer |
+| `Esc` | Back out of a panel or capture, cancel an image load or remove one attachment. Otherwise clear text. With an empty composer it interrupts the running turn |
 
 ### In-Chat Commands
 
@@ -1015,6 +1188,13 @@ celeste -config grok chat
 | Command | Action |
 |---------|--------|
 | `/help` | Show available commands and keyboard shortcuts |
+| `/menu` | Browse commands and press `/` to filter |
+| `/shell`, `/shell refresh` | Inspect or recheck available interpreters |
+| `/limits`, `/limits refresh` | Inspect or refresh model metadata |
+| `/budget`, `/continue N` | Inspect the chat limit or continue after reaching it |
+| `/split ID`, `/split off` | Pin or close a reference session |
+| `/attach --clipboard`, `/detach N` | Stage a clipboard image or remove a staged image |
+| `/links` | Inspect destinations from the last reply |
 | `/clear` | Clear chat history (current session only) |
 | `exit`, `quit`, `q` | Exit application (typed without a slash; or press `Ctrl+C` twice) |
 
@@ -1321,7 +1501,7 @@ Add Venice.ai API key to `~/.celeste/skills.json`:
 
 ---
 
-## 🏗️ Architecture
+## 🏗 Architecture
 
 ### Project Structure
 
@@ -1485,7 +1665,7 @@ Colors pulse between magenta (`#d94f90`) and red (`#dc2626`) to show "corruption
 - **Go 1.26+** (matches the toolchain in `go.mod`)
 - **Terminal** with 256-color support (iTerm2, Alacritty, Windows Terminal, etc.)
 - **API Keys** (for testing skills):
-  - OpenAI API key (required for chat)
+  - Chat uses the provider you configure. Local endpoints can run without an OpenAI account.
   - Venice.ai API key (optional, for NSFW/image skills)
   - YouTube Data API key (optional, for YouTube skill)
   - Twitch Client ID (optional, for Twitch skill)
@@ -1554,12 +1734,12 @@ goimports -w ./cmd
 **Error:**
 ```
 No API key configured.
-Set CELESTE_API_KEY environment variable or run: celeste config --set-key <key>
+Set CELESTE_API_KEY environment variable or run: celeste config --set-key-stdin
 ```
 
 **Solution:**
 ```bash
-celeste config --set-key sk-your-openai-key
+celeste config --set-key-stdin
 ```
 
 Or use environment variable:
@@ -1578,12 +1758,9 @@ celeste chat
 
 **Solution:**
 ```bash
-# Test provider compatibility
-OPENAI_API_KEY=your-key go test ./cmd/celeste/llm -run TestOpenAI_FunctionCalling -v
-
-# If provider doesn't support skills, switch to OpenAI or Grok
-celeste config --set-url https://api.openai.com/v1
-celeste config --set-key sk-openai-key
+# Check tool support for a model on a configured profile
+celeste -config openai config --limits gpt-4.1-mini
+celeste -config openai chat
 ```
 
 ### Streaming Looks Choppy
@@ -1678,25 +1855,15 @@ Comprehensive documentation for developers and contributors:
 - **[PLAN_MODE.md](docs/PLAN_MODE.md)** - `/plan` and `celeste plan`
 - **[STEERING.md](docs/STEERING.md)** - Stream rules, the watchdog and the completion gate
 - **[PERSONALITY.md](docs/PERSONALITY.md)** - Persona profiles, the public persona, `celeste persona verify`
-- **[ROADMAP.md](docs/ROADMAP.md)** - What 2.0 shipped and what comes next
+- **[2.1 test builds](docs/TEST-BUILDS.md)** and [edit format evaluation](docs/EDIT-EVALUATION.md)
+- **[ROADMAP.md](docs/ROADMAP.md)** - 2.1 implementation and remaining validation
 - **[COMPARISON.md](docs/COMPARISON.md)** - Feature comparison with other coding agents
 
-### Test Coverage (v1.2.0)
+### Validate a build
 
-Overall coverage: **17.4%** across critical packages
-
-| Package | Coverage | Status |
-|---------|----------|--------|
-| prompts | 97.1% | ✅ Excellent |
-| providers | 72.8% | ✅ Excellent |
-| config | 52.0% | ✅ Good |
-| commands | 25.8% | ⚠️ Moderate |
-| venice | 22.6% | ⚠️ Moderate |
-| skills | 12.2% | ⚠️ Low |
-| llm | 0% | ❌ Requires mocking |
-| tui | 0% | ❌ Requires mocking |
-
-See [TESTING.md](docs/TESTING.md) for details on running tests and writing new ones.
+Run `celeste tui selfcheck --json`, `celeste shell --json` and `celeste index selfcheck`.
+For test commands and coverage reports see [TESTING.md](docs/TESTING.md).
+For native testing see the [Windows guide](docs/WINDOWS-2.1-TEST.md).
 
 ---
 

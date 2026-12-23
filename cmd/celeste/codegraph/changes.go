@@ -7,6 +7,7 @@ package codegraph
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"sort"
@@ -35,13 +36,22 @@ type ImpactResult struct {
 	Summary ImpactSummary `json:"summary"`
 }
 
+// ImpactOrigin identifies the changed hunk that first reached a caller.
+type ImpactOrigin struct {
+	File string `json:"file"`
+	Line int    `json:"line"`
+}
+
 // ImpactSymbol is a symbol with risk metadata.
 type ImpactSymbol struct {
-	Name      string     `json:"name"`
-	Kind      SymbolKind `json:"kind"`
-	File      string     `json:"file"`
-	Line      int        `json:"line"`
-	RiskScore float64    `json:"risk_score"`
+	Qualified string        `json:"qualified,omitempty"`
+	Origin    *ImpactOrigin `json:"origin,omitempty"`
+	Via       []string      `json:"via,omitempty"`
+	Name      string        `json:"name"`
+	Kind      SymbolKind    `json:"kind"`
+	File      string        `json:"file"`
+	Line      int           `json:"line"`
+	RiskScore float64       `json:"risk_score"`
 }
 
 // ImpactSummary holds aggregate counts.
@@ -57,6 +67,9 @@ var (
 	diffFilePattern = regexp.MustCompile(`^\+\+\+ b/(.+)$`)
 	hunkPattern     = regexp.MustCompile(`^@@ .+? \+(\d+)(?:,(\d+))? @@`)
 )
+
+// maxImpactDepth bounds the transitive blast radius and its query cost.
+const maxImpactDepth = 3
 
 // securityKeywords trigger elevated risk scores.
 var securityKeywords = []string{
@@ -122,6 +135,12 @@ func (idx *Indexer) AnalyzeChanges(base string) (*ImpactResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	return idx.AnalyzeRanges(ranges)
+}
+
+// AnalyzeRanges resolves a captured diff so the UI can link back to its
+// original hunks even if the working tree changes during traversal.
+func (idx *Indexer) AnalyzeRanges(ranges []ChangedRange) (*ImpactResult, error) {
 	if len(ranges) == 0 {
 		return &ImpactResult{}, nil
 	}
@@ -129,19 +148,38 @@ func (idx *Indexer) AnalyzeChanges(base string) (*ImpactResult, error) {
 	// Find directly changed symbols
 	changedFiles := make(map[string]bool)
 	var directlyChanged []ImpactSymbol
-	changedNames := make(map[string]bool)
+	var testGaps []string
+	changedIDs := make(map[int64]bool)
+	origins := make(map[int64]*ImpactOrigin)
+	paths := make(map[int64][]string)
+	display := func(s Symbol) string {
+		if s.QualName != "" {
+			return s.QualName
+		}
+		return s.Name
+	}
 
 	for _, r := range ranges {
 		changedFiles[r.File] = true
 		symbols := idx.store.SymbolsInLineRange(r.File, r.StartLine, r.EndLine)
 		for _, sym := range symbols {
-			if changedNames[sym.Name] {
+			if changedIDs[sym.ID] {
 				continue
 			}
-			changedNames[sym.Name] = true
-			risk := computeRiskScore(sym.Name, idx.store)
+			changedIDs[sym.ID] = true
+			origins[sym.ID] = &ImpactOrigin{r.File, r.StartLine}
+			paths[sym.ID] = []string{display(sym)}
+			risk, covered, err := computeRiskScore(sym, idx.store)
+			if err != nil {
+				return nil, err
+			}
+			if !covered {
+				testGaps = append(testGaps, sym.Name)
+			}
 			directlyChanged = append(directlyChanged, ImpactSymbol{
 				Name:      sym.Name,
+				Qualified: sym.QualName,
+				Origin:    origins[sym.ID],
 				Kind:      sym.Kind,
 				File:      sym.File,
 				Line:      sym.Line,
@@ -152,40 +190,54 @@ func (idx *Indexer) AnalyzeChanges(base string) (*ImpactResult, error) {
 
 	// Find callers of changed symbols (blast radius)
 	var affectedCallers []ImpactSymbol
-	callerNames := make(map[string]bool)
-	for name := range changedNames {
-		callers := idx.store.CallersOf(name)
-		for _, caller := range callers {
-			if changedNames[caller.Name] || callerNames[caller.Name] {
-				continue
+	seen := make(map[int64]bool)
+	frontier := make([]int64, 0, len(changedIDs))
+	for id := range changedIDs {
+		frontier = append(frontier, id)
+	}
+	sort.Slice(frontier, func(i, j int) bool { return frontier[i] < frontier[j] })
+	for depth := 0; depth < maxImpactDepth && len(frontier) > 0; depth++ {
+		var nextFrontier []int64
+		for _, id := range frontier {
+			callers, err := idx.store.CallersOfID(id)
+			if err != nil {
+				return nil, err
 			}
-			callerNames[caller.Name] = true
-			risk := computeRiskScore(caller.Name, idx.store)
-			affectedCallers = append(affectedCallers, ImpactSymbol{
-				Name:      caller.Name,
-				Kind:      caller.Kind,
-				File:      caller.File,
-				Line:      caller.Line,
-				RiskScore: risk,
-			})
+			for _, caller := range callers {
+				if changedIDs[caller.ID] || seen[caller.ID] {
+					continue
+				}
+				seen[caller.ID] = true
+				origins[caller.ID] = origins[id]
+				paths[caller.ID] = append([]string{display(caller)}, paths[id]...)
+				risk, _, err := computeRiskScore(caller, idx.store)
+				if err != nil {
+					return nil, err
+				}
+				affectedCallers = append(affectedCallers, ImpactSymbol{
+					Name:      caller.Name,
+					Qualified: caller.QualName,
+					Origin:    origins[id],
+					Via:       paths[id],
+					Kind:      caller.Kind,
+					File:      caller.File,
+					Line:      caller.Line,
+					RiskScore: risk,
+				})
+				nextFrontier = append(nextFrontier, caller.ID)
+			}
 		}
+		frontier = nextFrontier
 	}
 
 	// Sort by risk score descending
 	sort.Slice(directlyChanged, func(i, j int) bool {
 		return directlyChanged[i].RiskScore > directlyChanged[j].RiskScore
 	})
-	sort.Slice(affectedCallers, func(i, j int) bool {
+	// Stable so equal-risk callers keep BFS order: direct callers before deeper ones.
+	sort.SliceStable(affectedCallers, func(i, j int) bool {
 		return affectedCallers[i].RiskScore > affectedCallers[j].RiskScore
 	})
-
-	// Test gaps: changed symbols with no test edges
-	var testGaps []string
-	for _, sym := range directlyChanged {
-		if !idx.store.HasTestCoverage(sym.Name) {
-			testGaps = append(testGaps, sym.Name)
-		}
-	}
 
 	var maxRisk float64
 	for _, sym := range directlyChanged {
@@ -210,15 +262,27 @@ func (idx *Indexer) AnalyzeChanges(base string) (*ImpactResult, error) {
 
 // computeRiskScore estimates the risk of modifying a symbol.
 // Factors: caller count, security keywords, edge density.
-func computeRiskScore(name string, store *Store) float64 {
+func computeRiskScore(sym Symbol, store *Store) (float64, bool, error) {
+	// Resolve all three statistics by ID. A test for a same-named symbol
+	// in an unrelated package cannot establish coverage here.
+	var callerCount, edgeCount int
+	var covered bool
+	err := store.db.QueryRow(`SELECT
+        COUNT(DISTINCT CASE WHEN e.target_id=?1 AND e.kind='calls' THEN e.source_id END),
+        COUNT(*),
+        COALESCE(MAX(e.target_id=?1 AND e.kind='calls' AND
+          (s.file GLOB '*_test.go' OR s.file GLOB '*_test.py' OR s.file GLOB '*_test.rs'
+          OR s.file GLOB '*.test.[jt]s' OR s.file GLOB '*.spec.[jt]s')),0)
+        FROM edges e JOIN symbols s ON s.id=e.source_id
+        WHERE e.target_id=?1 OR e.source_id=?1`, sym.ID).Scan(&callerCount, &edgeCount, &covered)
+	if err != nil {
+		return 0, false, err
+	}
 	score := 0.0
-
-	// Caller count: more callers = higher blast radius
-	callerCount := store.CallerCount(name)
 	score += min64(float64(callerCount)/20.0, 0.30)
 
 	// Security sensitivity
-	nameLower := strings.ToLower(name)
+	nameLower := strings.ToLower(sym.Name)
 	for _, kw := range securityKeywords {
 		if strings.Contains(nameLower, kw) {
 			score += 0.25
@@ -227,18 +291,18 @@ func computeRiskScore(name string, store *Store) float64 {
 	}
 
 	// Test coverage: untested = higher risk
-	if !store.HasTestCoverage(name) {
+	if !covered {
 		score += 0.25
 	}
 
 	// Edge count: highly connected = more risk
-	edgeCount := store.EdgeCount(name)
+
 	score += min64(float64(edgeCount)/30.0, 0.20)
 
 	if score > 1.0 {
 		score = 1.0
 	}
-	return score
+	return score, covered, nil
 }
 
 func min64(a, b float64) float64 {
@@ -246,4 +310,27 @@ func min64(a, b float64) float64 {
 		return a
 	}
 	return b
+}
+
+// IndexedSourcesID identifies the indexed source set, independent of
+// timestamps or connection-local SQLite counters. It does not certify that
+// the working tree or the inferred edges are current.
+func (idx *Indexer) IndexedSourcesID() (string, error) {
+	rows, err := idx.store.db.Query("SELECT path, COALESCE(content_hash,'') FROM files ORDER BY path")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	h := sha256.New()
+	for rows.Next() {
+		var path, hash string
+		if err := rows.Scan(&path, &hash); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%d:%s%d:%s", len(path), path, len(hash), hash)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))[:10], nil
 }

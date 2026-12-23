@@ -17,6 +17,8 @@ jobs:
   test:
     name: Test
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       matrix:
         # Linux on every PR and push to main. macOS and Windows minutes cost
@@ -25,7 +27,7 @@ jobs:
         # #224-#226 before the tag), a manual run, or a PR labelled
         # `full-ci` for OS-specific changes.
         os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-please--') || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
-        go: ['1.26.9']
+        go: ['1.26.12']
 
     steps:
     - name: Check out code
@@ -34,7 +36,7 @@ jobs:
         persist-credentials: false  # no git writes here
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ matrix.go }}
         cache: true
@@ -61,9 +63,48 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -y -qq bubblewrap
+        sudo apt-get install -y -qq bubblewrap dbus-daemon gnome-keyring
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
         bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --new-session true && echo "bwrap usable"
+
+    # Separate test processes so a cached D-Bus connection cannot turn the
+    # missing-service case into a working keyring. No credentials from CI.
+    - name: Headless credential fallback
+      if: runner.os == 'Linux'
+      run: go test -tags keyring_headless -count=1 -timeout=90s -v ./cmd/celeste/internal/secretstore
+
+    - name: Windows credentials, rollback and recovery
+      if: runner.os == 'Windows'
+      timeout-minutes: 30
+      shell: bash
+      run: |
+        set -euo pipefail
+        go build -mod=readonly -o "$RUNNER_TEMP/celeste-keyring.exe" ./cmd/celeste
+        bash scripts/ci-windows.sh "$RUNNER_TEMP/celeste-keyring.exe"
+
+    - name: Native OS credential store
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          go test -tags keyring_integration -count=1 -timeout=2m -v ./cmd/celeste/internal/secretstore
+          exit 0
+        fi
+        # Build before changing HOME. The keyring, runtime socket, and
+        # session bus are private to this step.
+        root="$(mktemp -d)"
+        trap 'rm -rf -- "$root"' EXIT
+        go test -c -tags keyring_integration -o "$root/keyring.test" ./cmd/celeste/internal/secretstore
+        export CELESTE_INTEGRATION_BIN="$root/celeste"
+        go build -o "$CELESTE_INTEGRATION_BIN" ./cmd/celeste
+        export HOME="$root/home" XDG_RUNTIME_DIR="$root/runtime" XDG_DATA_HOME="$root/data"
+        unset GNOME_KEYRING_CONTROL
+        mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_DATA_HOME/keyrings"
+        dbus-run-session -- bash -euo pipefail -s -- "$root/keyring.test" <<'KEYRING'
+          printf %s "disposable-test-keyring" | gnome-keyring-daemon --unlock --components=secrets
+          "$1" -test.timeout=2m -test.v
+        KEYRING
 
     # CGo on (the race detector needs it anyway), so the //go:build cgo
     # tree-sitter parsers and their tests are what runs here (#376).
@@ -72,7 +113,12 @@ jobs:
       shell: bash
       env:
         CGO_ENABLED: "1"
-      run: go test -v -race -timeout 40m -coverprofile=coverage.txt -covermode=atomic $(go list ./... | grep -v '/test/')
+      run: |
+        set -euo pipefail
+        packages="$(go list ./... | grep -v '/test/')"
+        targets=()
+        while IFS= read -r pkg; do targets+=("$pkg"); done <<< "$packages"
+        go test -v -race -timeout 40m -coverprofile=coverage.txt -covermode=atomic "${targets[@]}"
 
     # A runner without a C compiler would quietly drop to the regex
     # fallback and skip every cgo-tagged test. Fail instead.
@@ -90,7 +136,7 @@ jobs:
         esac
 
     - name: Check coverage threshold
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.26.9'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.26.12'
       run: |
         coverage=$(go tool cover -func=coverage.txt | grep total | awk '{print $3}' | sed 's/%//')
         echo "Total coverage: ${coverage}%"
@@ -101,7 +147,7 @@ jobs:
         echo "✅ Coverage ${coverage}% meets 5% threshold"
 
     - name: Upload coverage to Codecov
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.26.9'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.26.12'
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         files: ./coverage.txt
@@ -119,9 +165,9 @@ jobs:
         persist-credentials: false  # no git writes here
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.26.9'
+        go-version: '1.26.12'
         cache: true
 
     - name: Run golangci-lint
@@ -146,9 +192,9 @@ jobs:
         persist-credentials: false  # no git writes here
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.26.9'
+        go-version: '1.26.12'
         cache: true
 
     - name: Build, vet and test without CGo
@@ -172,9 +218,9 @@ jobs:
         persist-credentials: false  # no git writes here
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.26.9'
+        go-version: '1.26.12'
         cache: true
 
     # No key and no private corpus here, ever (W5 rulings 15, 19): this checks
@@ -246,9 +292,9 @@ jobs:
         fetch-depth: 0  # Fetch all history for gitleaks
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.26.9'
+        go-version: '1.26.12'
         cache: true
 
     - name: Run Gitleaks
@@ -258,12 +304,8 @@ jobs:
 
     - name: Run govulncheck
       run: |
-        # Pinned: govulncheck v1.4.0 (current @latest) panics with
-        # "ForEachElement called on type containing *types.TypeParam" on dep
-        # graphs that use Go generics (e.g. anthropic-sdk-go's ordered-map/v2).
-        # v1.1.4 is the last release before that regression and scans the same
-        # vuln DB. Revisit / move back to @latest once the panic is fixed upstream.
-        go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+        # Pin the scanner used to verify this dependency set.
+        go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
         govulncheck ./...
 
   build:
@@ -278,9 +320,9 @@ jobs:
         persist-credentials: false  # no git writes here
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.26.9'
+        go-version: '1.26.12'
         cache: true
 
     - name: Build for multiple platforms

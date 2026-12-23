@@ -1,4 +1,4 @@
-// Package shellrun is the one runner for every sh -c command celeste starts:
+// Package shellrun is the one runner for every shell command Celeste starts:
 // the bash tool (through builtin.RunShell, which checks the denylist
 // first), user-authored custom tools and the agent's --verify-cmd; Args
 // runs a program directly (the agent's artifact git calls). Each run
@@ -13,6 +13,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/proctree"
@@ -32,7 +34,8 @@ const DefaultMaxOutput = 64_000
 // Options is one shell command for Run.
 type Options struct {
 	Dir       string
-	Command   string        // run with sh -c
+	Shell     Selection
+	Command   string
 	Args      []string      // non-empty: run Args[0] with Args[1:] directly, no shell; Command is ignored
 	Stdin     []byte        // nil: no stdin
 	Env       []string      // nil: this process's environment
@@ -41,6 +44,12 @@ type Options struct {
 	// Policy, when enabled and an OS sandbox is available, runs Command
 	// inside it (2.0 W4). nil or disabled: plain sh -c. Ignored with Args.
 	Policy *sandbox.Policy
+	// PipelineErrors enables pipeline diagnostics for model-issued commands.
+	// User scripts and direct program invocations keep their own semantics.
+	PipelineErrors bool
+	// CelesteExecutable binds only the model shell's celeste command. Do
+	// not add the executable's directory (possibly the workspace) to PATH.
+	CelesteExecutable string
 }
 
 // Result is what Run observed.
@@ -55,7 +64,14 @@ type Result struct {
 	Hint      string // a failed sandboxed command that looks blocked: the sandbox and the key to change
 }
 
-// Run runs Command with sh -c (or Args directly) in its own process group, killed whole on
+type outputMode uint8
+
+const (
+	combinedOutput outputMode = iota
+	probeStdout
+)
+
+// Run runs Command with the session shell (or Args directly) in its own process group, killed whole on
 // timeout. It applies no denylist: callers that run model-chosen commands
 // check one first (builtin.RunShell). A background process still holding
 // the output pipes after the shell exits gets WaitDelay, whatever the
@@ -63,6 +79,10 @@ type Result struct {
 // Err says so. A background process that redirected its output does not
 // hold the pipes and keeps running.
 func Run(ctx context.Context, o Options) Result {
+	return run(ctx, o, combinedOutput)
+}
+
+func run(ctx context.Context, o Options, mode outputMode) Result {
 	timeout := o.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -76,14 +96,57 @@ func Run(ctx context.Context, o Options) Result {
 	var cmd *exec.Cmd
 	var kind string
 	args := o.Args
-	if len(args) == 0 && o.Policy != nil {
-		args, kind = sandbox.Wrap(*o.Policy, o.Command)
+	if len(args) == 0 {
+		shell := o.Shell
+		if shell.State == "" {
+			shell = Discover(o.Dir, "", "")
+		}
+		if !shell.valid(o.Dir) {
+			shell.forgetProbe()
+			return Result{ExitCode: -1, Err: ErrUnavailable}
+		}
+		o.Shell = shell
+		if o.PipelineErrors {
+			o.Command = shell.pipelineScript(o.Command)
+		}
+		args = shell.argv(o.Command, o.CelesteExecutable != "")
+		// Do not source a startup file inherited from a shell integration.
+		env := o.Env
+		if env == nil {
+			env = os.Environ()
+		}
+		o.Env = make([]string, 0, len(env))
+		for _, kv := range env {
+			name, _, _ := strings.Cut(kv, "=")
+			if strings.EqualFold(name, "BASH_ENV") || strings.EqualFold(name, "ENV") ||
+				(o.CelesteExecutable != "" && strings.EqualFold(name, "CELESTE")) {
+				continue
+			}
+			o.Env = append(o.Env, kv)
+		}
+		if exe := o.CelesteExecutable; exe != "" {
+			if !shell.PowerShell() {
+				exe = filepath.ToSlash(exe) // Git Bash on Windows
+			}
+			o.Env = append(o.Env, "CELESTE="+exe)
+		}
+		if p := o.Policy; p != nil {
+			if p.Required && p.Workspace == "" {
+				return Result{ExitCode: -1, Err: errors.New("sandbox workspace unavailable")}
+			}
+			if p.Root != nil {
+				if current, err := os.Stat(o.Dir); err != nil || !os.SameFile(current, p.Root) || sandbox.Resolve(o.Dir) != p.Workspace {
+					return Result{ExitCode: -1, Err: errors.New("sandbox workspace changed before dispatch")}
+				}
+			}
+			if wrapped, k := sandbox.WrapArgv(*p, args); k != "" {
+				args, kind = wrapped, k
+			} else if p.Required {
+				return Result{ExitCode: -1, Err: errors.New("required OS sandbox unavailable")}
+			}
+		}
 	}
-	if len(args) > 0 {
-		cmd = exec.CommandContext(cctx, args[0], args[1:]...)
-	} else {
-		cmd = exec.CommandContext(cctx, "sh", "-c", o.Command)
-	}
+	cmd = exec.CommandContext(cctx, args[0], args[1:]...)
 	cmd.Dir, cmd.Env = o.Dir, o.Env
 	if o.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(o.Stdin)
@@ -98,7 +161,13 @@ func Run(ctx context.Context, o Options) Result {
 		return Result{ExitCode: -1, Err: err}
 	}
 	defer r.Close()
-	cmd.Stdout, cmd.Stderr = w, w
+	// Discovery trusts only its stdout marker. Leave stderr on the null
+	// device for probes so host diagnostics cannot forge or crowd it out.
+	// Tool calls still return both streams, including literal XML and errors.
+	cmd.Stdout = w
+	if mode == combinedOutput {
+		cmd.Stderr = w
+	}
 	cmd.WaitDelay = WaitDelay // bounds the stdin copy goroutine
 	var watched []sandbox.PathState
 	if kind != "" {
@@ -110,6 +179,9 @@ func Run(ctx context.Context, o Options) Result {
 	}
 	_ = w.Close()
 	if err != nil {
+		if len(o.Args) == 0 && kind == "" && cctx.Err() == nil {
+			o.Shell.forgetProbe()
+		}
 		return Result{ExitCode: -1, Err: err, Sandbox: kind}
 	}
 	defer proctree.Release(cmd) // after Wait, the drain and any Kill below

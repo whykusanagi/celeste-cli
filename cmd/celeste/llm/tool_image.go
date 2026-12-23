@@ -132,6 +132,7 @@ func fitCached(img toolImage, lim imagefit.Limits) (toolImage, string) {
 func countToolImages(msgs []tui.ChatMessage) int {
 	n := 0
 	for _, m := range msgs {
+		n += len(m.Images)
 		if _, ok := toolImageOf(m.Metadata); ok {
 			n++
 		}

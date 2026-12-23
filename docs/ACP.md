@@ -1,4 +1,6 @@
-# Celeste in your editor (ACP)
+# Celeste in your editor with the Agent Client Protocol (ACP)
+
+Two protocols share the acronym ACP. This command implements the editor protocol. IBM’s [Agent Communication Protocol](https://research.ibm.com/projects/agent-communication-protocol) merged into [Agent2Agent](https://a2a-protocol.org/), which covers communication between agents. For local delegation to Celeste, use the CLI or MCP.
 
 `celeste acp` runs celeste as an [Agent Client Protocol](https://agentclientprotocol.com) agent: the editor starts it, talks to it over stdin and stdout (newline-delimited JSON-RPC, protocol version 1), and shows its replies, tool calls, plans and permission prompts in its own agent panel. Zed and the JetBrains IDEs speak ACP.
 
@@ -61,9 +63,9 @@ Each session gets the chat's tools, persona, project context (grimoire, `AGENTS.
 
 ## MCP servers
 
-The editor can pass its own MCP servers in `session/new`; celeste starts the stdio ones in the session's folder (`http` and `sse` servers are not supported and are ignored). Your global MCP config (`~/.celeste/mcp.json`) applies too, and wins over an editor server with the same name. A repository's own MCP config (`.mcp.json`, `.celeste/mcp.json`) is never started in an ACP session: it would run a command before you could be asked.
+The editor can pass stdio servers in `session/new`. Celeste records their names and the enabled servers from your global MCP config. A global name takes precedence over a duplicate editor entry. Repository MCP configs and editor HTTP or SSE entries are excluded.
 
-Each session starts its own set of MCP servers, the global ones included, and stops them when the editor closes. Several open threads mean several copies of each server; keep heavy servers in the editor's per-project settings rather than the global config if that matters.
+The model requests `open_mcp` with one configured server name to discover its tools. The server starts on demand, under the existing permission policy. Each editor server uses its session's workspace. Reopening the same server reuses its connection. A different session gets separate clients, configuration, and permissions. Unused servers cost no processes. A connection has a ten-second timeout and cancellation follows the prompt.
 
 ## Repository hooks
 

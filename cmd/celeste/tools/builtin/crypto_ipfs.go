@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -235,7 +234,9 @@ func handleIPFSUpload(ctx context.Context, client ipfsClient, args map[string]an
 		uploadType = "file"
 
 		// Open file
-		file, err := os.Open(filePath)
+		// No-follow, regular files only: the path was checked, but a symlink
+		// or FIFO swapped in since must not be read (Aikido 806782111).
+		file, err := openRegularFile(filePath)
 		if err != nil {
 			return formatErrorResponse(
 				"file_error",

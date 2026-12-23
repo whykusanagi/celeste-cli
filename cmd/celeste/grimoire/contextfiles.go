@@ -215,3 +215,9 @@ func isContextFileName(name string) bool {
 	}
 	return false
 }
+
+// OpenRegularIn opens a regular file beneath root using the same confined
+// open as repository instruction files. The caller must close the file.
+func OpenRegularIn(root *os.Root, rel string) (*os.File, error) {
+	return openRegularIn(root, rel)
+}

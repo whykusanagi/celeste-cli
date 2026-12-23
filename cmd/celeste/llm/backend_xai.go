@@ -207,6 +207,7 @@ func (b *XAIBackend) SendMessageStream(ctx context.Context, messages []tui.ChatM
 
 	// Build request
 	req := xAIChatCompletionRequest{
+		MaxTokens:     outputLimit(b.config, 0),
 		Model:         b.model,
 		Messages:      xaiMessages,
 		Tools:         xaiTools,
@@ -314,7 +315,9 @@ func (b *XAIBackend) SendMessageStream(ctx context.Context, messages []tui.ChatM
 				found := false
 				for i := range toolCalls {
 					if toolCalls[i].Index == tc.Index {
-						toolCalls[i].Function.Arguments += tc.Function.Arguments
+						if err := appendToolArgs(&toolCalls[i].Function.Arguments, tc.Function.Arguments); err != nil {
+							return err
+						}
 						if tc.ID != "" {
 							toolCalls[i].ID = tc.ID
 						}
@@ -326,6 +329,9 @@ func (b *XAIBackend) SendMessageStream(ctx context.Context, messages []tui.ChatM
 					}
 				}
 				if !found {
+					if err := checkToolCallIndex(len(toolCalls)); err != nil {
+						return err
+					}
 					toolCalls = append(toolCalls, tc)
 				}
 			}
@@ -374,6 +380,7 @@ func (b *XAIBackend) SendMessageStreamEvents(ctx context.Context, messages []tui
 
 	// Build request
 	req := xAIChatCompletionRequest{
+		MaxTokens:     outputLimit(b.config, 0),
 		Model:         b.model,
 		Messages:      xaiMessages,
 		Tools:         xaiTools,
@@ -481,7 +488,9 @@ func (b *XAIBackend) SendMessageStreamEvents(ctx context.Context, messages []tui
 				for i := range toolCallsByIndex {
 					if toolCallsByIndex[i].index == tc.Index {
 						// Existing tool call — accumulate arguments
-						toolCallsByIndex[i].args += tc.Function.Arguments
+						if err := appendToolArgs(&toolCallsByIndex[i].args, tc.Function.Arguments); err != nil {
+							return err
+						}
 						if tc.ID != "" {
 							toolCallsByIndex[i].id = tc.ID
 						}
@@ -501,6 +510,9 @@ func (b *XAIBackend) SendMessageStreamEvents(ctx context.Context, messages []tui
 				}
 				if !found {
 					// New tool call
+					if err := checkToolCallIndex(len(toolCallsByIndex)); err != nil {
+						return err
+					}
 					toolCallsByIndex = append(toolCallsByIndex, toolCallState{
 						index: tc.Index,
 						id:    tc.ID,
@@ -603,6 +615,17 @@ func (b *XAIBackend) convertMessages(messages []tui.ChatMessage) []xAIMessage {
 
 	// Convert messages
 	for _, msg := range messages {
+		if msg.Role == "user" && len(msg.Images) > 0 {
+			var parts []xAIContentPart
+			if msg.Content != "" {
+				parts = append(parts, xAIContentPart{Type: "text", Text: msg.Content})
+			}
+			for _, im := range msg.Images {
+				parts = append(parts, xAIContentPart{Type: "image_url", ImageURL: &xAIImageURL{URL: im.DataURL(), Detail: "auto"}})
+			}
+			result = append(result, xAIMessage{Role: "user", MultiContent: parts})
+			continue
+		}
 		if msg.Role == "tool" {
 			// Tool response
 			result = append(result, xAIMessage{

@@ -23,8 +23,11 @@ func EstimateTokens(text string) int {
 
 // EstimateMessageTokens counts tokens in a message.
 func EstimateMessageTokens(msg SessionMessage) int {
-	// Role overhead: ~4 tokens + content
-	return 4 + ctxmgr.EstimateTokens(msg.Content)
+	n := len(msg.Content)
+	for _, tc := range msg.ToolCalls {
+		n += len(tc.Name) + len(tc.Arguments)
+	}
+	return ctxmgr.MessageTokens(n)
 }
 
 // EstimateSessionTokens counts total tokens in session.
@@ -107,6 +110,9 @@ func ResolveContextLimitSource(baseURL, model string, override int, apiKey strin
 			return n, SourceReported
 		}
 		return ctxmgr.LocalDefaultLimit, SourceFallback
+	}
+	if m, ok := providers.ReportedModel(providers.DetectProvider(baseURL), baseURL, apiKey, model); ok && m.ContextTokens > 0 {
+		return m.ContextTokens, SourceReported
 	}
 	n, known := LookupModelLimit(model)
 	if known {

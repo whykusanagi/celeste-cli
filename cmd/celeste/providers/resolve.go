@@ -66,7 +66,7 @@ func replaceModel(provider, configured string, cat []CatalogModel) (model, note 
 // a provider whose IDs are not vendor/model.
 func neverReplace(provider, id string) bool {
 	lower := strings.ToLower(id)
-	return strings.HasPrefix(id, "@") || strings.HasPrefix(lower, "ft:") ||
+	return (provider == "gemini" && id != "") || strings.HasPrefix(id, "@") || strings.HasPrefix(lower, "ft:") ||
 		(provider != "openrouter" && strings.Contains(id, "/"))
 }
 

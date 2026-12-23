@@ -399,3 +399,41 @@ func TestRestoreEndpointFallbackKeepsTheHeaderOnTheStartupProvider(t *testing.T)
 		t.Errorf("note = %q; want it to name the session's endpoint and the one in use", note)
 	}
 }
+
+func TestSwitchEndpointRejectsUnreadableCredentials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("VENICE_API_KEY", "fake-environment")
+	cfg := &config.Config{APIKey: "fake-original", BaseURL: "http://127.0.0.1:1", Model: "original", Timeout: 10}
+	_, deps, err := newChatApp(cfg, t.TempDir(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupChatDeps(t, deps)
+	before := deps.adapter.ActiveEndpoint()
+	// Invalid references fail before native store access. The same load
+	// error path handles a missing account and a rejected unlock.
+	for _, name := range []string{"work", "openai", "venice", "missing"} {
+		if name != "missing" {
+			writeNamed(t, home, name, `{"api_key":"keychain:invalid"}`)
+		}
+		if err := deps.adapter.SwitchEndpoint(name); err == nil {
+			t.Errorf("%s silently fell back", name)
+		}
+		if deps.adapter.ActiveEndpoint() != before {
+			t.Fatal("failed switch changed the live client")
+		}
+	}
+	writeNamed(t, home, "work", `{"api_key":"FAK3-sensitive-Z9QX","base_url":"http://127.0.0.1:2","model":"other"}`)
+	if err := deps.adapter.SwitchEndpoint("work"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(tui.GetLogPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "API Key: set") || strings.Contains(string(data), "FAK3") || strings.Contains(string(data), "Z9QX") {
+		t.Fatal("endpoint log should show credential status alone")
+	}
+}

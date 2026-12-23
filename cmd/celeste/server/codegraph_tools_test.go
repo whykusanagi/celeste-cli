@@ -359,3 +359,17 @@ func TestNewTestServerWithWorkspaceIsHermetic(t *testing.T) {
 	_, err = os.Stat(db)
 	require.NoError(t, err, "rebuild did not create the index")
 }
+
+func TestMCPGraphQueryWarnsWithoutRefresh(t *testing.T) {
+	srv, ws := newTestServerWithWorkspace(t)
+	writeTSFile(t, ws, "a.ts", "export function oldName() { return 42; }")
+	callTool(t, srv, "celeste_index", map[string]any{"operation": "update"})
+	writeTSFile(t, ws, "a.ts", "export function newName() { return 42; }")
+	_, payload := callTool(t, srv, "celeste_code_search", map[string]any{"mode": "keyword", "query": "newName"})
+	text := payload["content"].([]any)[0].(map[string]any)["text"].(string)
+	require.Contains(t, text, "stale")
+	require.Contains(t, text, "No symbols")
+	_, payload = callTool(t, srv, "celeste_index", map[string]any{"operation": "status"})
+	text = payload["content"].([]any)[0].(map[string]any)["text"].(string)
+	require.Contains(t, text, `"changed": 1`)
+}

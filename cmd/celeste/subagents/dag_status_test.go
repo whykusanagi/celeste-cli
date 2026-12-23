@@ -115,6 +115,9 @@ func TestDAG_FailedDependencyCascades(t *testing.T) {
 		if got := runStatus(m, r.run); got != "failed" {
 			t.Errorf("%s: status %q, want failed", name, got)
 		}
+		if r.err == nil || !strings.Contains(r.err.Error(), "dependency") {
+			t.Errorf("%s: failed dependency must reach the caller, got %v", name, r.err)
+		}
 		if !strings.Contains(r.run.Error, "dependency") {
 			t.Errorf("%s: error %q should name the failed dependency", name, r.run.Error)
 		}
@@ -207,8 +210,14 @@ func TestDAG_CompletedDependencyStartsDependent(t *testing.T) {
 	if got := runStatus(m, r.run); got != "completed" {
 		t.Fatalf("dependent status %q, want completed", got)
 	}
-	if !exec.ran("[DEPENDENCY RESULT") {
+	if !exec.ran("<untrusted-data ") {
 		t.Error("dependent goal was not prefixed with its dependency's result")
+	}
+	m.mu.Lock()
+	tainted := r.run.untrustedInput
+	m.mu.Unlock()
+	if !tainted {
+		t.Error("a run fed a dependency result is not marked untrusted")
 	}
 }
 
@@ -319,5 +328,30 @@ func TestSpawnAgentPersonaOverrideReachesRunNotGoal(t *testing.T) {
 	}
 	if opts := m.buildAgentOptions("/tmp", 0, nil, gotRun.sliders, "", nil, ""); opts.Sliders != gotRun.sliders {
 		t.Error("buildAgentOptions dropped the slider override")
+	}
+}
+
+// A dependency that completed before its dependent spawned is attached and
+// gates the dependent the same way as one it waited for.
+func TestDAG_AlreadyCompletedDependencyIsAttached(t *testing.T) {
+	m := NewManager(&config.Config{}, "/tmp", false)
+	exec := &scriptedExec{}
+	m.execFn = exec.fn(m)
+
+	if _, err := m.SpawnWithOptions(context.Background(), "produce a", "/tmp", SpawnOptions{TaskID: "a"}); err != nil {
+		t.Fatalf("spawn a: %v", err)
+	}
+	b, err := m.SpawnWithOptions(context.Background(), "build on a", "/tmp", SpawnOptions{TaskID: "b", DependsOn: []string{"a"}})
+	if err != nil {
+		t.Fatalf("spawn b: %v", err)
+	}
+	if !exec.ran("<untrusted-data ") {
+		t.Error("dependent goal was not prefixed with its completed dependency's result")
+	}
+	m.mu.Lock()
+	tainted := b.untrustedInput
+	m.mu.Unlock()
+	if !tainted {
+		t.Error("a run fed a completed dependency's result is not marked untrusted")
 	}
 }

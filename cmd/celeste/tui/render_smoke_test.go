@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func renderComponents() []tuiSnap {
 	}
 
 	hints := fmt.Sprintf("chat:  %s\npanel: %s\nmcp:   %s",
-		hintsFor("chat", false), hintsFor("skills", false), hintsFor("chat", true))
+		(AppModel{width: 80}).chatKeys(), panelKeys("↑↓ move|Enter select|Esc back", 80), strings.Split(panel.View(), "\n")[panel.height-1])
 
 	return []tuiSnap{
 		{"b1-statusline-wide", "B1 status line (160 cols)", NewStatusLineModel().

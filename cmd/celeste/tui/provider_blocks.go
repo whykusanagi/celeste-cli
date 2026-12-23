@@ -9,6 +9,10 @@ import (
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 )
 
+// ResponsesCompactPrefix distinguishes a complete opaque Responses input
+// window from a single ordinary assistant reply.
+const ResponsesCompactPrefix = "openai-compact-v1:"
+
 // ProviderBlocks is a message's content as one provider returned it (2.0
 // F3). See config.ProviderBlocks.
 type ProviderBlocks = config.ProviderBlocks

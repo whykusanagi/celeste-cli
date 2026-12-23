@@ -1,6 +1,13 @@
 package llm
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -172,4 +179,57 @@ func TestGoogleFunctionResponseNamesTheFunction(t *testing.T) {
 		names = append(names, c.Parts[0].FunctionResponse.Name)
 	}
 	assert.Equal(t, []string{"write_file", "ls", "call_legacy"}, names)
+}
+
+// A configured credentials file must reach the client directly. Setting
+// GOOGLE_APPLICATION_CREDENTIALS process-wide handed the path to every
+// child celeste starts, model-run bash included.
+func TestGoogleCredentialsFileLeavesTheEnvironmentAlone(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	pemKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	sa, err := json.Marshal(map[string]string{
+		"type":             "service_account",
+		"project_id":       "p",
+		"private_key_id":   "k",
+		"private_key":      string(pemKey),
+		"client_email":     "sa@p.iam.gserviceaccount.com",
+		"client_id":        "1",
+		"token_uri":        "https://oauth2.googleapis.com/token",
+		"quota_project_id": "p",
+	})
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "sa.json")
+	require.NoError(t, os.WriteFile(file, sa, 0o600))
+
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/user/own/setting.json")
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "p")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+
+	b, err := NewGoogleBackend(&Config{GoogleCredentialsFile: file})
+	assert.Equal(t, "/user/own/setting.json", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"))
+	require.NoError(t, err)
+	assert.NotNil(t, b.client.ClientConfig().Credentials, "the file's credentials must be passed to the client")
+}
+
+// An authorized-user file (gcloud auth application-default login) loads
+// too, as it did through GOOGLE_APPLICATION_CREDENTIALS.
+func TestGoogleCredentialsFileAcceptsAuthorizedUser(t *testing.T) {
+	au, err := json.Marshal(map[string]string{
+		"type":          "authorized_user",
+		"client_id":     "id",
+		"client_secret": "secret",
+		"refresh_token": "refresh",
+	})
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "adc.json")
+	require.NoError(t, os.WriteFile(file, au, 0o600))
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "p")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+
+	b, err := NewGoogleBackend(&Config{GoogleCredentialsFile: file})
+	require.NoError(t, err)
+	assert.NotNil(t, b.client.ClientConfig().Credentials)
 }

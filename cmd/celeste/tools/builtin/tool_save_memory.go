@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
+
 	"strings"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/memories"
@@ -111,18 +111,6 @@ func (t *SaveMemoryTool) Execute(ctx context.Context, input map[string]any, prog
 
 	if err := store.Save(mem); err != nil {
 		return tools.ToolResult{Error: true, Content: fmt.Sprintf("Failed to save memory: %v", err)}, nil
-	}
-
-	// Update memory index
-	indexPath := filepath.Join(store.BaseDir(), "MEMORY.md")
-	idx, _ := memories.LoadIndex(indexPath)
-	if idx != nil {
-		_ = idx.Add(memories.IndexEntry{
-			Name:        name,
-			File:        name + ".md",
-			Description: description,
-		})
-		_ = idx.Save()
 	}
 
 	return tools.ToolResult{

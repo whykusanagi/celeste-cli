@@ -233,6 +233,20 @@ func ProbeLocalWindow(ctx context.Context, hc *http.Client, baseURL, apiKey, mod
 		if getJSON(ctx, hc, apiKey, http.MethodGet, root+"/api/v0/models/"+url.PathEscape(model), nil, &lms) && lms.Loaded > 0 {
 			return lms.Loaded
 		}
+		// vLLM exposes the configured runtime limit per served model.
+		var models struct {
+			Data []struct {
+				ID  string `json:"id"`
+				Max int    `json:"max_model_len"`
+			} `json:"data"`
+		}
+		if getJSON(ctx, hc, apiKey, http.MethodGet, root+"/v1/models", nil, &models) {
+			for _, entry := range models.Data {
+				if entry.ID == model && entry.Max > 0 && entry.Max <= 100_000_000 {
+					return entry.Max
+				}
+			}
+		}
 	}
 	return 0
 }

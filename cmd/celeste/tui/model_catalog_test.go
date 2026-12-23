@@ -77,7 +77,7 @@ func TestEndpointSwitch_NoCacheFetchesInACmd(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		mm, cmd := m.switchEndpoint("venice")
+		mm, cmd, _ := m.switchEndpoint("venice")
 		done <- result{mm, cmd}
 	}()
 	var r result
@@ -121,7 +121,7 @@ func TestEndpointSwitch_CachedCatalogResolvesImmediately(t *testing.T) {
 	client := &endpointClient{onSwitch: func(string) ActiveEndpoint {
 		return ActiveEndpoint{Provider: "venice", BaseURL: "https://api.venice.ai/api/v1", Model: "venice-uncensored"}
 	}}
-	m, cmd := NewApp(client).switchEndpoint("venice")
+	m, cmd, _ := NewApp(client).switchEndpoint("venice")
 	if cmd != nil {
 		t.Error("a fresh cached catalog needs no fetch")
 	}
@@ -194,7 +194,7 @@ func TestEndpointSwitch_DiskCacheLoadsInACmd(t *testing.T) {
 	client := &endpointClient{onSwitch: func(string) ActiveEndpoint {
 		return ActiveEndpoint{Provider: "venice", BaseURL: srv.URL, APIKey: "k", Model: "venice-uncensored"}
 	}}
-	m, cmd := NewApp(client).switchEndpoint("venice")
+	m, cmd, _ := NewApp(client).switchEndpoint("venice")
 	if m.model != "venice-uncensored" || cmd == nil {
 		t.Fatalf("model=%q cmd=%v: the switch must defer to a Cmd", m.model, cmd != nil)
 	}
@@ -221,7 +221,7 @@ func TestSetModelForcePinsAgainstLateCatalog(t *testing.T) {
 	if m.model != "my-private-model" {
 		t.Errorf("a late catalog replaced the pinned model with %q", m.model)
 	}
-	m, _ = m.switchEndpoint("venice")
+	m, _, _ = m.switchEndpoint("venice")
 	if m.modelPinned {
 		t.Error("an endpoint switch must clear the pin")
 	}
@@ -233,7 +233,7 @@ func TestPinnedEndpointIsNotResolved(t *testing.T) {
 	client := &endpointClient{onSwitch: func(string) ActiveEndpoint {
 		return ActiveEndpoint{Provider: "venice", BaseURL: "https://api.venice.ai/api/v1", Model: "venice-uncensored", Pinned: true}
 	}}
-	m, cmd := NewApp(client).switchEndpoint("venice")
+	m, cmd, _ := NewApp(client).switchEndpoint("venice")
 	if m.model != "venice-uncensored" || cmd != nil {
 		t.Errorf("model=%q cmd=%v", m.model, cmd != nil)
 	}
@@ -347,7 +347,7 @@ func runCatalogCmds(t *testing.T, m AppModel, cmd tea.Cmd) AppModel {
 func TestEndpointSwitch_NonReportingClientOffersNoTools(t *testing.T) {
 	m := NewApp(&fakeToolLLMClient{}).WithEndpoint("openai")
 	m.skillsEnabled = true
-	m, cmd := m.switchEndpoint("work")
+	m, cmd, _ := m.switchEndpoint("work")
 	if cmd != nil {
 		t.Error("want no command for a client that cannot report its endpoint")
 	}
@@ -356,5 +356,43 @@ func TestEndpointSwitch_NonReportingClientOffersNoTools(t *testing.T) {
 	}
 	if m.endpoint != "work" {
 		t.Errorf("endpoint = %q", m.endpoint)
+	}
+}
+
+// An endpoint named after a tool-capable provider but pointing at a server
+// DetectProvider does not recognise is offered no tools: the label is not
+// the provider (Aikido 806869831). The header still shows the endpoint name.
+func TestEndpointSwitch_UnknownProviderUnderKnownLabelOffersNoTools(t *testing.T) {
+	const baseURL = "https://llm.example.test/v1"
+	client := &endpointClient{onSwitch: func(string) ActiveEndpoint {
+		return ActiveEndpoint{Provider: providers.DetectProvider(baseURL), BaseURL: baseURL, Model: "gpt-4o"}
+	}}
+	m := NewApp(client)
+	m.skillsEnabled = true
+	m, _, _ = m.switchEndpoint("openai")
+	if m.skillsEnabled {
+		t.Error("tools offered to an unknown provider because its endpoint is labelled openai")
+	}
+	if m.provider != "" {
+		t.Errorf("provider = %q, want none for an unknown server", m.provider)
+	}
+	if m.endpoint != "openai" {
+		t.Errorf("endpoint = %q, want the label kept for the header", m.endpoint)
+	}
+}
+
+// The same holds when a session restores such an endpoint.
+func TestRestoreEndpoint_UnknownProviderUnderKnownLabelOffersNoTools(t *testing.T) {
+	m := NewApp(nil)
+	m.skillsEnabled = true
+	m = m.WithEndpointAs("openai", providers.DetectProvider("https://llm.example.test/v1"))
+	if m.skillsEnabled || m.provider != "" {
+		t.Errorf("restored unknown server under label openai: skills=%v provider=%q", m.skillsEnabled, m.provider)
+	}
+	if m.endpoint != "openai" {
+		t.Errorf("endpoint = %q", m.endpoint)
+	}
+	if m = NewApp(nil).WithEndpointAs("work", "anthropic"); m.provider != "anthropic" {
+		t.Errorf("known provider under another label: provider = %q", m.provider)
 	}
 }

@@ -188,9 +188,11 @@ Set it up with:
 
     celeste config --init jev
 
-It saves your TypeSafe key to `~/.celeste/typesafe.key` (readable only by
-you; `TYPESAFE_API_KEY` works too; a pasted key is not echoed) and sets
-the three keys to `shadow` in the profile. A key already `on` stays `on`.
+This saves the TypeSafe key using the [credential policy](MIGRATING-2.1.md).
+The shared `~/.celeste/typesafe.key` holds a reference when OS storage is active.
+Explicit initialization saves `TYPESAFE_API_KEY` if set. Otherwise Celeste
+reads a key without echoing it. The three settings start in `shadow` mode.
+Any setting already `on` stays `on`.
 
 ## Third parties
 
@@ -220,7 +222,7 @@ Before anything is sent, secrets and keys are replaced with
 becomes relative to it, and any other absolute or `~` path becomes
 `<path>`.
 
-Redaction is best-effort. Delete `~/.celeste/typesafe.key` (and unset
+Redaction is best-effort. Run `celeste config --delete-typesafe-key` (and unset
 `TYPESAFE_API_KEY`) to turn Jev off everywhere.
 
 ## Status

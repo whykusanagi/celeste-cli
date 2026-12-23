@@ -21,6 +21,7 @@ import (
 	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/decide"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/hooks"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/sandbox"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/jev"
@@ -404,7 +405,7 @@ func NewRunner(cfg *config.Config, options Options, out io.Writer, errOut io.Wri
 	// IS the approval, so run in trust mode. Deny rules still apply.
 	if options.AutoApproveTools {
 		env.Trust()
-	} else if options.PromptFunc != nil {
+	} else if options.PromptFunc != nil && !options.SessionRulesOnly {
 		// The user's own prompt (the TUI modal behind /agent and
 		// /orchestrate lanes): "always allow/deny" persists, as in the chat.
 		env.PersistRules()
@@ -444,7 +445,7 @@ func NewRunner(cfg *config.Config, options Options, out io.Writer, errOut io.Wri
 	// non-reasoning grok failing to drive spawn_agent). model was resolved once,
 	// above, so this reads the same value the planner-ownership check used.
 	if provider := providers.DetectProvider(cfg.BaseURL); provider != "" {
-		if !providers.NewModelDetection(provider).SupportsTools(model) {
+		if !providers.EndpointTools(provider, cfg.BaseURL, cfg.APIKey, model) {
 			fmt.Fprintf(errOut, "⚠️  agent model %q (%s) may not support tool calling — agent/subagent work can fail or hallucinate; consider setting a tool-capable agent_model\n", model, provider)
 		}
 	}
@@ -633,6 +634,10 @@ func (r *Runner) runState(ctx context.Context, state *RunState) (*RunState, erro
 	if state == nil {
 		return nil, fmt.Errorf("run state is nil")
 	}
+	if r.env != nil {
+		selection := r.env.Shell
+		state.Shell = &selection
+	}
 	// Hook warnings raised under this run (tool hooks, Stop, compaction) go
 	// to this runner's gated sink, even from a hooks runner shared with
 	// other runners (a ParentEnv's), so they stop at Close like every
@@ -738,6 +743,9 @@ func (r *Runner) runState(ctx context.Context, state *RunState) (*RunState, erro
 			completed, err := r.handleCompletionCandidate(ctx, state)
 			if err != nil {
 				state.Status = StatusFailed
+				if errors.Is(err, shellrun.ErrUnavailable) {
+					state.Status = StatusBlocked
+				}
 				state.Error = err.Error()
 				state.UpdatedAt = time.Now()
 				_ = r.store.Save(state)
@@ -1097,10 +1105,20 @@ func (r *Runner) runVerificationPhase(ctx context.Context, state *RunState) (boo
 		Timestamp: time.Now(),
 	})
 
+	var selected shellrun.Selection
+	var policy *sandbox.Policy
+	if r.env != nil {
+		policy = &r.env.SandboxPolicy
+		selected = r.env.Shell
+	}
+	if selected.State != "" && !selected.Ready() {
+		state.StopReason = "shell_unavailable"
+		return false, shellrun.ErrUnavailable
+	}
 	allPassed := true
 	checks := make([]VerificationCheck, 0, len(state.Options.VerificationCommands))
 	for _, cmd := range state.Options.VerificationCommands {
-		check := executeVerificationCommand(ctx, state.Options.Workspace, cmd, state.Options.VerifyTimeout)
+		check := verifyWithShell(ctx, state.Options.Workspace, cmd, state.Options.VerifyTimeout, selected, policy)
 		checks = append(checks, check)
 		state.Steps = append(state.Steps, Step{
 			Turn:      state.Turn,
@@ -1144,6 +1162,9 @@ func (r *Runner) runVerificationPhase(ctx context.Context, state *RunState) (boo
 }
 
 func executeVerificationCommand(parent context.Context, workspace, command string, timeout time.Duration) VerificationCheck {
+	return verifyWithShell(parent, workspace, command, timeout, shellrun.Selection{}, nil)
+}
+func verifyWithShell(parent context.Context, workspace, command string, timeout time.Duration, selected shellrun.Selection, policy *sandbox.Policy) VerificationCheck {
 	if timeout <= 0 {
 		timeout = DefaultOptions().VerifyTimeout
 	}
@@ -1151,7 +1172,7 @@ func executeVerificationCommand(parent context.Context, workspace, command strin
 	// --verify-cmd is user-authored (trusted, so no denylist); the runner
 	// still kills its whole process group on timeout, so a go test child
 	// holding the pipe cannot keep the check open.
-	res := shellrun.Run(parent, shellrun.Options{Dir: workspace, Command: command, Timeout: timeout, MaxOutput: maxCommandOutput})
+	res := shellrun.Run(parent, shellrun.Options{Shell: selected, Policy: policy, Dir: workspace, Command: command, Timeout: timeout, MaxOutput: maxCommandOutput})
 	output := res.Output
 	if res.Err != nil {
 		output += "\n" + res.Err.Error()
@@ -1161,6 +1182,7 @@ func executeVerificationCommand(parent context.Context, workspace, command strin
 	}
 
 	return VerificationCheck{
+		Sandbox:   res.Sandbox,
 		Command:   command,
 		Passed:    res.Err == nil && !res.TimedOut && res.ExitCode == 0,
 		ExitCode:  res.ExitCode,

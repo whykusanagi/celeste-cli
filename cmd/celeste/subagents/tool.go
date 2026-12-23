@@ -65,7 +65,10 @@ func (t *SpawnAgentTool) Parameters() json.RawMessage {
 				"type": "string",
 				"description": "Unique task identifier for DAG dependency references. Other subagents can depend on this ID via depends_on."
 			},
-			"depends_on": {
+			"managed_run":{"type":"string","description":"Bind a read-only review or explore task to a current saved run ID. Use explicit task_id and submit_result. Required dependencies must share this artifact."},
+ "return_to":{"type":"string","description":"Revisit a terminal managed task under the same logical owner with a fresh task_id. Include rejection evidence in the new goal."},
+ "optional_depends_on":{"type":"array","items":{"type":"string"},"description":"Managed tasks only. Include completed results when available without waiting."},
+ "depends_on": {
 				"type": "array",
 				"items": {"type": "string"},
 				"description": "Task IDs that must complete before this subagent starts. The subagent will wait in 'waiting' state until all dependencies finish, then auto-start with their results injected into its goal context."
@@ -84,7 +87,7 @@ func (t *SpawnAgentTool) Parameters() json.RawMessage {
 			},
 			"persona": {
 				"type": "object",
-				"description": "Override the subagent's personality sliders. Omit to inherit the parent's current sliders.",
+				"description": "General only. Omit for explore and review, which always have the persona off.",
 				"properties": {
 					"preset": {
 						"type": "string",
@@ -129,8 +132,11 @@ func (t *SpawnAgentTool) ValidateInput(input map[string]any) error {
 	if !ok || goal == "" {
 		return fmt.Errorf("'goal' is required and must be a non-empty string")
 	}
-	_, err := spawnType(input)
-	return err
+	typ, err := spawnType(input)
+	if err != nil {
+		return err
+	}
+	return scopeOptions(input, &SpawnOptions{Type: typ})
 }
 
 // spawnType reads and checks the type argument: an unknown type is an
@@ -145,10 +151,8 @@ func spawnType(input map[string]any) (Type, error) {
 	if err != nil {
 		return "", err
 	}
-	// An empty or null persona asks for no override, so only a non-empty
-	// one is refused.
-	if p, has := input["persona"]; has && p != nil && !isEmptyMap(p) && (typ == TypeExplore || typ == TypeReview) {
-		return "", fmt.Errorf("explore and review subagents run with the persona off, so they take no persona override; drop 'persona' or use type general")
+	if typ != TypeGeneral && !emptyPersona(input["persona"]) {
+		return "", fmt.Errorf("explore and review subagents run with the persona off. Omit 'persona' and keep the same type")
 	}
 	return typ, nil
 }
@@ -239,9 +243,36 @@ func workspaceIdentity(ws string) (os.FileInfo, error) {
 	return r.Stat(".")
 }
 
-func isEmptyMap(v any) bool {
+// Some providers populate optional fields with their schema's zero values.
+// For read-only roles these fields are inert. Reject actual overrides,
+// malformed fields and unknown keys. General agents keep explicit zeros.
+func emptyPersona(v any) bool {
+	if v == nil {
+		return true
+	}
 	m, ok := v.(map[string]any)
-	return ok && len(m) == 0
+	if !ok {
+		return false
+	}
+	for k, value := range m {
+		switch k {
+		case "preset":
+			if value != "" {
+				return false
+			}
+		case "r18":
+			if value != false {
+				return false
+			}
+		case "flirt", "warmth", "register", "lewdness":
+			if value != 0.0 && value != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (t *SpawnAgentTool) Execute(ctx context.Context, input map[string]any, progress chan<- tools.ProgressEvent) (tools.ToolResult, error) {
@@ -259,7 +290,7 @@ func (t *SpawnAgentTool) Execute(ctx context.Context, input map[string]any, prog
 	// prompt. It used to be prepended to the goal, which left the subagent
 	// with two conflicting Voice Modulation blocks (#170).
 	var sliderOverride *config.SliderConfig
-	if persona, ok := input["persona"].(map[string]any); ok {
+	if persona, ok := input["persona"].(map[string]any); ok && typ == TypeGeneral {
 		sliderOverride = buildSliderOverride(persona)
 	}
 
@@ -309,6 +340,9 @@ func (t *SpawnAgentTool) Execute(ctx context.Context, input map[string]any, prog
 		Type:    typ,
 	}
 
+	if err := scopeOptions(input, &spawnOpts); err != nil {
+		return tools.ToolResult{Content: err.Error(), Error: true}, nil
+	}
 	// 1. Accept explicit params from the model
 	if taskID, ok := input["task_id"].(string); ok && taskID != "" {
 		spawnOpts.TaskID = taskID
@@ -330,45 +364,47 @@ func (t *SpawnAgentTool) Execute(ctx context.Context, input map[string]any, prog
 		spawnOpts.BackgroundAfter = time.Duration(ba) * time.Second
 	}
 
-	// 2. Extract task_id from goal text (grok embeds it there)
-	if spawnOpts.TaskID == "" {
-		if idx := strings.Index(goal, "task_id:"); idx >= 0 {
-			rest := goal[idx+8:]
-			end := len(rest)
-			for i, c := range rest {
-				if c == ' ' || c == '\n' || c == ',' || c == ']' || c == '}' {
-					end = i
-					break
+	if spawnOpts.ManagedRun == "" {
+		// 2. Extract task_id from goal text (grok embeds it there)
+		if spawnOpts.TaskID == "" {
+			if idx := strings.Index(goal, "task_id:"); idx >= 0 {
+				rest := goal[idx+8:]
+				end := len(rest)
+				for i, c := range rest {
+					if c == ' ' || c == '\n' || c == ',' || c == ']' || c == '}' {
+						end = i
+						break
+					}
 				}
+				spawnOpts.TaskID = strings.TrimSpace(rest[:end])
 			}
-			spawnOpts.TaskID = strings.TrimSpace(rest[:end])
 		}
-	}
 
-	// 3. Auto-assign task_id from element name if still empty
-	if spawnOpts.TaskID == "" && predictedElement != "" {
-		spawnOpts.TaskID = predictedElement
-	}
+		// 3. Auto-assign task_id from element name if still empty
+		if spawnOpts.TaskID == "" && predictedElement != "" {
+			spawnOpts.TaskID = predictedElement
+		}
 
-	// 4. Extract depends_on — explicit syntax from goal text
-	if len(spawnOpts.DependsOn) == 0 {
-		if idx := strings.Index(goal, "depends_on:["); idx >= 0 {
-			rest := goal[idx+12:]
-			endBracket := strings.Index(rest, "]")
-			if endBracket > 0 {
-				for _, part := range strings.Split(rest[:endBracket], ",") {
-					dep := strings.Trim(strings.TrimSpace(part), "'\"")
-					if dep != "" && !containsDep(spawnOpts.DependsOn, dep) {
-						spawnOpts.DependsOn = append(spawnOpts.DependsOn, dep)
+		// 4. Extract depends_on — explicit syntax from goal text
+		if spawnOpts.ManagedRun == "" && len(spawnOpts.DependsOn) == 0 {
+			if idx := strings.Index(goal, "depends_on:["); idx >= 0 {
+				rest := goal[idx+12:]
+				endBracket := strings.Index(rest, "]")
+				if endBracket > 0 {
+					for _, part := range strings.Split(rest[:endBracket], ",") {
+						dep := strings.Trim(strings.TrimSpace(part), "'\"")
+						if dep != "" && !containsDep(spawnOpts.DependsOn, dep) {
+							spawnOpts.DependsOn = append(spawnOpts.DependsOn, dep)
+						}
 					}
 				}
 			}
 		}
+
+		// 5. Auto-detect dependencies: handled inside SpawnWithOptions after
+		// registration, where it has the lock and can see all registered runs.
+
 	}
-
-	// 5. Auto-detect dependencies: handled inside SpawnWithOptions after
-	// registration, where it has the lock and can see all registered runs.
-
 	// Log DAG for visibility
 	if spawnOpts.TaskID != "" && len(spawnOpts.DependsOn) > 0 {
 		fmt.Fprintf(os.Stderr, "[DAG] %s depends_on: %v\n", spawnOpts.TaskID, spawnOpts.DependsOn)
@@ -426,6 +462,7 @@ func (t *SpawnAgentTool) Execute(ctx context.Context, input map[string]any, prog
 		return tools.ToolResult{
 			Content: bg,
 			Metadata: map[string]any{
+				"handoff":       run.Handoff,
 				"subagent_id":   run.ID,
 				"subagent_name": run.Name,
 				"element":       run.Element,

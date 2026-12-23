@@ -29,7 +29,7 @@ func TestHeaderKeepsUnverifiedMarkWhenCut(t *testing.T) {
 
 			m.header = m.header.SetModelUnverified(false).SetSkillsEnabled(false)
 			top = strings.Split(auditView(m), "\n")[0]
-			assert.Contains(t, top, " ⚠ • ", "the no-tools warning survives too: %q", top)
+			assert.Contains(t, top, " ! • ", "the no-tools warning survives too: %q", top)
 		})
 	}
 }

@@ -181,7 +181,7 @@ func TestFetchCatalog_ErrorNeverContainsKey(t *testing.T) {
 
 func TestFetchCatalog_NoCatalogProvider(t *testing.T) {
 	isolateCatalog(t)
-	for _, p := range []string{"gemini", "vertex", "local", "digitalocean", "elevenlabs", "unknown"} {
+	for _, p := range []string{"vertex", "local", "digitalocean", "elevenlabs", "unknown"} {
 		if _, err := fetchCatalog(context.Background(), p, "http://127.0.0.1:1", "k"); err == nil {
 			t.Errorf("%s has no catalog; fetch must fail without a request", p)
 		}

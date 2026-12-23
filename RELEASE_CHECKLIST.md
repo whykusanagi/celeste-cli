@@ -78,6 +78,7 @@ git diff main...HEAD | grep -iE 'api[_-]?key|secret|token|password|PRIVATE KEY' 
 - [ ] Version-dependent tests assert against the version constant, not a literal (so the auto-bump doesn't break CI)
 - [ ] Merge to `main` → review the release-please PR's generated CHANGELOG + version → merge it (no tag or release is created)
 - [ ] **Release dry run** on the release-please branch or `main`: Actions → Release → Run workflow (or `gh workflow run release.yml --ref <branch>`). It builds all five binaries with CGo on their own runners and smoke-tests each one (`--version`, `index selfcheck`, `persona verify`, link check) without a tag. Nothing leaves the runners: no artifacts, no release. Every `Build` job must be green before tagging.
+- [ ] In the dry run for the commit being tagged, confirm **Build windows-amd64 → Windows credentials, rollback and recovery** passed. Record the run URL and commit. This [Windows check](docs/WINDOWS-2.1-TEST.md#windows-release-check) uses generated credentials and simulated providers. The tag build repeats it before upload.
 - [ ] **[owner]** Sign and push the tag on the merge commit with the signing subkey, then check it:
   ```bash
   git fetch origin
@@ -98,7 +99,7 @@ git diff main...HEAD | grep -iE 'api[_-]?key|secret|token|password|PRIVATE KEY' 
   ```
 - [ ] `./scripts/verify.sh <artifact>` passes end-to-end → **"Good signature"**
 - [ ] Primary fingerprint cross-checks against `https://github.com/whykusanagi.gpg`
-- [ ] Multi-platform artifacts present (linux/darwin/windows × amd64/arm64)
+- [ ] Five archives present (Linux and macOS on amd64 and arm64, Windows on amd64)
 - [ ] Install path works (`curl … | bash`, or `make install`)
 
 ## 7. Post-release
@@ -115,6 +116,16 @@ The maintainer's W7 release plan holds the full lists; work them from there rath
 - [ ] **v1.16.1** (the last 1.x release, from `release/1.x`) publishes **after** v2.0.0 and with `make_latest: false`, so `https://github.com/whykusanagi/celeste-cli/releases/latest` (what `celeste update` reads) keeps pointing at v2.0.0. Check the redirect after it publishes.
 
 ---
+
+## 2.1.0 release checks
+
+- [ ] Record the exact candidate SHA and the corresponding full CI run. Verify the Linux, macOS, Windows and pure-Go jobs, including recovery tests and the Windows credential check. Keep results from private previews separate.
+- [ ] Check the Dependabot alerts API independently of dependency PRs and `govulncheck`. Record disabled alerts as unknown. Reconcile superseded PRs against the versions on main.
+- [ ] Compare the release notes with [the feature guide](docs/WHATS-NEW-2.1.md) and the [remaining issue evidence](docs/ROADMAP.md).
+- [ ] Test [first-use credential migration and downgrade](docs/MIGRATING-2.1.md) using isolated OS accounts. Private test builds require explicit opt-in.
+- [ ] Run [offline and interactive checks](docs/TEST-BUILDS.md) against the exact artifacts. Record hashes. Separate [Windows offline results](docs/WINDOWS-2.1-TEST.md) from installer, live provider and credential tests.
+- [ ] Verify that a small project indexes, a large project defers without creating a database and an explicit update succeeds.
+- [ ] Confirm [review outcomes and interrupted-edit recovery](docs/MANAGED-RUNS.md) in a disposable workspace.
 
 ## Project-specific notes
 **celeste-cli**: adding a provider touches several enumerations; update ALL of them:

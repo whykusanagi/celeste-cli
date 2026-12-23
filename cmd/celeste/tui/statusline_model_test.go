@@ -13,7 +13,7 @@ import (
 // segment separators), or "" when there is none.
 func statusLineRow(frame string) string {
 	for _, l := range strings.Split(frame, "\n") {
-		if strings.Contains(l, " │ ") && strings.Contains(l, "⚙") {
+		if strings.Contains(l, " │ ") && strings.Contains(l, "tools") {
 			return l
 		}
 	}

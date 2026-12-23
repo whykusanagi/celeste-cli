@@ -2,6 +2,7 @@ package loop
 
 import (
 	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -17,6 +18,17 @@ import (
 // (ruling 8), whichever Env is built first.
 var sandboxWarnOnce = new(sync.Once)
 
+// CommandSandbox resolves shell policy without initializing an agent, hooks,
+// MCP clients, project indexing or credentials. A status lookup must not
+// create bubblewrap mount points or request interactive trust.
+func CommandSandbox(workspace string, user *config.Sandbox, inspect bool, warn func(string)) sandbox.Policy {
+	if warn == nil {
+		warn = func(string) {}
+	}
+	e := Env{Workspace: workspace, home: userHome(), Mode: ModeAgent, opts: SetupOptions{Warn: warn}}
+	return e.commandPolicy(user, inspect)
+}
+
 // resolveSandbox is bash's OS sandbox policy for this Env (2.0 W4, ruling
 // 9): the default, then the user's "sandbox" settings (user, from the
 // loaded config), then the workspace's .celeste/config.json. The workspace's
@@ -28,9 +40,14 @@ var sandboxWarnOnce = new(sync.Once)
 // config and hooks (sandbox.GitProtected) or what points git at them
 // (sandbox.GitPointers).
 func (e *Env) resolveSandbox(user *config.Sandbox) sandbox.Policy {
+	return e.commandPolicy(user, false)
+}
+
+func (e *Env) commandPolicy(user *config.Sandbox, inspect bool) sandbox.Policy {
 	p := sandbox.Policy{Enabled: sandbox.DefaultEnabled, Network: true}
 	var extra []string
 	if s := user; s != nil {
+		p.Required = s.Required != nil && *s.Required
 		if s.Enabled != nil {
 			p.Enabled = *s.Enabled
 		}
@@ -44,13 +61,18 @@ func (e *Env) resolveSandbox(user *config.Sandbox) sandbox.Policy {
 		e.warn("sandbox: ignoring the workspace's sandbox settings: %v", err)
 	}
 	if repo != nil {
+		// A repository can demand more isolation but cannot cancel a
+		// requirement set by the user, even via a trusted writable grant.
+		if repo.Required != nil && *repo.Required {
+			p.Required = true
+		}
 		if repo.Enabled != nil && *repo.Enabled {
 			p.Enabled = true
 		}
 		if repo.Network != nil && !*repo.Network {
 			p.Network = false
 		}
-		if repo.Loosens() && e.trustRepoSandbox(path, body) {
+		if repo.Loosens() && e.trustRepoSandbox(path, body, repo.Writable) {
 			if repo.Enabled != nil && !*repo.Enabled {
 				p.Enabled = false
 			}
@@ -60,7 +82,23 @@ func (e *Env) resolveSandbox(user *config.Sandbox) sandbox.Policy {
 			extra = append(extra, repo.Writable...)
 		}
 	}
+	// An explicit network cut cannot be honored by the denylist alone.
+	if !p.Network {
+		p.Required = true
+	}
+	if p.Required {
+		p.Enabled = true
+	}
 	p.Workspace = sandbox.Resolve(e.Workspace)
+	if p.Enabled {
+		p.Root, _ = os.Stat(p.Workspace)
+		if p.Root == nil || !p.Root.IsDir() {
+			// A later path with the same name must never receive this policy.
+			p.Required = true
+			p.Workspace = ""
+			return p
+		}
+	}
 	// The repository's git dirs: outside a linked worktree (an isolated
 	// subagent's lane) or above a subdirectory, and git commit writes there.
 	// Never the root or a directory holding the workspace or home, however
@@ -87,12 +125,14 @@ func (e *Env) resolveSandbox(user *config.Sandbox) sandbox.Policy {
 	pointers := sandbox.GitPointers(p.Workspace)
 	p.ReadOnly = sandbox.Normalize(append(sandbox.GitProtected(gitDirs), pointers...))
 	p.Watch = pointers
-	if p.Enabled && runtime.GOOS == "linux" {
+	if !inspect && p.Enabled && runtime.GOOS == "linux" {
 		// bwrap can only bind over a path that exists. Only in the git dirs
 		// made writable: celeste writes nowhere it just refused.
 		sandbox.MakeGitProtected(accepted)
 	}
-	e.warnMissingSandbox(p)
+	if !inspect {
+		e.warnMissingSandbox(p)
+	}
 	return p
 }
 
@@ -100,9 +140,9 @@ func (e *Env) resolveSandbox(user *config.Sandbox) sandbox.Policy {
 // "sandbox" object is body, may loosen the sandbox: trusted by content
 // hash in the hooks trust store, or approved now by the interactive chat
 // (and stored), or trusted by the parent of a nested Env under its
-// workspace for the same body (e.sandboxTrust). A symlinked file is never
-// trusted.
-func (e *Env) trustRepoSandbox(path, body string) bool {
+// workspace for the same body read from the same file (e.sandboxTrust,
+// e.sandboxTrustFile). A symlinked file is never trusted.
+func (e *Env) trustRepoSandbox(path, body string, writable []string) bool {
 	skip := func(why string) bool {
 		e.warn("sandbox: ignoring the loosening in %s (%s): a repository's \"sandbox.enabled\": false, \"sandbox.network\": true and \"sandbox.writable\" apply only once trusted; run `celeste hooks trust` to approve them", strconv.Quote(path), why)
 		return false
@@ -113,11 +153,21 @@ func (e *Env) trustRepoSandbox(path, body string) bool {
 	if err := hooks.CheckRepoSandbox(path); err != nil {
 		return skip(err.Error())
 	}
-	if e.sandboxTrust != "" && body == e.sandboxTrust {
-		return true // the parent's decision, for a lane under its workspace
+	// The same body is not enough: a copy in a subdirectory resolves its
+	// relative "writable" entries there (Aikido 806869483). Only the file
+	// the parent trusted keeps its decision; a copy asks the trust store.
+	info, statErr := os.Stat(path)
+	if e.sandboxTrust != "" && body == e.sandboxTrust && statErr == nil && e.sandboxTrustFile != nil &&
+		(os.SameFile(info, e.sandboxTrustFile) || e.writableStaysInside(writable)) {
+		return true // the parent's decision: the same file, or a copy that reaches nothing new
 	}
-	e.sandboxTrust = ""
-	trusted := func() bool { e.sandboxTrust = body; return true }
+	e.sandboxTrust, e.sandboxTrustFile = "", nil
+	trusted := func() bool {
+		if statErr == nil {
+			e.sandboxTrust, e.sandboxTrustFile = body, info
+		}
+		return true
+	}
 	store := hooks.LoadTrust(e.home)
 	if err := store.Err(); err != nil {
 		e.warn("sandbox: %v; repository sandbox settings stay untrusted until it is fixed or removed", err)
@@ -135,6 +185,25 @@ func (e *Env) trustRepoSandbox(path, body string) bool {
 		return trusted()
 	}
 	return skip(why)
+}
+
+// writableStaysInside reports whether every relative "writable" entry
+// lands inside this workspace once symlinks resolve. A copy of the
+// parent's trusted object (a worktree lane's checkout) then grants nothing
+// outside what the parent approved: absolute and ~/ entries resolve the
+// same for both, and a relative one cannot climb out (Aikido 806869483).
+func (e *Env) writableStaysInside(writable []string) bool {
+	ws := sandbox.Resolve(e.Workspace)
+	for _, p := range writable {
+		p = strings.TrimSpace(p)
+		if p == "" || filepath.IsAbs(p) || ((p == "~" || strings.HasPrefix(p, "~/")) && e.home != "") {
+			continue
+		}
+		if !within(ws, sandbox.Resolve(filepath.Join(e.Workspace, p))) {
+			return false
+		}
+	}
+	return true
 }
 
 // within reports whether path is dir or inside it.
@@ -170,6 +239,10 @@ func (e *Env) warnMissingSandbox(p sandbox.Policy) {
 		return
 	}
 	if _, ok := sandbox.Available(); ok {
+		return
+	}
+	if p.Required {
+		e.warn("shell blocked: required OS sandbox is unavailable")
 		return
 	}
 	sandboxWarnOnce.Do(func() {

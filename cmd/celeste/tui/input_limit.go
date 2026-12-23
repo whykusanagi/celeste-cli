@@ -44,13 +44,22 @@ var inputNoticeStyle = lipgloss.NewStyle().Foreground(ColorWarning)
 // clipboardPasteMsg carries the clipboard text Ctrl+V read, so it goes
 // through the input's limit instead of the textarea's silent cut.
 type clipboardPasteMsg struct {
-	text string
-	err  error
+	request *clipboardRequest
+	text    string
+	err     error
 }
 
-func readClipboard() tea.Msg {
-	s, err := clipboard.ReadAll()
-	return clipboardPasteMsg{text: s, err: err}
+// Distinct, non-zero-size identities prevent a delayed OS clipboard
+// result from being inserted after a submit, cancellation or replacement.
+type clipboardRequest struct{ pending bool }
+
+func (m InputModel) requestClipboard() (InputModel, tea.Cmd) {
+	req := &clipboardRequest{true}
+	m.clipboard = req
+	return m, func() tea.Msg {
+		s, err := clipboard.ReadAll()
+		return clipboardPasteMsg{text: s, err: err, request: req}
+	}
 }
 
 // inputLimitFor is the input's character limit for a context window of
@@ -142,6 +151,10 @@ func (m *InputModel) refreshSuggestions() {
 	if m.used < 0 {
 		value := m.textArea.Value()
 		m.used = utf8.RuneCountInString(value)
+		if value == "" {
+			m.multilinePaste = false
+			m.pastedInfo = ""
+		}
 		m.suggestions = computeSuggestions(value)
 	} else if m.used > suggestionScanLimit {
 		m.suggestions = nil
@@ -194,6 +207,8 @@ func (m *InputModel) restoreBurstBase() {
 // valueReplaced records that the input was set or cleared other than by
 // an insertion: its size is unknown until counted, and no burst runs on.
 func (m *InputModel) valueReplaced() {
+	m.clipboard = nil
+	m.rapidText = 0
 	m.used = -1
 	m.burstBaseOK = false
 }
@@ -261,6 +276,7 @@ func (m *InputModel) admit(runes []rune, bracketed bool) bool {
 // clearNotice drops the notice and the overflow, once the input is sent
 // or cleared.
 func (m *InputModel) clearNotice() {
+	m.multilinePaste = false
 	m.notice = ""
 	m.overflowAt = time.Time{}
 	m.tailArmed = false

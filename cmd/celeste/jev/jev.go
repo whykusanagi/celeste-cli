@@ -16,10 +16,11 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 )
 
 const (
@@ -55,8 +56,9 @@ func NewFromEnv() (*Client, error) {
 	key := strings.TrimSpace(os.Getenv("TYPESAFE_API_KEY"))
 	if key == "" {
 		if home, err := os.UserHomeDir(); err == nil {
-			if b, err := os.ReadFile(filepath.Join(home, ".celeste", "typesafe.key")); err == nil {
-				key = strings.TrimSpace(string(b))
+			key, err = config.ReadTypeSafeKey(home)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}

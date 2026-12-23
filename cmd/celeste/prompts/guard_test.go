@@ -7,7 +7,7 @@ import (
 
 // The spec's own numbers: at the unknown-local default of 8,192 tokens chat
 // gets lite; with a configured 65,536 window, chat gets full. The test
-// persona's sizes match the real builds' (full ~10.5k, spine ~6k, lite ~3k).
+// persona stresses the larger historical sizes (full ~10.5k, spine ~6k, lite ~3k).
 func TestGuardSpecWindows(t *testing.T) {
 	personaHome(t)
 	for _, tc := range []struct {
@@ -45,7 +45,7 @@ func TestGuardStepsOneLevelAtATime(t *testing.T) {
 }
 
 // Lite stays while it fits in half the window, even over a quarter (W5
-// ruling 1: the built lite is ~3k tokens). Below that the floor is off:
+// ruling 1: the synthetic lite is ~3k tokens). Below that the floor is off:
 // identity, the honesty rule and the voice boundary, never nothing.
 func TestGuardFloorIsOff(t *testing.T) {
 	personaHome(t)

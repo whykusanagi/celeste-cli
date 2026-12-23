@@ -33,7 +33,6 @@ func TestBashRiskLevelRatesTheCommand(t *testing.T) {
 		`timeout 5 go test ./...`,
 		`watch -n 1 git status`,
 		`bash -c 'echo hi'`,
-		`bash script.sh`,
 		`kubectl get pods`,
 		`docker ps`,
 		`terraform plan`,
@@ -145,7 +144,9 @@ func TestRegistryPromptCarriesBashRiskLevel(t *testing.T) {
 // Aikido 806869720: a shell reading its script from stdin is rated
 // destructive however the input is spelled (an attached or numbered
 // redirect, a heredoc or here-string), and an option's value is not taken
-// for a script file. A shell given a script file or -c is not.
+// for a script file. A shell given -c is not: its command line is walked.
+// Aikido 806869573: nor is a script file inspected, so a shell given one
+// (or source / . of one) is rated destructive too.
 func TestBashRiskLevelStdinScriptForms(t *testing.T) {
 	b := NewBashTool(t.TempDir(), nil)
 	for _, cmd := range []string{
@@ -157,16 +158,29 @@ func TestBashRiskLevelStdinScriptForms(t *testing.T) {
 		"bash >log",
 		"bash <<'EOF'\necho hi\nEOF",
 		"bash <<< 'echo hi'",
+		"bash script.sh",
+		"bash ./x.sh",
+		"sh ./x.sh",
+		"zsh x",
+		"dash x.sh arg",
+		"/bin/bash -e ./x.sh",
+		"bash script.sh <input",
+		"bash -o pipefail script.sh",
+		"bash --rcfile rc script.sh",
+		"bash -- x.sh",
+		"echo ok && bash ./x.sh",
+		"source ./x.sh",
+		". ./x.sh",
+		"sudo bash x.sh",
 	} {
 		if got := b.RiskLevel(map[string]any{"command": cmd}); got != "destructive" {
 			t.Errorf("RiskLevel(%q) = %q, want destructive", cmd, got)
 		}
 	}
 	for _, cmd := range []string{
-		"bash script.sh <input",
-		"bash -o pipefail script.sh",
-		"bash --rcfile rc script.sh",
 		"bash -c 'echo hi' <input",
+		"bash -lc 'echo hi'",
+		"sh -c 'echo hi' x.sh",
 	} {
 		if got := b.RiskLevel(map[string]any{"command": cmd}); got != "write" {
 			t.Errorf("RiskLevel(%q) = %q, want write", cmd, got)

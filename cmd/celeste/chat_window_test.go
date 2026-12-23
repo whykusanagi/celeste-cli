@@ -134,7 +134,7 @@ func TestChatPersonaNoticeIsInfo(t *testing.T) {
 	if countSystem(m, prompts.NoticePrefix+"Persona: using the lite profile") != 1 {
 		t.Fatal("the turn's persona notice is not one info line")
 	}
-	if countSystem(m, "⚠ Persona:") != 0 {
+	if countSystem(m, "Warning: Persona:") != 0 {
 		t.Fatal("the persona notice shows as a warning")
 	}
 }

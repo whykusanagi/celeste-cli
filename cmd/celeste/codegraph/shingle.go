@@ -16,6 +16,11 @@ import (
 // Pass "" for lang to apply only the universal set — this is the right
 // choice for callers that don't know the file's language.
 func ShinglesForSymbol(sym Symbol, source []byte, lang string) []string {
+	return shinglesFromLines(sym, strings.Split(string(source), "\n"), lang)
+}
+
+// Indexing computes line boundaries once per file, not twice per symbol.
+func shinglesFromLines(sym Symbol, source []string, lang string) []string {
 	var shingles []string
 
 	// 1. Name parts (split camelCase/snake_case)
@@ -179,7 +184,7 @@ var identifierRegex = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 
 // extractBodyIdentifiers finds the most frequently referenced identifiers in
 // a function body. Returns split parts of the top 20 identifiers.
-func extractBodyIdentifiers(source []byte, sym Symbol) []string {
+func extractBodyIdentifiers(source []string, sym Symbol) []string {
 	// Find the approximate body of the symbol in source
 	body := findSymbolBody(source, sym)
 	if body == "" {
@@ -209,7 +214,7 @@ func extractBodyIdentifiers(source []byte, sym Symbol) []string {
 	for i := 0; i < len(entries) && i < 20; i++ {
 		maxIdx := i
 		for j := i + 1; j < len(entries); j++ {
-			if entries[j].count > entries[maxIdx].count {
+			if entries[j].count > entries[maxIdx].count || (entries[j].count == entries[maxIdx].count && entries[j].name < entries[maxIdx].name) {
 				maxIdx = j
 			}
 		}
@@ -229,14 +234,13 @@ func extractBodyIdentifiers(source []byte, sym Symbol) []string {
 }
 
 // findSymbolBody extracts the approximate body text for a symbol from source.
-func findSymbolBody(source []byte, sym Symbol) string {
-	lines := strings.Split(string(source), "\n")
+func findSymbolBody(lines []string, sym Symbol) string {
+
 	if sym.Line <= 0 || sym.Line > len(lines) {
 		return ""
 	}
 
-	// Start from the symbol's line, read until we hit a closing brace
-	// at the same or lesser indentation, or for 50 lines max.
+	// This approximation includes up to 50 lines from the declaration.
 	start := sym.Line - 1
 	end := start + 50
 	if end > len(lines) {
@@ -247,8 +251,8 @@ func findSymbolBody(source []byte, sym Symbol) string {
 }
 
 // extractCommentTokens finds comment text near a symbol and extracts keywords.
-func extractCommentTokens(source []byte, sym Symbol) []string {
-	lines := strings.Split(string(source), "\n")
+func extractCommentTokens(lines []string, sym Symbol) []string {
+
 	if sym.Line <= 0 || sym.Line > len(lines) {
 		return nil
 	}

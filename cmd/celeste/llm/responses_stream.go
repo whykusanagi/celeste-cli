@@ -77,12 +77,17 @@ func readResponses(stream responsesEvents, emit func(StreamEvent)) (responsesTur
 			emit(StreamEvent{Type: EventContentDelta, ContentDelta: ev.Delta})
 		case openai.ResponseStreamEventOutputItemAdded:
 			if ev.Item != nil && ev.Item.Type == "function_call" {
+				if err := checkToolCallIndex(len(calls)); err != nil {
+					return turn, err
+				}
 				calls[ev.Item.ID] = &pending{callID: ev.Item.CallID, name: ev.Item.Name}
 				emit(StreamEvent{Type: EventToolUseStart, ToolUseID: ev.Item.CallID, ToolName: ev.Item.Name})
 			}
 		case openai.ResponseStreamEventFunctionArgumentsDelta:
 			if p := calls[ev.ItemID]; p != nil {
-				p.args += ev.Delta
+				if err := appendToolArgs(&p.args, ev.Delta); err != nil {
+					return turn, err
+				}
 				emit(StreamEvent{Type: EventToolUseInputDelta, ToolUseID: p.callID, InputDelta: ev.Delta})
 			}
 		case openai.ResponseStreamEventOutputItemDone:
@@ -97,6 +102,9 @@ func readResponses(stream responsesEvents, emit func(StreamEvent)) (responsesTur
 				if p == nil {
 					emit(StreamEvent{Type: EventToolUseStart, ToolUseID: ev.Item.CallID, ToolName: ev.Item.Name})
 					p = &pending{}
+				}
+				if err := checkToolCallIndex(len(turn.calls)); err != nil {
+					return turn, err
 				}
 				args := ev.Item.Arguments
 				if args == "" {

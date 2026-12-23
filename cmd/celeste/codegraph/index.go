@@ -3,7 +3,9 @@ package codegraph
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -12,8 +14,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/privfs"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/realroot"
@@ -68,6 +72,11 @@ type SearchResult struct {
 
 // Indexer manages the code graph lifecycle: build, update, and query.
 type Indexer struct {
+	// Automatic refresh, nested sessions and graph tools share this hold.
+	// A manual update clears it only after a successful commit.
+	deferred  atomic.Pointer[IndexDeferral]
+	pending   atomic.Pointer[pendingIndex]
+	closed    bool // protected by buildMu
 	workspace string
 	// realWorkspace is workspace resolved when the indexer was made.
 	// Source is read through it (readConfined), so the workspace or a
@@ -213,6 +222,10 @@ func (idx *Indexer) persistHasherSeeds() error {
 func (idx *Indexer) Close() error {
 	idx.buildMu.Lock()
 	defer idx.buildMu.Unlock()
+	idx.closed = true
+	if idx.Pending() {
+		return nil
+	}
 	if idx.tsParser != nil {
 		idx.tsParser.Close()
 		idx.tsParser = nil
@@ -226,6 +239,9 @@ func (idx *Indexer) Close() error {
 
 // Store returns the underlying store for direct queries (used by tools).
 func (idx *Indexer) Store() *Store {
+	if idx.Pending() {
+		return nil
+	}
 	return idx.store
 }
 
@@ -252,6 +268,9 @@ func (idx *Indexer) BuildWithContext(ctx context.Context) error {
 	}
 	idx.buildMu.Lock()
 	defer idx.buildMu.Unlock()
+	if err := idx.openPending(ctx); err != nil {
+		return err
+	}
 	// Another Indexer on this database may be building or updating; wait
 	// for it (bounded) rather than empty the graph under it (#392).
 	lock, err := idx.acquireIndexLock(ctx, true)
@@ -259,7 +278,11 @@ func (idx *Indexer) BuildWithContext(ctx context.Context) error {
 		return err
 	}
 	defer lock.unlock()
-	return idx.buildLocked(ctx)
+	err = idx.buildLocked(ctx)
+	if err == nil {
+		idx.deferred.Store(nil)
+	}
+	return err
 }
 
 // buildLocked is BuildWithContext with buildMu and the index lock held. A full build starts
@@ -273,9 +296,18 @@ func (idx *Indexer) buildLocked(ctx context.Context) error {
 		return err
 	}
 	defer closePass()
-	files, err := idx.walkSourceFiles()
+	reportProgress(ctx, "Scanning workspace")
+	files, err := idx.walkSourceFilesContext(ctx, false)
 	if err != nil {
 		return fmt.Errorf("walk files: %w", err)
+	}
+	return idx.buildFiles(ctx, files)
+}
+
+// buildFiles runs under the same locks and confined root as the walk.
+func (idx *Indexer) buildFiles(ctx context.Context, files []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// Mark the build unfinished before the graph is emptied; the mark is
 	// cleared only after the last pass commits (#388). ResetGraph stamps
@@ -292,22 +324,25 @@ func (idx *Indexer) buildLocked(ctx context.Context) error {
 	// Pass 1: store all symbols, MinHash, tokens, LSH bands, and file records.
 	// Collect raw edges for deferred resolution in pass 2. Go files are
 	// handled together afterwards by the type-checked Go pass.
+	reportProgress(ctx, "Indexing symbols")
 	var allRawEdges []RawEdge
 	var goFiles []string
-	for i, path := range files {
-		if i&63 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+	for _, path := range files {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if DetectLanguage(path) == "go" {
 			goFiles = append(goFiles, path)
 			continue
 		}
-		raw, err := idx.indexFileSymbols(path)
+		result, err := idx.parseFile(path)
 		if err != nil {
-			// Log but don't fail on individual file errors
+			// Keep going on unsupported or unreadable input.
 			continue
+		}
+		raw, err := idx.storeParsedFile(path, result)
+		if err != nil {
+			return err
 		}
 		allRawEdges = append(allRawEdges, raw...)
 	}
@@ -322,7 +357,19 @@ func (idx *Indexer) buildLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	idx.resolveAndStoreEdges(allRawEdges)
+	reportProgress(ctx, "Resolving calls")
+	// The reset left no edges to preserve. Resolve in bounded chunks and
+	// commit once instead of committing one SQLite transaction per edge.
+	var edges []Edge
+	for start := 0; start < len(allRawEdges); start += 1024 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		edges = append(edges, idx.resolveEdges(allRawEdges[start:min(start+1024, len(allRawEdges))])...)
+	}
+	if err := idx.store.ReplaceNonGoEdges(ctx, edges, nil); err != nil {
+		return err
+	}
 
 	if len(goFiles) > 0 {
 		if err := idx.indexGo(ctx, goFiles, nil); err != nil {
@@ -346,7 +393,8 @@ func (idx *Indexer) buildLocked(ctx context.Context) error {
 	// we just wrote. This is a single aggregation pass over the table
 	// and produces the df/idf values used for BM25 scoring at query
 	// time. Cheap compared to the indexing work we just finished.
-	if _, err := idx.store.RebuildTokenStats(); err != nil {
+	reportProgress(ctx, "Refreshing search statistics")
+	if _, err := idx.store.rebuildTokenStats(ctx); err != nil {
 		return fmt.Errorf("rebuild token stats: %w", err)
 	}
 
@@ -369,11 +417,58 @@ func (idx *Indexer) Update() error {
 // re-indexed files so an incremental update started under a tool deadline can
 // abort instead of re-parsing the whole repo (task 349f1f14 complement).
 func (idx *Indexer) UpdateWithContext(ctx context.Context) error {
+	return idx.update(ctx, 0)
+}
+
+// Automatic indexing is opportunistic. Large projects can still be
+// indexed explicitly, including via /index update or celeste index.
+const (
+	maxAutomaticFiles = 8192
+	maxAutomaticBytes = 64 << 20
+)
+
+// IndexDeferral is the reason an automatic scan was paused. The scan
+// stops at the first exceeded limit, so never present a total estimate.
+type IndexDeferral string
+
+const (
+	ErrAutomaticLimit IndexDeferral = "Over 8,192 source files"
+	ErrAutomaticSize  IndexDeferral = "Over 64 MiB of source"
+	IndexTimedOut     IndexDeferral = "Startup index timed out"
+)
+
+func (d IndexDeferral) Error() string {
+	return string(d) + ". Automatic indexing deferred. Run celeste index in the project to continue."
+}
+
+func (idx *Indexer) IndexDeferral() IndexDeferral {
+	if reason := idx.deferred.Load(); reason != nil {
+		return *reason
+	}
+	return ""
+}
+
+// DeferAutomatic pauses implicit work for this indexer only.
+func (idx *Indexer) DeferAutomatic(reason IndexDeferral) {
+	idx.deferred.Store(&reason)
+}
+
+func (idx *Indexer) UpdateAutomatic(ctx context.Context) error {
+	return idx.update(ctx, maxAutomaticFiles)
+}
+
+func (idx *Indexer) update(ctx context.Context, maxFiles int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	idx.buildMu.Lock()
 	defer idx.buildMu.Unlock()
+	if d := idx.IndexDeferral(); maxFiles > 0 && d != "" {
+		return d
+	}
+	if err := idx.openPending(ctx); err != nil {
+		return err
+	}
 	// Another Indexer on this database is building or updating: skip
 	// rather than race it (#392). Its run brings the index up to date.
 	lock, err := idx.acquireIndexLock(ctx, false)
@@ -381,16 +476,33 @@ func (idx *Indexer) UpdateWithContext(ctx context.Context) error {
 		return err
 	}
 	defer lock.unlock()
-	return idx.updateLocked(ctx)
+	err = idx.updateLocked(ctx, maxFiles)
+	var reason IndexDeferral
+	if errors.As(err, &reason) {
+		idx.DeferAutomatic(reason)
+	} else if err == nil && maxFiles == 0 {
+		idx.deferred.Store(nil)
+	}
+	return err
 }
 
 // updateLocked is UpdateWithContext with buildMu and the index lock held.
-func (idx *Indexer) updateLocked(ctx context.Context) error {
+func (idx *Indexer) updateLocked(ctx context.Context, maxFiles int) error {
 	closePass, err := idx.openPass()
 	if err != nil {
 		return err
 	}
 	defer closePass()
+	// Reject oversized automatic scans before reading all stored rows,
+	// migrating, resetting or deleting anything. Never apply a partial walk.
+	reportProgress(ctx, "Checking files")
+	currentFiles, err := idx.walkLimited(ctx, false, maxFiles)
+	if err != nil {
+		return fmt.Errorf("walk files: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// A full build that never finished left file records whose hashes
 	// match while edges are missing (#388). The graph is not emptied and
 	// rebuilt: on a repo whose build outlasts each run (an Env closed
@@ -406,7 +518,7 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 	if len(indexedFiles) == 0 {
 		// Nothing to keep: an empty index (or a build cancelled before it
 		// stored a file) gets the two-pass Build.
-		return idx.buildLocked(ctx)
+		return idx.buildFiles(ctx, currentFiles)
 	}
 	// An index written by an older graph version (or never stamped: v1.16)
 	// becomes an unfinished build of this version in one step: its Go rows
@@ -467,11 +579,6 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 		indexedMap[f.Path] = f
 	}
 
-	// Walk current files
-	currentFiles, err := idx.walkSourceFiles()
-	if err != nil {
-		return fmt.Errorf("walk files: %w", err)
-	}
 	currentSet := make(map[string]bool)
 	for _, f := range currentFiles {
 		currentSet[f] = true
@@ -480,6 +587,9 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 	// Delete symbols for removed files
 	goRemoved := false
 	for path := range indexedMap {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !currentSet[path] {
 			if DetectLanguage(path) == "go" && !goRemoved {
 				// Once the file record is gone nothing else says the Go
@@ -489,19 +599,20 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 				}
 				goRemoved = true
 			}
-			_ = idx.store.DeleteFileSymbols(path)
-			_ = idx.store.DeleteFile(path)
+			if err := idx.store.DeleteFileSymbols(path); err != nil {
+				return err
+			}
+			if err := idx.store.DeleteFile(path); err != nil {
+				return err
+			}
 		}
 	}
 
 	// Index new or changed files. Changed Go files are collected and
-	// re-indexed together by the Go pass, which needs whole packages. ctx
-	// is checked every 64 re-indexed files (and every 1024 scanned ones),
-	// so a cancelled run still stores a stride of new files and the next
-	// one carries on from there.
+	// re-indexed together by the Go pass, which needs whole packages.
+	// Stop between files. Completed files are kept for the next update.
 	var goFiles []string
 	goChanged := map[string]bool{}
-	reindexed := 0
 	// While recovering, the raw edges of the files this run re-indexes are
 	// kept, so the re-resolve below does not parse them a second time.
 	// keptFiles are the non-Go files it could not read or parse: they keep
@@ -517,11 +628,9 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 		keptFiles = map[string]bool{}
 		droppedEdges = map[string][]fileEdge{}
 	}
-	for i, path := range currentFiles {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+	for _, path := range currentFiles {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		isGo := DetectLanguage(path) == "go"
 		if isGo {
@@ -544,12 +653,6 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 			goChanged[path] = true
 			continue
 		}
-		if reindexed&63 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		reindexed++
 		// Re-index this file. While recovering, its edges are resolved
 		// with every other file's below, as a build's pass 2 does.
 		if recovering {
@@ -564,6 +667,9 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 				keptFiles[path] = true
 				continue
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			incoming, err := idx.store.incomingNonGoEdges(path)
 			if err != nil {
 				return fmt.Errorf("read edges into %s: %w", path, err)
@@ -573,14 +679,21 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 					droppedEdges[e.SourceFile] = append(droppedEdges[e.SourceFile], e)
 				}
 			}
-			_ = idx.store.DeleteFileSymbols(path)
-			recoveredEdges[path] = idx.storeParsedFile(path, res)
+			if err := idx.store.DeleteFileSymbols(path); err != nil {
+				return err
+			}
+			recoveredEdges[path], err = idx.storeParsedFile(path, res)
+			if err != nil {
+				return err
+			}
 			delete(droppedEdges, path) // its parse has them
 			continue
 		}
-		_ = idx.store.DeleteFileSymbols(path)
+		if err := idx.store.DeleteFileSymbols(path); err != nil {
+			return err
+		}
 		if err := idx.indexFile(path); err != nil {
-			continue
+			return err
 		}
 	}
 	if recovering {
@@ -619,7 +732,8 @@ func (idx *Indexer) updateLocked(ctx context.Context) error {
 	// reflect the current symbol_tokens contents. Re-running is cheap
 	// (single aggregation pass) and keeps scoring consistent even when
 	// only a handful of files changed.
-	if _, err := idx.store.RebuildTokenStats(); err != nil {
+	reportProgress(ctx, "Refreshing search statistics")
+	if _, err := idx.store.rebuildTokenStats(ctx); err != nil {
 		return fmt.Errorf("rebuild token stats: %w", err)
 	}
 
@@ -665,8 +779,8 @@ func (idx *Indexer) reresolveNonGoEdges(ctx context.Context, files []string, rec
 	keepFile := func(path string) {
 		keep = append(keep, path)
 		for _, e := range rec.dropped[path] {
-			src, ok1 := idx.store.symbolIDInFile(e.SourceName, e.SourceScope, e.SourceFile)
-			dst, ok2 := idx.store.symbolIDInFile(e.TargetName, e.TargetScope, e.TargetFile)
+			src, ok1 := idx.store.symbolIDInFile(e.SourceName, e.SourceScope, e.SourceFile, e.SourceAccessor)
+			dst, ok2 := idx.store.symbolIDInFile(e.TargetName, e.TargetScope, e.TargetFile, e.TargetAccessor)
 			if ok1 && ok2 {
 				restored = append(restored, Edge{SourceID: src, TargetID: dst, Kind: e.Kind})
 			}
@@ -735,93 +849,98 @@ type nonGoRecovery struct {
 	dropped map[string][]fileEdge
 }
 
-// indexFileSymbols parses a file, stores its symbols (with MinHash / LSH / tokens)
-// and the file record, then returns the raw (unresolved) edges for deferred
-// resolution. Used by Build() in its first pass so all symbols exist in the DB
-// before any edges are inserted (fixing cross-file caller-count issue #47).
-func (idx *Indexer) indexFileSymbols(relPath string) ([]RawEdge, error) {
-	result, err := idx.parseFile(relPath)
-	if err != nil || result == nil {
+// storeParsedFile persists the parse before its file hash becomes current.
+func (idx *Indexer) storeParsedFile(relPath string, result *ParseResult) ([]RawEdge, error) {
+	if result == nil {
+		return nil, nil
+	}
+	if err := idx.storeFile(relPath, DetectLanguage(relPath), "", result.Symbols); err != nil {
 		return nil, err
 	}
-	return idx.storeParsedFile(relPath, result), nil
-}
-
-// storeParsedFile is indexFileSymbols after the parse: it stores result's
-// symbols and the file record and returns the raw edges. A nil result (no
-// parser for the language) stores nothing.
-func (idx *Indexer) storeParsedFile(relPath string, result *ParseResult) []RawEdge {
-	if result == nil {
-		return nil
-	}
-	lang := DetectLanguage(relPath)
-	idx.storeFileSymbols(relPath, lang, result.Symbols)
-	idx.storeFileRecord(relPath, lang, "")
 	for i := range result.Edges {
 		result.Edges[i].SourceFile = relPath
 	}
-	return result.Edges
+	return result.Edges, nil
 }
 
-// storeFileSymbols stores a file's symbols with their MinHash signature,
+// storeFile stores a file's symbols with their MinHash signature,
 // BM25 tokens and LSH bands.
-func (idx *Indexer) storeFileSymbols(relPath, lang string, syms []Symbol) {
-	source, _ := idx.readSource(relPath)
-	for _, sym := range syms {
-		sym.File = relPath
-		id, err := idx.store.UpsertSymbol(sym)
-		if err != nil {
-			continue
-		}
-		if sym.Kind != SymbolImport {
-			shingles := ShinglesForSymbol(sym, source, lang)
-			sig := idx.hasher.Signature(shingles)
-			_ = idx.store.UpdateMinHash(id, sig)
-			// Persist per-symbol token frequencies so BM25 scoring has
-			// something to read at query time. Same filtered shingle
-			// set the MinHash saw — the two signals stay in lock-step
-			// on what counts as a meaningful token for this symbol.
-			_ = idx.store.UpsertSymbolTokens(id, shingles)
-			// Compute and persist LSH band hashes so query-time search
-			// can use the lsh_bands table instead of brute-force.
-			// 64 bands × 2 elements from the 128-element signature.
-			bands := ComputeBandHashes(sig)
-			_ = idx.store.UpsertLSHBands(id, bands)
-		}
+func (idx *Indexer) storeFile(relPath, lang, resolution string, syms []Symbol) error {
+	source, err := idx.readSource(relPath)
+	if err != nil {
+		return err
 	}
-}
-
-// storeFileRecord records a file's size and content hash (and, for Go, its
-// call-graph resolution) for incremental updates.
-func (idx *Indexer) storeFileRecord(relPath, lang, resolution string) {
-	var size int64
-	var hash string
-	if data, err := idx.readSource(relPath); err == nil {
-		size, hash = int64(len(data)), contentHash(data)
-	}
-	_ = idx.store.UpsertFile(FileRecord{
-		Path:        relPath,
-		Language:    lang,
-		Size:        size,
-		ContentHash: hash,
-		Resolution:  resolution,
+	lines := strings.Split(string(source), "\n")
+	// Publish the file hash and all its searchable rows together. Any
+	// failure rolls back the entire file, including overwritten signatures.
+	return idx.store.inTx(func(tx *sql.Tx) error {
+		for _, sym := range syms {
+			sym.File = relPath
+			id, err := upsertSymbol(tx, sym)
+			if err != nil {
+				return err
+			}
+			if sym.Kind != SymbolImport {
+				shingles := shinglesFromLines(sym, lines, lang)
+				sig := idx.hasher.Signature(shingles)
+				if err := updateMinHash(tx, id, sig); err != nil {
+					return err
+				}
+				// Persist per-symbol token frequencies so BM25 scoring has
+				// something to read at query time. Same filtered shingle
+				// set the MinHash saw — the two signals stay in lock-step
+				// on what counts as a meaningful token for this symbol.
+				if err := upsertSymbolTokens(tx, id, shingles); err != nil {
+					return err
+				}
+				// Compute and persist LSH band hashes so query-time search
+				// can use the lsh_bands table instead of brute-force.
+				// 64 bands × 2 elements from the 128-element signature.
+				bands := ComputeBandHashes(sig)
+				if err := upsertLSHBands(tx, id, bands); err != nil {
+					return err
+				}
+			}
+		}
+		return upsertFile(tx, FileRecord{
+			Path: relPath, Language: lang, Size: int64(len(source)), ContentHash: contentHash(source),
+			Resolution: resolution,
+		})
 	})
 }
 
 // resolveAndStoreEdges resolves raw (name-based) edges to symbol IDs and
-// inserts them into the edges table. Called by Build() after indexFileSymbols
-// has run over all files, ensuring every target symbol is already present.
-func (idx *Indexer) resolveAndStoreEdges(edges []RawEdge) {
+// inserts them into the edges table for an incremental file update.
+func (idx *Indexer) resolveAndStoreEdges(edges []RawEdge) error {
 	for _, e := range idx.resolveEdges(edges) {
-		_ = idx.store.AddEdge(e.SourceID, e.TargetID, e.Kind)
+		if err := idx.store.AddEdge(e.SourceID, e.TargetID, e.Kind); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // resolveEdges resolves raw (name-based) edges to symbol IDs against the
 // stored symbols, leaving out any edge whose source or target is not found.
 func (idx *Indexer) resolveEdges(edges []RawEdge) []Edge {
 	var out []Edge
+	// Most Python attributes are ordinary fields. Check each name and
+	// operation once before looking up a caller or walking base classes.
+	type access struct{ name, operation string }
+	accessors := map[access]int64{}
 	for _, edge := range edges {
+		var candidate int64
+		if edge.targetAccessor != "" {
+			key := access{edge.TargetName, edge.targetAccessor}
+			var known bool
+			if candidate, known = accessors[key]; !known {
+				candidate = idx.store.propertyCandidate(key.name, key.operation)
+				accessors[key] = candidate
+			}
+			if candidate == 0 {
+				continue
+			}
+		}
 		sourceID, ok1 := idx.resolveSource(edge)
 		var targetID int64
 		ok2 := false
@@ -829,9 +948,26 @@ func (idx *Indexer) resolveEdges(edges []RawEdge) []Edge {
 		// One the class does not define is looked for in its base classes
 		// before any same-named method of an unrelated class.
 		if tail, ok := selfCallee(edge.TargetName); ok && edge.SourceScope != "" {
-			targetID, ok2 = idx.resolveSelfCall(tail, edge.SourceScope, edge.SourceFile)
+			targetID, ok2 = idx.resolveSelfCall(tail, edge.SourceScope, edge.SourceFile, "")
 		} else if edge.SelfCall && edge.SourceScope != "" {
-			targetID, ok2 = idx.resolveSelfCall(edge.TargetName, edge.SourceScope, edge.SourceFile)
+			targetID, ok2 = idx.resolveSelfCall(edge.TargetName, edge.SourceScope, edge.SourceFile, edge.targetAccessor)
+		} else if edge.Constructor != "" {
+			// Prefer the concrete Python override to a same-named abstract
+			// method. Fall through to ordinary lookup for unknown factories.
+			if c, ok := idx.store.classByName(edge.Constructor, edge.SourceFile); ok {
+				method := edge.TargetName[strings.LastIndexByte(edge.TargetName, '.')+1:]
+				targetID, ok2 = idx.resolveSelfCall(method, joinScope(c.scope, c.name), c.file, edge.targetAccessor)
+			}
+		}
+		if edge.targetAccessor != "" {
+			// For an untyped receiver only a unique accessor is credible.
+			// Do not fall through to an ordinary function of the same name.
+			if !edge.SelfCall && edge.Constructor == "" && candidate > 0 {
+				targetID, ok2 = candidate, true
+			}
+			if !ok2 {
+				continue
+			}
 		}
 		if !ok2 {
 			targetID, ok2 = idx.resolveTarget(edge.TargetName, edge.Kind, edge.SourceFile)
@@ -866,8 +1002,8 @@ const maxHierarchyClasses = 64
 // a method of the class scope (in file): the method of that class first,
 // then the nearest one of its base classes, transitively (breadth first,
 // each base found by name in the caller's language, its file preferred).
-func (idx *Indexer) resolveSelfCall(name, scope, file string) (int64, bool) {
-	if id, ok := idx.store.symbolIDInFile(name, scope, file); ok {
+func (idx *Indexer) resolveSelfCall(name, scope, file, accessor string) (int64, bool) {
+	if id, ok := idx.store.symbolIDInFile(name, scope, file, accessor); ok {
 		return id, true
 	}
 	outer, class := "", scope
@@ -892,7 +1028,7 @@ func (idx *Indexer) resolveSelfCall(name, scope, file string) (int64, bool) {
 			if !ok || seen[b] {
 				continue
 			}
-			if id, ok := idx.store.symbolIDInFile(name, joinScope(b.scope, b.name), b.file); ok {
+			if id, ok := idx.store.symbolIDInFile(name, joinScope(b.scope, b.name), b.file, accessor); ok {
 				return id, true
 			}
 			seen[b] = true
@@ -936,7 +1072,7 @@ func baseClassName(base string) string {
 // another class does not take its edges (Aikido review of #414).
 func (idx *Indexer) resolveSource(e RawEdge) (int64, bool) {
 	if DetectLanguage(e.SourceFile) != "go" {
-		if id, ok := idx.store.symbolIDInFile(e.SourceName, e.SourceScope, e.SourceFile); ok {
+		if id, ok := idx.store.symbolIDInFile(e.SourceName, e.SourceScope, e.SourceFile, e.sourceAccessor); ok {
 			return id, true
 		}
 	}
@@ -967,23 +1103,23 @@ func (idx *Indexer) resolveTarget(name string, kind EdgeKind, fromFile string) (
 
 // indexFile parses a single file and stores its symbols, edges, and MinHash.
 func (idx *Indexer) indexFile(relPath string) error {
-	lang := DetectLanguage(relPath)
 	result, err := idx.parseFile(relPath)
 	if err != nil || result == nil {
-		return err
+		return nil
 	}
-
-	idx.storeFileSymbols(relPath, lang, result.Symbols)
-
-	// Edges resolve as a build's pass 2 does: this file's symbols are
-	// stored, and every lookup prefers them over a same-named one elsewhere.
 	for i := range result.Edges {
 		result.Edges[i].SourceFile = relPath
 	}
-	idx.resolveAndStoreEdges(result.Edges)
-
-	idx.storeFileRecord(relPath, lang, "")
-
+	if err := idx.storeFile(relPath, DetectLanguage(relPath), "", result.Symbols); err != nil {
+		return err
+	}
+	if err := idx.resolveAndStoreEdges(result.Edges); err != nil {
+		// Force a retry even if the source hash is unchanged.
+		if delErr := idx.store.DeleteFile(relPath); delErr != nil {
+			return fmt.Errorf("store edges: %v; invalidate file: %w", err, delErr)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -1101,6 +1237,9 @@ func (idx *Indexer) openPass() (func(), error) {
 // readIn reads rel from root: a regular file, not a symlink, opened
 // without blocking and checked on the open descriptor.
 func readIn(root *os.Root, rel string) ([]byte, error) {
+	return readInLimit(root, rel, 0)
+}
+func readInLimit(root *os.Root, rel string, limit int64) ([]byte, error) {
 	if !filepath.IsLocal(rel) {
 		return nil, fmt.Errorf("%s is outside the workspace", rel)
 	}
@@ -1123,6 +1262,9 @@ func readIn(root *os.Root, rel string) ([]byte, error) {
 	if !info.Mode().IsRegular() || !os.SameFile(before, info) {
 		return nil, fmt.Errorf("%s changed while it was being opened", rel)
 	}
+	if limit > 0 {
+		return io.ReadAll(io.LimitReader(f, limit+1))
+	}
 	return io.ReadAll(f)
 }
 
@@ -1131,7 +1273,26 @@ func readIn(root *os.Root, rel string) ([]byte, error) {
 // opened, the one its reads go through, so a workspace directory replaced
 // after the open decides neither what is indexed nor what is dropped.
 func (idx *Indexer) walkSourceFiles() ([]string, error) {
+	return idx.walkSourceFilesContext(context.Background(), false)
+}
+
+func (idx *Indexer) walkSourceFilesContext(ctx context.Context, strict bool) ([]string, error) {
+	return idx.walkLimited(ctx, strict, 0)
+}
+
+func (idx *Indexer) walkLimited(ctx context.Context, strict bool, maxFiles int) ([]string, error) {
 	var files []string
+	if maxFiles > 0 {
+		if idx.passRoot != nil {
+			return scanAutomatic(ctx, idx.passRoot, maxFiles, maxAutomaticEntries, false)
+		}
+		root, err := realroot.Open(idx.realWorkspace)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return scanAutomatic(ctx, root, maxFiles, maxAutomaticEntries, false)
+	}
 
 	var gitignore *GitignoreFilter
 	if idx.passRoot != nil {
@@ -1151,7 +1312,13 @@ func (idx *Indexer) walkSourceFiles() ([]string, error) {
 	}
 
 	err := walk(func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
+			if strict {
+				return err
+			}
 			return nil // skip errored entries
 		}
 
@@ -1547,6 +1714,9 @@ func (idx *Indexer) LookupSymbol(query string) (LookupResult, error) {
 
 // Stats returns aggregate stats for the indexed codebase.
 func (idx *Indexer) Stats() (*StoreStats, error) {
+	if idx.Pending() {
+		return nil, errors.New("index deferred")
+	}
 	return idx.store.Stats()
 }
 
@@ -1587,16 +1757,18 @@ const (
 // IndexUpdating or IndexUpdateUnfinished: it can be read, and an update
 // finishes it.
 func (idx *Indexer) State() (IndexState, error) {
+	if idx.Pending() {
+		return IndexMissing, errors.New("index deferred")
+	}
 	mark, err := idx.store.GetMeta(metaBuildInProgress)
 	if err != nil {
 		return IndexMissing, err
 	}
 	if mark != nil {
-		stats, err := idx.store.Stats()
+		populated, err := idx.store.populated()
 		if err != nil {
 			return IndexMissing, err
 		}
-		populated := stats.TotalFiles > 0 || stats.TotalSymbols > 0
 		switch active := IndexWriterActive(idx.store.path); {
 		case populated && active:
 			return IndexUpdating, nil
@@ -1613,11 +1785,11 @@ func (idx *Indexer) State() (IndexState, error) {
 	}
 	built := len(v) > 0
 	if !built {
-		stats, err := idx.store.Stats()
+		populated, err := idx.store.populated()
 		if err != nil {
 			return IndexMissing, err
 		}
-		built = stats.TotalFiles > 0 || stats.TotalSymbols > 0
+		built = populated
 	}
 	// A normal update changes the rows of a built index under the writer
 	// lock without setting the build mark; until it releases the lock the
@@ -1635,29 +1807,15 @@ func (idx *Indexer) State() (IndexState, error) {
 
 // ProjectSummary returns a brief summary suitable for the system prompt.
 func (idx *Indexer) ProjectSummary() string {
+	if idx.Pending() {
+		return ""
+	}
 	stats, err := idx.store.Stats()
 	if err != nil {
 		return ""
 	}
 
-	// Detect project name from go.mod or directory name
-	projectName := filepath.Base(idx.workspace)
-	modPath := filepath.Join(idx.workspace, "go.mod")
-	if data, err := os.ReadFile(modPath); err == nil {
-		lines := strings.Split(string(data), "\n")
-		for _, line := range lines {
-			if strings.HasPrefix(line, "module ") {
-				parts := strings.Fields(line)
-				if len(parts) >= 2 {
-					// Use last path component
-					modParts := strings.Split(parts[1], "/")
-					projectName = modParts[len(modParts)-1]
-				}
-				break
-			}
-		}
-	}
-
+	projectName := idx.ProjectName()
 	lang := DetectProjectLanguage(idx.workspace)
 	if lang == "" {
 		lang = "mixed"
@@ -2508,3 +2666,32 @@ func contentHash(data []byte) string {
 // testHookPassOpened, when set, runs right after openPass opens the
 // workspace root. Tests only.
 var testHookPassOpened func()
+
+// ProjectName strips a Go module major-version suffix for display.
+func (idx *Indexer) ProjectName() string {
+	// Detect project name from go.mod or directory name
+	projectName := filepath.Base(idx.workspace)
+
+	if data, err := readConfined(idx.realWorkspace, "go.mod"); err == nil {
+		lines := strings.Split(string(data), "\n")
+		for _, line := range lines {
+			if strings.HasPrefix(line, "module ") {
+				parts := strings.Fields(line)
+				if len(parts) >= 2 {
+					// Use last path component
+					modParts := strings.Split(parts[1], "/")
+					last := len(modParts) - 1
+					if last > 0 && len(modParts[last]) > 1 && modParts[last][0] == 'v' {
+						if v, err := strconv.Atoi(modParts[last][1:]); err == nil && v >= 2 {
+							last--
+						}
+					}
+					projectName = modParts[last]
+				}
+				break
+			}
+		}
+	}
+
+	return projectName
+}

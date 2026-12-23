@@ -23,10 +23,11 @@ import (
 // TurnRequest starts one turn. Its fields are fixed for the whole turn: a
 // tool that switches NSFW mode changes Tools from the next turn on.
 type TurnRequest struct {
-	History []ChatMessage // the chat's LLM messages
-	Tools   bool          // offer tools (off in NSFW mode and without function calling)
-	Window  int           // context window in tokens; 0 turns compaction off
-	Run     uint64        // tags every TurnEventMsg of this turn
+	ChatBudget int           // optional session or one-turn override
+	History    []ChatMessage // the chat's LLM messages
+	Tools      bool          // offer tools (off in NSFW mode and without function calling)
+	Window     int           // context window in tokens; 0 turns compaction off
+	Run        uint64        // tags every TurnEventMsg of this turn
 }
 
 // TurnHandle controls a running turn. All three methods are safe from the
@@ -91,11 +92,12 @@ type HistoryMsg struct{ History []ChatMessage }
 // SteeredMsg: a steer joined the conversation, as recorded.
 type SteeredMsg struct{ Message ChatMessage }
 
-// CompactedMsg: old tool results were pruned before a request. Saved is
-// the tokens the prune freed.
+// CompactedMsg describes a prune or an overflow summary applied by the
+// loop. The chat must mark the same prefix before its next history sync.
 type CompactedMsg struct {
-	Line  string
-	Saved int
+	Line    string
+	Saved   int
+	Summary *SummaryOutcome
 }
 
 // StopContinueMsg: a Stop hook asked the chat to continue; Message is the
@@ -138,6 +140,9 @@ type TurnDoneMsg struct {
 // request and retries a context overflow; the chat renders its events.
 // Whether tools are offered is fixed here for the whole turn.
 func (m AppModel) startTurn() (AppModel, tea.Cmd) {
+	return m.startTurnWithImages(nil)
+}
+func (m AppModel) startTurnWithImages(images []UserImage) (AppModel, tea.Cmd) {
 	if m.llmClient == nil {
 		return m, nil
 	}
@@ -147,6 +152,17 @@ func (m AppModel) startTurn() (AppModel, tea.Cmd) {
 	m.chat = m.chat.DropEmptyLastReply()
 	m.turnSeq++
 	req := TurnRequest{History: m.chat.GetLLMMessages(), Tools: m.toolsOffered(), Run: m.turnSeq}
+	if n, source := m.chatBudget(); source == "next turn" || source == "session" {
+		req.ChatBudget = n
+	}
+	m.nextBudget, m.capped = 0, false
+	if s, ok := m.currentSession.(*config.Session); ok && s.ChatCapped {
+		s.ChatCapped = false
+		m.persistSession()
+	}
+	if n := len(req.History); n > 0 && len(images) > 0 {
+		req.History[n-1].Images = images
+	}
 	if m.contextTracker != nil && m.contextTracker.MaxTokens > 0 {
 		req.Window = m.contextTracker.MaxTokens
 	}
@@ -296,6 +312,10 @@ func (m AppModel) onTurnEvent(ev TurnEventMsg) (tea.Model, tea.Cmd) {
 		}
 		m = m.onPromptBlocked(msg)
 	case CompactedMsg:
+		if msg.Summary != nil {
+			m = m.recordSummary(*msg.Summary, nil)
+			break
+		}
 		if m.contextTracker != nil {
 			m.contextTracker.CompactionCount++
 			// As /context compact does: the next request's count replaces
@@ -306,7 +326,7 @@ func (m AppModel) onTurnEvent(ev TurnEventMsg) (tea.Model, tea.Cmd) {
 			m.header = m.header.SetContextUsage(m.contextTracker.CurrentTokens, m.contextTracker.MaxTokens)
 			m = m.syncContextBar() // K1: the bar follows the header
 		}
-		m.chat = m.chat.AddSystemMessage("🗜 Context compacted: " + msg.Line)
+		m.chat = m.chat.AddSystemMessage("Context compacted: " + msg.Line)
 		LogInfo("context compacted: " + msg.Line)
 	case StopContinueMsg:
 		// The reply the hook saw is shown in full before the continuation
@@ -330,7 +350,7 @@ func (m AppModel) onTurnEvent(ev TurnEventMsg) (tea.Model, tea.Cmd) {
 			m.status = m.status.SetText(stopHookStatus)
 		}
 	case HookWarningMsg:
-		m.chat = m.chat.AddSystemMessage("⚠ " + msg.Text)
+		m.chat = m.chat.AddSystemMessage("Warning: " + msg.Text)
 	case PersonaNoticeMsg:
 		m.chat = m.chat.AddSystemMessage(msg.Text)
 	case RuleInterruptMsg:
@@ -382,7 +402,7 @@ func (m AppModel) onToolStart(msg ToolStartMsg) (AppModel, tea.Cmd) {
 	m.chat = m.chat.AddFunctionCall(FunctionCall{ID: msg.ID, Name: msg.Name, Arguments: msg.Args, Status: "executing", Timestamp: started})
 	m.skills = m.skills.SetExecuting(msg.Name)
 	m.toolProgress, _ = m.toolProgress.Update(ToolProgressMsg{ToolCallID: msg.ID, ToolName: msg.Name, State: "executing"})
-	m.status = m.status.SetText(fmt.Sprintf("⚡ Executing: %s", msg.Name))
+	m.status = m.status.SetText(fmt.Sprintf("Executing: %s", msg.Name))
 	tick := m.tick(typingTickInterval * 2) // spinners; update()'s tail keeps it going
 	return m, tick
 }
@@ -413,6 +433,18 @@ func (m AppModel) onToolResult(msg ToolResultMsg) AppModel {
 		card = "Error: " + err.Error()
 	}
 	LogSkillResult(msg.Name, msg.Content, err)
+	if msg.Name == "persona_lore" && !msg.IsError {
+		// Only numeric quality signals go to the log, never terms, filenames or text.
+		documents, _ := msg.Metadata["documents"].(int)
+		hits, _ := msg.Metadata["matches"].(int)
+		returned, _ := msg.Metadata["returned"].(int)
+		terms, _ := msg.Metadata["query_terms"].(int)
+		matched, _ := msg.Metadata["matched_terms"].(int)
+		score, _ := msg.Metadata["top_bm25"].(float64)
+		gap, _ := msg.Metadata["score_gap"].(float64)
+		limited, _ := msg.Metadata["limited"].(bool)
+		LogInfo(fmt.Sprintf("persona_lore docs=%d hits=%d returned=%d terms=%d/%d score=%.3f gap=%.3f limited=%t", documents, hits, returned, matched, terms, score, gap, limited))
+	}
 	prog := ToolProgressMsg{ToolCallID: msg.ID, ToolName: msg.Name, State: "done"}
 	if msg.IsError {
 		prog.State = "failed"
@@ -470,6 +502,10 @@ func (m AppModel) onPromptBlocked(msg PromptBlockedMsg) AppModel {
 // those the run handed back, then any typed after it took them. A summary
 // held during the turn is applied now if it still fits.
 func (m AppModel) onTurnDone(msg TurnDoneMsg) (AppModel, tea.Cmd) {
+	m.capped = msg.Stop == "cap" && !m.interrupted
+	if s, ok := m.currentSession.(*config.Session); ok {
+		s.ChatCapped = m.capped
+	}
 	leftover := msg.Leftover
 	if m.turn != nil {
 		// An Enter between the run taking its leftovers and this message
@@ -522,7 +558,7 @@ func (m AppModel) onTurnDone(msg TurnDoneMsg) (AppModel, tea.Cmd) {
 	switch {
 	case m.interrupted && m.interruptPending:
 		// Ctrl+C ended this turn: keep telling the user a second one quits.
-		m.status = m.status.SetText("Cancelled. Press Ctrl+C again to exit")
+		m.status = m.status.SetText(cancelledQuitHint)
 	case m.interrupted:
 		// Esc landed after the reply (the loop ended "done"), or during the
 		// Stop hook: the turn still ends interrupted, not "Interrupting…".
@@ -584,8 +620,8 @@ func (m AppModel) onStreamDone(msg StreamDoneMsg) (AppModel, []tea.Cmd) {
 	if msg.FullContent != "" {
 		if commands.IsContentPolicyRefusal(msg.FullContent) && m.endpoint != "venice" {
 			m.chat = m.chat.AddSystemMessage(
-				"⚠️  Content policy refusal detected.\n\n" +
-					"💡 Tip: Use /nsfw to switch to Venice.ai for uncensored responses,\n" +
+				"Warning: Content policy refusal detected.\n\n" +
+					"Tip: Use /nsfw to switch to Venice.ai for uncensored responses,\n" +
 					"or add 'nsfw' at the end of your message for auto-routing.",
 			)
 		}

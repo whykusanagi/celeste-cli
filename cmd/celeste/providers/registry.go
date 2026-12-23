@@ -118,7 +118,7 @@ var Registry = map[string]ProviderCapabilities{
 		Name:                    "Google Gemini AI (AI Studio)",
 		BaseURL:                 "https://generativelanguage.googleapis.com/v1beta",
 		SupportsFunctionCalling: true,
-		SupportsModelListing:    false,
+		SupportsModelListing:    true,
 		SupportsTokenTracking:   true,
 		// gemini-flash-latest is a Google-maintained alias that currently
 		// resolves to gemini-3.6-flash. Pinning an alias rather than a version
@@ -382,10 +382,11 @@ func IsAnthropicURL(baseURL string) bool {
 	return hostIs(urlHost(baseURL), "anthropic.com")
 }
 
-// IsXAIURL reports whether baseURL's host is x.ai or a subdomain of it. It
+// IsXAIURL recognizes x.ai hosts and the Grok API host. It
 // is the one rule DetectProvider ("grok") and the llm backend choice use.
 func IsXAIURL(baseURL string) bool {
-	return hostIs(urlHost(baseURL), "x.ai")
+	host := urlHost(baseURL)
+	return hostIs(host, "x.ai") || host == "api.grok.com"
 }
 
 // IsGeminiURL reports whether baseURL's host is Google AI Studio's

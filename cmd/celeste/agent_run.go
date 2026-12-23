@@ -34,6 +34,15 @@ func (s *stringSliceFlag) Set(value string) error {
 }
 
 func runAgentCommand(args []string) {
+	if managedArgs(args) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := managedCommand(ctx, args, os.Stdin, os.Stdout)
+		stop()
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
 	goal := fs.String("goal", "", "Task goal text")
 	goalFile := fs.String("goal-file", "", "Path to a file containing task goal text")
@@ -84,7 +93,7 @@ func runAgentCommand(args []string) {
 		return
 	}
 
-	cfg, err := config.LoadNamedWithEnv(configName)
+	cfg, err := loadRunConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
 		os.Exit(1)

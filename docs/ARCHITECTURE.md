@@ -1,6 +1,18 @@
 # Celeste CLI Architecture
 
-Comprehensive system architecture for Celeste CLI.
+## 2.1 runtime
+
+- Chat dispatches input, commands, streaming updates, modal dialogs and
+  resize events through [focused Bubble Tea handlers](ROUTING.md).
+- Provider metadata supplies [model limits](LLM_PROVIDERS.md#model-discovery).
+  Context tracking, persona selection and compaction share token estimates.
+- [Index preflight](CODEGRAPH.md#automatic-indexing) runs before automatic
+  database access. File updates commit symbols and edges together.
+- [Managed reviews](MANAGED-RUNS.md) bind task state and checks to an artifact.
+  Their durable run records are separate from chat history and
+  [worktree memory](MEMORY.md). [ACP](ACP.md) starts MCP clients on demand.
+- [Credential storage](MIGRATING-2.1.md) and [shell policy](SANDBOX.md)
+  depend on the OS and profile.
 
 ## Table of Contents
 
@@ -23,7 +35,7 @@ Celeste CLI is a terminal-based AI assistant with a Bubble Tea TUI, multi-provid
 
 - **Multi-Provider Support**: OpenAI, Grok/xAI, Venice.ai, Anthropic, Gemini, Vertex AI
 - **Three Ways to Run**: Chat (tools always loop), Agent (autonomous runs), Orchestrator (multi-model debate)
-- **48 Built-in Tools**: Function calling for weather, currency, QR codes, tarot, and more
+- **49 Built-in Tools**: Function calling for weather, currency, QR codes, tarot, and more
 - **Interactive TUI**: Split-panel Bubble Tea interface with real-time event streaming
 - **Session Persistence**: Auto-save conversations, command history, and model selection across restarts
 - **Per-Turn Observability**: Timing and token stats (`3.2s · ↑1.2k ↓483`) visible in all modes
@@ -68,7 +80,7 @@ flowchart TD
     LLM --> Tools
 
     subgraph Tools["Core Packages"]
-        ToolReg["Tools (tools/builtin/) · 41 built-in"]
+        ToolReg["Tools (tools/builtin/) · 42 built-in"]
         CodeGraph["Code Graph (codegraph/) · MinHash"]
         Config["Config · Sessions · Memories"]
         Prompts["Prompts · Persona · Grimoire"]
@@ -171,7 +183,7 @@ Agent runs are checkpointed to disk (`~/.celeste/agent-runs/`). A crashed or int
 | Planning step | No | Yes (dedicated planning turn) |
 | Checkpoints / resume | No | Yes |
 | Workspace awareness | No | Yes (reads/writes files in cwd) |
-| Tools available | TUI skills (41 built-ins) | Agent tools (bash, file I/O, …) |
+| Tools available | TUI skills (42 built-ins) | Agent tools (bash, file I/O, …) |
 | Memory | Conversation history only | Full run state persisted to disk |
 | Observability | Status bar per tool call | Turn separators + per-turn stats in chat |
 
@@ -407,7 +419,7 @@ type Registry struct {
 
 **2. Built-in Tools** (`builtin/`):
 
-48 tools across categories, each in its own file under `tools/builtin/`:
+49 tools across categories, each in its own file under `tools/builtin/`:
 - **Utilities**: UUID, password generation, base64, hashing
 - **APIs**: Weather, currency, Twitch, YouTube
 - **Media**: QR codes, image generation
@@ -568,7 +580,8 @@ During `/orchestrate` the chat area is replaced by a split panel:
 
 | File | Responsibility |
 |------|---------------|
-| `app.go` | Root model, Update/View, all message handlers |
+| `app.go` | Root model and Update/View dispatch |
+| `update_*.go` | Message, command, modal and input handlers |
 | `input.go` | Text input with ↑/↓ command history, ctrl+w/u |
 | `chat.go` | Message history, viewport scrolling |
 | `split_panel.go` | Two-column action feed + diff panel (orchestrator) |
@@ -667,7 +680,8 @@ The `openai` provider (and any provider whose registry entry sets `SupportsRespo
 - **Fallback.** An endpoint that answers 404 (not `model_not_found`), 405, 501 or a 400 "unsupported endpoint" is answered by Chat Completions and remembered for the process.
 - **Refused items.** When the endpoint refuses replayed items, the request is resent without them and the reply carries `BlocksRejected`, so the loop strips them from the history. If the resend fails too, the error is an `llm.BlocksRejectedError` and the history is stripped all the same.
 - **Switching.** `Client.UpdateConfig` rebuilds the backend when the backend type, base URL, API key or model changes, keeping the system prompt and thinking config.
-- **Server compaction.** `Client.ServerCompaction(ctx)` probes `/responses/compact` once per endpoint per process (an empty input, so no model runs). W1 decides from it whether to compact on the server or on the client ladder.
+- **Server compaction.** When a Responses chat profile sets `native_compaction` to true, Celeste probes [POST /responses/compact](https://developers.openai.com/api/reference/resources/responses/methods/compact/) with empty input and caches definite endpoint results. Only the older prefix is compacted. The latest tool pairs stay intact. The [entire returned window](https://developers.openai.com/api/docs/guides/compaction) replaces that prefix, including retained messages and IDs. Celeste checks a digest of the ordered output and its original profile, endpoint and model before replay. The estimate counts at least the window's serialized size using the standard byte estimator. A window that would grow the context or exceed its limit is discarded whole.
+- **Fallback.** Focused requests, additional hook instructions, images, local lore, unsupported endpoints and explicit feature refusals use the existing client summary. The 8 MiB limit applies separately to the native request and response. An oversized request uses the client path. An oversized or malformed reply or an ambiguous submission failure retains history without starting another summary. An opaque summary carries a bounded local excerpt for other profiles and rejected replay. No extra model call generates the excerpt.
 
 ### Storage Format
 
@@ -719,18 +733,17 @@ Located in `cmd/celeste/config/`.
 
 ### Config Structure
 
+Abbreviated `Config` struct, showing only the settings used in this example:
+
 ```go
 type Config struct {
-    BaseURL         string
-    Model           string
-    APIKey          string
-    ContextWindow   int
-    SystemPrompt    string
-    NSFWMode        bool
-    SkipPrompt      bool
-    SessionID       string
-    Temperature     float64
-    TopP            float64
+    APIKey       string `json:"api_key"`
+    BaseURL      string `json:"base_url"`
+    Model        string `json:"model"`
+    AgentModel   string `json:"agent_model,omitempty"`
+    SmallModel   string `json:"small_model,omitempty"`
+    ContextLimit int    `json:"context_limit,omitempty"`
+    PinModel     bool   `json:"pin_model,omitempty"`
 }
 ```
 
@@ -740,37 +753,38 @@ Location: `~/.celeste/config.json`
 
 ```json
 {
-  "base_url": "https://api.openai.com/v1",
-  "model": "gpt-4o-mini",
-  "api_key": "sk-...",
-  "context_window": 128000,
-  "system_prompt": "",
-  "nsfw_mode": false,
-  "skip_prompt": false,
-  "temperature": 0.7,
-  "top_p": 1.0
+  "api_key": "",
+  "base_url": "http://127.0.0.1:8012/v1",
+  "model": "celeste-cli",
+  "agent_model": "celeste-cli",
+  "small_model": "celeste-cli",
+  "context_limit": 8192,
+  "pin_model": true
 }
 ```
 
-### Config Loading Priority
+`model` is used for chat and TTS. `agent_model` is used for agent, orchestrate, and subagent work; when empty, it falls back to `model`. `small_model` is used for housekeeping calls such as context-compaction summaries and also falls back to `model` when empty. `pin_model` sends configured model names as written instead of using live model resolution.
 
-1. Command-line flags
-2. Environment variables (`OPENAI_API_KEY`, etc.)
-3. Config file (`~/.celeste/config.json`)
-4. Default values
+The context-window override key is `context_limit`, not `context_window`. The value above is illustrative: any override must fit the server's actual capacity; changing this setting does not increase that capacity.
+
+### Config Loading and Environment
+
+`Load()` starts with defaults, reads the main config file, can read an API key from the legacy secrets file, and merges available shared skills configuration. Entry points using `LoadNamedWithEnv()` also apply nonblank `CELESTE_API_KEY` and `CELESTE_API_ENDPOINT` values to the loaded `api_key` and `base_url`. A nonblank `TAROT_AUTH_TOKEN` similarly overrides the loaded tarot auth token. Unset or blank values leave those fields unchanged. Unchanged environment overrides are replaced with their file values when saving.
+
+These loading paths do not define a universal precedence order for every CLI entry point or flag.
 
 ### Provider-Specific Configs
 
-Some features require provider-specific config:
+Provider-specific settings are loaded from and saved to `~/.celeste/skills.json`, not separate Venice, weather, Twitch, or YouTube config files.
 
-```
-~/.celeste/
-├── config.json          # Main config
-├── venice_config.json   # Venice.ai API key + media settings
-├── weather_config.json  # Weather API key
-├── twitch_config.json   # Twitch credentials
-└── youtube_config.json  # YouTube API key
-```
+| Provider | Fields saved in `skills.json` |
+| --- | --- |
+| Venice | `venice_api_key`, `venice_base_url`, `venice_model` |
+| Weather | `weather_default_zip_code` (default location) |
+| Twitch | `twitch_client_id`, `twitch_default_streamer` |
+| YouTube | `youtube_api_key`, `youtube_default_channel` |
+
+The Venice API key is stored under the JSON field `venice_api_key`. `WeatherConfig` exposes the default ZIP code; it has no API-key field.
 
 ---
 
@@ -896,7 +910,7 @@ Every summary's `<compacted-context>` ends with a `## Authoritative state` secti
 
 - Session files cached in memory during chat
 - Config loaded once at startup
-- Provider capabilities cached in registry
+- Capability lookups cached by provider, endpoint and credential
 
 ---
 
@@ -904,15 +918,18 @@ Every summary's `<compacted-context>` ends with a `## Authoritative state` secti
 
 ### API Key Storage
 
-- Stored in `~/.celeste/config.json` (permissions: 0600)
-- Never logged or displayed
-- Can use environment variables instead
+Ordinary 2.1 builds migrate recognized credentials on first configuration
+use. Profile files can contain OS-store references. File mode and headless
+fallback can leave secrets on disk. Protect the whole configuration directory.
+See [storage policies and downgrade](MIGRATING-2.1.md).
 
 ### Skill Execution
 
-- Skills run in same process (no sandboxing)
-- Trust model: user-controlled skills directory
-- Validate skill inputs before execution
+- Agent Skills provide instructions on demand. Review their provenance.
+- Custom JSON commands load from trusted home directories. Shell execution
+  follows the [configured sandbox policy](SANDBOX.md).
+- External language servers, hooks and MCP clients have their own trust
+  boundaries. Review executables before enabling them.
 
 ### Network Requests
 
@@ -940,23 +957,14 @@ Every summary's `<compacted-context>` ends with a `## Authoritative state` secti
 
 ### Test Coverage
 
-- Target: 20%+ (achieved: 17.4%)
-- Critical packages: >70% (prompts, providers)
-- Feature packages: >20% (commands, skills, venice)
-- Infrastructure: Requires mocking (llm, tui)
-
----
+Measure coverage against the checkout under test. See [testing](TESTING.md)
+for package commands and [smoke testing](TEST-BUILDS.md) for binary checks.
 
 ## Further Reading
 
 - [Provider Documentation](./LLM_PROVIDERS.md)
 - [Testing Guide](./TESTING.md)
 - [Contributing Guide](./CONTRIBUTING.md)
-- [Agent Mode Build Plan](./plans/2026-03-02-autonomous-agent-mode-buildout.md)
-- [Orchestrator Design](./superpowers/specs/2026-03-15-orchestrator-design.md)
+- [Managed reviews and edits](MANAGED-RUNS.md)
+- [Subagent coordination](SUBAGENTS.md)
 - [Bubble Tea Docs](https://github.com/charmbracelet/bubbletea)
-
----
-
-**Last Updated**: 2026-08-10
-**Version**: v1.16.0\n\nBuilt with [Celeste CLI](https://github.com/whykusanagi/celeste-cli)

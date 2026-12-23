@@ -17,3 +17,6 @@ go.mod text eol=lf
 # Golden files are compared byte for byte; a Windows checkout with CRLF made
 # every snapshot test fail (#338). Keep LF on every OS.
 *.golden text eol=lf
+
+# Git Bash reads the Windows gates directly on hosted runners.
+scripts/ci-*.sh text eol=lf

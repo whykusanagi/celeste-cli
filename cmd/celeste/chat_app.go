@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/agent/managed"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/collections"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/costs"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/grimoire"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/hooks"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/llm"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/loop"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts"
@@ -70,7 +73,7 @@ func newChatApp(cfg *config.Config, cwd, homeDir string) (tui.AppModel, *chatDep
 	served := *cfg
 	modelNotes := served.ResolveServedModels(context.Background())
 	for _, n := range modelNotes {
-		fmt.Fprintln(os.Stderr, "⚠ "+n)
+		fmt.Fprintln(os.Stderr, "Warning: "+n)
 	}
 
 	// The session comes before Setup: its ID is the hooks' session_id.
@@ -80,14 +83,14 @@ func newChatApp(cfg *config.Config, cwd, homeDir string) (tui.AppModel, *chatDep
 	var currentSession *config.Session
 	if resumeSessionID != "" {
 		if s, err := sessionManager.Load(resumeSessionID); err == nil {
-			fmt.Fprintf(os.Stderr, "📂 Resuming session %s (%d messages)\n", s.ID, len(s.Messages))
+			fmt.Fprintf(os.Stderr, "Resuming session %s (%d messages)\n", s.ID, len(s.Messages))
 			currentSession = s
 		} else {
 			fmt.Fprintf(os.Stderr, "Could not load session %s: %v — starting a new one\n", resumeSessionID, err)
 		}
 	}
 	if currentSession == nil {
-		fmt.Fprintln(os.Stderr, "📝 Starting new session")
+		fmt.Fprintln(os.Stderr, "Starting new session")
 		currentSession = sessionManager.NewSession()
 	}
 	resumed := resumeSessionID != "" && len(currentSession.Messages) > 0
@@ -97,10 +100,12 @@ func newChatApp(cfg *config.Config, cwd, homeDir string) (tui.AppModel, *chatDep
 
 	sink := newChatWarnSink()
 	env, err := loop.Setup(loop.ModeChat, &served, cwd, loop.SetupOptions{
-		SessionID: currentSession.ID,
-		Warn:      sink.warn,
-		Notice:    sink.warn,
-		Approve:   chatHookApprover,
+		SessionID:   currentSession.ID,
+		DeferShell:  runtime.GOOS == "windows",
+		IndexPrompt: true,
+		Warn:        sink.warn,
+		Notice:      sink.warn,
+		Approve:     chatHookApprover,
 	})
 	if err != nil {
 		restoreMigrationWarn()
@@ -109,7 +114,7 @@ func newChatApp(cfg *config.Config, cwd, homeDir string) (tui.AppModel, *chatDep
 	registry := env.Registry
 
 	// TUI-only tools (F2a: Setup never registers them).
-	registerChatOnlyTools(registry, cfg)
+	registerChatOnlyTools(registry, cwd, cfg)
 	// Subagents: chat users can delegate subtasks and parameterize their
 	// persona. The top-level chat posts to the mailbox as "parent" (#31).
 	isChild := os.Getenv("CELESTE_SUBAGENT") == "1"
@@ -168,9 +173,15 @@ func newChatApp(cfg *config.Config, cwd, homeDir string) (tui.AppModel, *chatDep
 	tuiClient.parentEnv = env
 	tuiClient.state = env.RenderState
 
-	app := tui.NewApp(tuiClient)
+	app := tui.NewApp(tuiClient).WithRunStatus(managed.Status).WithDiagnostic(managed.Diagnostic)
 	app = app.SetVersion(Version, Build)
-	app = app.SetConfig(cfg)
+	app = app.SetConfig(cfg).WithShell(env.Shell)
+	if env.Shell.State == "checking" {
+		preference, override := served.Shell, served.ShellOverride
+		app = app.WithShellProbe(func() shellrun.Selection {
+			return shellrun.DiscoverContext(tuiClient.lifeCtx, cwd, preference, override)
+		})
+	}
 	if env.GrimoireContext != "" {
 		app = app.WithGrimoireContent(env.GrimoireContext)
 	}
@@ -186,10 +197,10 @@ func newChatApp(cfg *config.Config, cwd, homeDir string) (tui.AppModel, *chatDep
 	// Setup's warnings printed before the alt screen hid stderr; show them
 	// in the chat too.
 	for _, w := range sink.done() {
-		app = app.WithSystemMessage("⚠ " + w)
+		app = app.WithSystemMessage("Warning: " + w)
 	}
 	for _, n := range modelNotes {
-		app = app.WithSystemMessage("⚠ " + n)
+		app = app.WithSystemMessage("Warning: " + n)
 	}
 	// A build without the official persona says so at every startup (W5
 	// ruling 17). It is computed from state, not latched, so it shows once
@@ -205,7 +216,7 @@ func newChatApp(cfg *config.Config, cwd, homeDir string) (tui.AppModel, *chatDep
 
 	app, endpointNote := restoreEndpoint(app, cfg, tuiClient, sessionManager, currentSession)
 	if endpointNote != "" {
-		app = app.WithSystemMessage("⚠ " + endpointNote)
+		app = app.WithSystemMessage("Warning: " + endpointNote)
 	}
 	// A window too small for the full persona says so once (W5 ruling 7),
 	// after a restored endpoint has recomposed the prompt.
@@ -273,7 +284,7 @@ func scanCollections(cfg *config.Config) {
 				if pruned > 0 {
 					cfg.Collections.ActiveCollections = kept
 					_ = config.SaveCollections(cfg)
-					fmt.Fprintf(os.Stderr, "📚 Pruned %d stale collection IDs from config\n", pruned)
+					fmt.Fprintf(os.Stderr, "Pruned %d stale collection IDs from config\n", pruned)
 				}
 			}
 
@@ -282,7 +293,7 @@ func scanCollections(cfg *config.Config) {
 				activeCount = len(cfg.Collections.ActiveCollections)
 			}
 			if len(cols) > 0 {
-				fmt.Fprintf(os.Stderr, "📚 %d collections available (%d active) — /collections to manage\n", len(cols), activeCount)
+				fmt.Fprintf(os.Stderr, "%d collections available (%d active) — /collections to manage\n", len(cols), activeCount)
 			}
 		}()
 	}
@@ -317,11 +328,11 @@ func restoreEndpoint(app tui.AppModel, cfg *config.Config, a *TUIClientAdapter, 
 			a.client.UpdateConfig(llm.ConfigFrom(a.baseConfig))
 			a.summarize = nil // built for the startup endpoint's small model
 			a.applySystemPrompt()
-			app = app.WithEndpoint(sessionEndpoint)
+			app = app.WithEndpointAs(sessionEndpoint, providers.DetectProvider(namedCfg.BaseURL))
 			restored = true
 			tui.LogInfo(fmt.Sprintf("✓ Using endpoint from session: %s", sessionEndpoint))
 		} else {
-			tui.LogInfo(fmt.Sprintf("⚠ Could not load named config for %s, keeping the startup endpoint: %v", sessionEndpoint, loadErr))
+			tui.LogInfo(fmt.Sprintf("Warning: Could not load named config for %s, keeping the startup endpoint: %v", sessionEndpoint, loadErr))
 			unloaded = true
 		}
 	}
@@ -338,7 +349,7 @@ func restoreEndpoint(app tui.AppModel, cfg *config.Config, a *TUIClientAdapter, 
 		return fmt.Sprintf("session used %s, which could not be loaded; continuing on %s", sessionEndpoint, current)
 	}
 	if detectedProvider == "unknown" {
-		tui.LogInfo("⚠ Could not detect provider from BaseURL")
+		tui.LogInfo("Warning: Could not detect provider from BaseURL")
 		return app, note("the startup endpoint")
 	}
 	tui.LogInfo(fmt.Sprintf("✓ Setting endpoint to detected provider: %s", detectedProvider))
@@ -365,13 +376,16 @@ func restoreEndpoint(app tui.AppModel, cfg *config.Config, a *TUIClientAdapter, 
 // names (builtins never do, MCP tools are mcp__-prefixed), and custom skills
 // are registered for all modes, so putting back what was replaced restores
 // the old order exactly.
-func registerChatOnlyTools(registry *tools.Registry, cfg *config.Config) {
+func registerChatOnlyTools(registry *tools.Registry, workspace string, cfg *config.Config) {
 	before := map[string]tools.Tool{}
 	for _, t := range registry.GetAll() {
 		before[t.Name()] = t
 	}
-	builtin.RegisterConfigTools(registry, newBuiltinConfigAdapter(config.NewConfigLoader(cfg)))
+	builtin.RegisterConfigTools(registry, workspace, newBuiltinConfigAdapter(config.NewConfigLoader(cfg)))
 	builtin.RegisterCollectionsTools(registry, cfg)
+	if lore := builtin.NewPersonaLoreTool(workspace); lore != nil {
+		registry.RegisterWithModes(lore, tools.ModeChat)
+	}
 	for name, t := range before {
 		if cur, _ := registry.Get(name); cur != t {
 			registry.Register(t)

@@ -1,43 +1,43 @@
 {
   "format": "celeste-persona/v1 aes-256-gcm",
-  "core_commit": "e7fc118e0d7a5ece1ed05743be53999f5e16145e",
+  "core_commit": "52d9933b9498142616ce8e72fecc1a47f87a79cd",
   "container_commit": "27d88d01cc43e22f4ec68d0a6e68b2649ac813d0",
   "key_id": "08d86f504d6dae4f",
   "profiles": [
     {
       "profile": "full",
       "file": "celeste_full.enc",
-      "ciphertext_bytes": 43972,
-      "ciphertext_sha256": "e795334ec70bfa208c3f4851a2077d2c07f7749682e090556e7e93370b4f9064",
-      "plaintext_bytes": 43940,
-      "plaintext_sha256": "3e3d6138d300ce4812843e8780cd7eec8d163475eb815a5ceba333de28c5e84f",
-      "approx_tokens": 10613
+      "ciphertext_bytes": 18152,
+      "ciphertext_sha256": "7fd88e828d94479d0c5cdbc053de65c5a8ec9e07327d04fec764bef9a3e8d52f",
+      "plaintext_bytes": 18120,
+      "plaintext_sha256": "2534e1deab77a2d360911c27c41b4d2389fb53c8d9088d2f52f9b5c1be22dea3",
+      "approx_tokens": 4371
     },
     {
       "profile": "spine",
       "file": "celeste_spine.enc",
-      "ciphertext_bytes": 29031,
-      "ciphertext_sha256": "f1c4746c2d5ac4aecdce56955fada765b3ade9a82d60d6c9de410891a41c0711",
-      "plaintext_bytes": 28999,
-      "plaintext_sha256": "546596f0525348af241f5d1efe61c2b359c0160fed67f12feb6daa8a65e411b3",
-      "approx_tokens": 7009
+      "ciphertext_bytes": 11143,
+      "ciphertext_sha256": "de3235e0382b6ebfd581937534866e7cdd6913fe9b3716f263e5a80b7c45356b",
+      "plaintext_bytes": 11111,
+      "plaintext_sha256": "c2ce72c705b6af163d16e8a71b1073a251d7170f524655b856177ca0de41e076",
+      "approx_tokens": 2671
     },
     {
       "profile": "lite",
       "file": "celeste_lite.enc",
-      "ciphertext_bytes": 13016,
-      "ciphertext_sha256": "788d6fff1e3dda722f7b3dd0f2e18762c9965f5725d1dcb46e451452af1adb75",
-      "plaintext_bytes": 12984,
-      "plaintext_sha256": "82e754b472dc23cb5d8c6c07d22b8e4f396826815ab9d7ae858eeab19e5bbf49",
-      "approx_tokens": 3117
+      "ciphertext_bytes": 4936,
+      "ciphertext_sha256": "df1085b43df12344e25821445f6d45b8b7697c85ebdb1a75ac3e7819a564d9d3",
+      "plaintext_bytes": 4904,
+      "plaintext_sha256": "14f62a3eb38ac923c646490675a2cd0080fc3ab52653b74ee358dd9bcdd98439",
+      "approx_tokens": 1152
     },
     {
       "profile": "off",
       "file": "celeste_off.enc",
       "ciphertext_bytes": 618,
-      "ciphertext_sha256": "5c2c6251fa6ec29e26e58924a26eeb118e178c2b2029ff9c601e5430b8a98f28",
+      "ciphertext_sha256": "ceb55c37f5e82a7e82614728cba565bdc811791db68f6be0247da041d16e06ed",
       "plaintext_bytes": 586,
-      "plaintext_sha256": "dceccb131684834a4c0b262485bcbf7b79c1553972ff7b9fd4788cfc882bf917",
+      "plaintext_sha256": "060ab25228e347111853d30b4a2f7bc6ced1e111fec441448a06824dd7b06e70",
       "approx_tokens": 95
     }
   ]

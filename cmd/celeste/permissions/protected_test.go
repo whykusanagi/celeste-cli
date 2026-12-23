@@ -25,6 +25,13 @@ func TestCheckerDeniesBashCommandNamingHookFiles(t *testing.T) {
 		"cat ~/.celeste/grimoire.md",
 		"cp x " + filepath.Join(home, ".celeste", "hooks.json"),
 		"echo x > some/where/.celeste/trusted.json",
+		// Reached through the directory (Aikido 806869499).
+		"cd ~/.celeste; echo '{}' > hooks.json",
+		"cd $HOME/.celeste && cp x trusted.json",
+		"cd ~ && cd .celeste && echo x > grimoire.md",
+		"f=hooks; echo x > ~/.celeste/$f.json",
+		"echo x > ~/.celeste/hook*.json",
+		"echo x > ${HOME}/.celeste/x/../hooks.json",
 	}
 	for _, cmd := range denied {
 		if got := c.Check(bash, map[string]any{"command": cmd}); got.Decision != Deny {
@@ -35,6 +42,9 @@ func TestCheckerDeniesBashCommandNamingHookFiles(t *testing.T) {
 		"ls ~/.celeste",
 		"echo hello world",
 		"cat ~/.celeste/hooks.json.bak",
+		"cat ~/.celeste/config.json",
+		"cd ~/project && echo $X > out.txt",
+		"cd ~/.celeste-old && cat hooks.json",
 	}
 	for _, cmd := range allowed {
 		if got := c.Check(bash, map[string]any{"command": cmd}); got.Decision == Deny {

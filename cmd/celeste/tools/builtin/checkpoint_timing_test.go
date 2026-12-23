@@ -174,9 +174,8 @@ func TestSpliceFileCopyRecordsOnlyTheDestination(t *testing.T) {
 	assert.Equal(t, []string{filepath.Join(ws, "b.txt")}, sm.Files())
 }
 
-// One file under two names (a hard link here; letter case on Windows and
-// macOS) is one file: a move between them reorders it instead of writing
-// it twice and losing the region.
+// One file under two names by a hard link is refused (Aikido 806869894),
+// before anything is checkpointed or written.
 func TestSpliceFileMoveBetweenTwoNamesOfOneFile(t *testing.T) {
 	ws, sm := timingSetup(t)
 	a := filepath.Join(ws, "a.txt")
@@ -186,9 +185,10 @@ func TestSpliceFileMoveBetweenTwoNamesOfOneFile(t *testing.T) {
 	}
 	splice := NewSpliceFileTool(ws, WithSpliceFileSnapshots(sm))
 	res := run(t, splice, context.Background(), map[string]any{"op": "move", "source": "a.txt", "dest": "b.txt", "start_line": 1, "end_line": 1})
-	require.False(t, res.Error, res.Content)
-	assert.Equal(t, "2\n3\n1\n", get(t, a))
-	assert.Len(t, sm.Entries(), 1, "one file, one checkpoint")
+	require.True(t, res.Error, res.Content)
+	assert.Contains(t, res.Content, "hard link")
+	assert.Equal(t, "1\n2\n3\n", get(t, a))
+	assert.Empty(t, sm.Entries())
 }
 
 // A move whose region text also appears elsewhere in the source is not a

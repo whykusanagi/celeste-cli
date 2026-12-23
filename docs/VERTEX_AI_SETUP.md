@@ -1,183 +1,32 @@
-# Vertex AI Setup for Celeste CLI - COMPLETED ✅
+# Google Vertex AI setup
 
-## Summary
+Use a separate Vertex profile so the endpoint and credentials stay separate
+from Gemini AI Studio. You need a Google Cloud project with billing and
+permission to use a model in the chosen location. Review [credential
+migration](MIGRATING-2.1.md) before using an existing profile.
 
-Vertex AI has been successfully configured for your Celeste CLI on **2025-12-15**.
+## Configure a profile
 
-## Configuration Details
+Replace `PROJECT_ID`, `LOCATION` and `MODEL_ID` with values from your deployment.
+The CLI's default Vertex model remains unverified. Select a model available
+to your project before making a request.
 
-- **Project ID**: `your-project-id`
-- **Location**: `us-central1`
-- **Model**: `gemini-flash-latest`
-- **Config File**: `~/.celeste/config.vertex.json`
-- **Authenticated As**: `you@example.com`
-
-## How to Use
-
-### Start a Chat Session
-
-```bash
-./celeste --config vertex chat
+```sh
+celeste -config vertex config --set-url https://aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/LOCATION
+celeste -config vertex config --set-model MODEL_ID
 ```
 
-### One-Shot Query
+The Google backend supports Application Default Credentials. If you use a
+trusted Google credentials file, set its path on the profile. Celeste passes
+the credentials to the Google client without exporting that path to child
+shells. Keep the file outside your workspace.
 
-```bash
-./celeste --config vertex chat --once "Your question here"
+```sh
+celeste -config vertex config --set-google-credentials /absolute/path/to/credentials.json
 ```
 
-### Test Function Calling
-
-```bash
-./celeste --config vertex chat
-> Can you convert 100 USD to EUR?
-```
-
-## Token Management
-
-**IMPORTANT**: Access tokens expire after **1 hour**.
-
-### Refresh Token Before Each Session
-
-```bash
-~/bin/celeste-refresh-vertex-token.sh
-./celeste --config vertex chat
-```
-
-### Or Combined
-
-```bash
-~/bin/celeste-refresh-vertex-token.sh && ./celeste --config vertex chat
-```
-
-### Manual Token Refresh
-
-If the script fails, manually refresh:
-
-```bash
-# Get new token
-ACCESS_TOKEN=$(gcloud auth application-default print-access-token)
-
-# Update config
-./celeste config --config vertex --set-key "$ACCESS_TOKEN"
-```
-
-## Enabled APIs
-
-✅ `aiplatform.googleapis.com` - Vertex AI API
-✅ `generativelanguage.googleapis.com` - Generative AI API
-
-## Pricing
-
-- **Gemini 2.0 Flash**: $0.075 per 1M input tokens, $0.30 per 1M output tokens
-- **Gemini 1.5 Pro**: $1.25 per 1M input tokens, $5.00 per 1M output tokens
-
-See: https://cloud.google.com/vertex-ai/generative-ai/pricing
-
-## Comparison: Gemini API vs Vertex AI
-
-You now have **both** configured:
-
-| Feature | Gemini API (`config.gemini.json`) | Vertex AI (`config.vertex.json`) |
-|---------|----------------------------------|----------------------------------|
-| Setup | ✅ Simple API key | ✅ OAuth access token (1hr expiry) |
-| Authentication | Static key | Refreshable token |
-| Quotas | 60 RPM | Higher (configurable) |
-| Billing | None/credit card | GCP billing account |
-| Best for | Testing, personal use | Production, enterprises |
-| **Usage** | `./celeste --config gemini chat` | `./celeste --config vertex chat` |
-
-## Your Available Configs
-
-```bash
-# List all configs
-ls -1 ~/.celeste/config*.json
-
-# Current configs:
-# - config.json (default - DigitalOcean)
-# - config.gemini.json (Google AI Studio)
-# - config.vertex.json (Google Cloud Vertex AI) ⭐ NEW
-# - config.grok.json (xAI Grok)
-# - config.openai.json (OpenAI)
-# - config.openrouter.json (OpenRouter)
-# - config.elevenlabs.json (ElevenLabs)
-```
-
-## Troubleshooting
-
-### Token Expired Error
-
-If you see authentication errors:
-
-```bash
-~/bin/celeste-refresh-vertex-token.sh
-```
-
-### SSL/Network Errors
-
-If token refresh fails with SSL errors:
-
-```bash
-# Re-authenticate
-gcloud auth application-default login
-
-# Then try again
-~/bin/celeste-refresh-vertex-token.sh
-```
-
-### Permission Denied (403)
-
-Grant yourself Vertex AI permissions:
-
-```bash
-PROJECT_ID="your-project-id"
-USER_EMAIL="you@example.com"
-
-gcloud projects add-iam-policy-binding $PROJECT_ID \
-  --member="user:$USER_EMAIL" \
-  --role="roles/aiplatform.user"
-```
-
-### API Not Enabled Error
-
-```bash
-gcloud services enable aiplatform.googleapis.com
-gcloud services enable generativelanguage.googleapis.com
-```
-
-## Testing Checklist
-
-- [x] Authentication configured
-- [x] APIs enabled
-- [x] Config file created
-- [x] Basic chat test successful
-- [ ] Function calling test (try: "convert 100 USD to EUR")
-- [ ] Token refresh script works
-
-## Next Steps
-
-1. **Test function calling** to verify skills work on Vertex AI
-2. **Test streaming** - Celeste uses streaming by default
-3. **Monitor usage** in GCP Console: https://console.cloud.google.com/
-4. **Set up budget alerts** if needed
-
-## GCP Console Links
-
-- **Vertex AI Dashboard**: https://console.cloud.google.com/vertex-ai?project=your-project-id
-- **API Usage**: https://console.cloud.google.com/apis/dashboard?project=your-project-id
-- **Billing**: https://console.cloud.google.com/billing?project=your-project-id
-
-## Support
-
-If you encounter issues:
-
-1. Check token hasn't expired: `~/bin/celeste-refresh-vertex-token.sh`
-2. Verify authentication: `gcloud auth list`
-3. Check API status: `gcloud services list --enabled | grep -E "aiplatform|generative"`
-4. View Celeste logs: Check terminal output for error messages
-
----
-
-**Status**: ✅ **OPERATIONAL** - Tested and working as of 2025-12-15
-
-**Last Token Refresh**: Check `~/.celeste/config.vertex.json` for timestamp
+Check the selected endpoint and model with `celeste -config vertex config --show`.
+Start a billable session only when ready with `celeste -config vertex chat`.
+Check `/limits` for the sources of available estimates. Vertex has no hosted
+capability lookup in this release. See [Google provider notes](LLM_PROVIDERS.md)
+for differences from AI Studio.

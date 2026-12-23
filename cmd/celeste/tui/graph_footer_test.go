@@ -16,9 +16,10 @@ func TestGraphFooterFits(t *testing.T) {
 			m := newAuditApp(t, &fakeToolLLMClient{}, sz.w, sz.h)
 			var nodes []graphNode
 			for i := range 60 { // more files than the screen holds
-				nodes = append(nodes, graphNode{File: fmt.Sprintf("pkg/file_%02d.go", i), Package: "go"})
+				nodes = append(nodes, graphNode{File: fmt.Sprintf("pkg/file_%02d.go", i), Language: "go"})
 			}
-			g := GraphModel{nodes: nodes, expanded: map[int]bool{}, width: sz.w, height: sz.h, viewMode: "overview"}
+			g := GraphModel{nodes: nodes, width: sz.w, height: sz.h, viewMode: "overview"}
+			g.filter()
 			m.graphModel = &g
 			m.viewMode = "graph"
 			frame := auditView(m)

@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/atomicfile"
 	"golang.org/x/term"
 )
 
@@ -45,21 +44,25 @@ func initJev(cfg *config.Config, home string, in io.Reader, out io.Writer) error
 		key = strings.TrimSpace(line)
 		fmt.Fprintln(out)
 	}
-	switch {
-	case key != "":
-		if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+	if key != "" {
+		protected, err := config.SaveTypeSafeKey(home, key)
+		if err != nil {
 			return err
 		}
-		// Atomic, so the key is never readable at an old file's mode.
-		if err := atomicfile.Write(keyPath, []byte(key+"\n"), 0o600); err != nil {
+		if protected {
+			fmt.Fprintln(out, "Saved the TypeSafe key in the OS keychain")
+		} else {
+			fmt.Fprintf(out, "Saved the key to %s (readable only by you)\n", keyPath)
+		}
+	} else {
+		existing, err := config.ReadTypeSafeKey(home)
+		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Saved the key to %s (readable only by you)\n", keyPath)
-	default:
-		if _, err := os.Stat(keyPath); err != nil {
+		if existing == "" {
 			return errors.New("no TypeSafe key given: set TYPESAFE_API_KEY or paste the key when asked")
 		}
-		fmt.Fprintf(out, "Keeping the key in %s\n", keyPath)
+		fmt.Fprintln(out, "Keeping the saved TypeSafe key")
 	}
 	for _, f := range []*string{&cfg.JevPrune, &cfg.JevGate, &cfg.JevRoute} {
 		if *f != config.ModeOn {

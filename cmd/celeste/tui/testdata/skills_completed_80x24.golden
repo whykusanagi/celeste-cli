@@ -1,4 +1,4 @@
- ✨ Celeste CLI──────────────────────────────────────Press Ctrl+C twice to exit
+ Celeste CLI                                         Press Ctrl+C twice to exit
 ────────────────────────────────────────────────────────────────────────────────
 
 
@@ -18,7 +18,7 @@
 ❯ Type a message or 'help'...
 ❯
 ❯
- ⚙ mcp__serverserverserverserverserverserverserverserver__tooltooltooltooltoo… ✓
-⚙ off
- ↵ send · ⇧↵ newline · / commands · ⇧↑↓ scroll · Ctrl+K calls · Ctrl+C×2 quit
+ tool mcp__serverserverserverserverserverserverserverserver__tooltooltooltool… ✓
+tools off
+  Enter send   Shift+Enter newline   / commands   Ctrl+K calls   Ctrl+C×2 quit
 ● Ready

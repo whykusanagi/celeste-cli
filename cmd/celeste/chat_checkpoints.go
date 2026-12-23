@@ -32,6 +32,9 @@ func (a *TUIClientAdapter) UndoLastChange() (string, error) {
 	confirm := a.undoConfirm
 	a.undoConfirm = nil
 	e, err := a.snapshots.RevertLastIf(func(e checkpoints.Entry) error {
+		if e.NotBackedUp > 0 {
+			return nil // the file is left as it is: nothing to overwrite
+		}
 		now, changed, err := checkpoints.Changed(e)
 		if err != nil {
 			return err
@@ -46,6 +49,9 @@ func (a *TUIClientAdapter) UndoLastChange() (string, error) {
 		return "", err
 	}
 	name := checkpoints.DisplayPath(a.workspace, e.Path)
+	if e.NotBackedUp > 0 {
+		return fmt.Sprintf("%s was not restored: at %d bytes it was too large to back up before change %d, so it was left as it is.", name, e.NotBackedUp, e.Version), nil
+	}
 	if e.Backup == "" {
 		return fmt.Sprintf("Undid the creation of %s (deleted it).", name), nil
 	}
@@ -106,15 +112,22 @@ func (a *TUIClientAdapter) RewindTo(callIDs []string) (tui.RewindResult, error) 
 		// still show.
 		newest := map[string]checkpoints.Entry{}
 		var order []string
+		// A file whose every change here was too large to back up is
+		// left as it is, so there is nothing to warn about.
+		writes := map[string]bool{}
 		for _, e := range es {
 			if _, ok := newest[e.Path]; !ok {
 				order = append(order, e.Path)
 			}
 			newest[e.Path] = e
+			writes[e.Path] = writes[e.Path] || e.NotBackedUp == 0
 		}
 		states := map[string]checkpoints.FileState{}
 		var changed []checkpoints.Entry
 		for _, p := range order {
+			if !writes[p] {
+				continue
+			}
 			e := newest[p]
 			now, ch, err := checkpoints.Changed(e)
 			if err != nil {
@@ -145,9 +158,16 @@ func (a *TUIClientAdapter) RewindTo(callIDs []string) (tui.RewindResult, error) 
 	seen := map[string]bool{}
 	for _, e := range undone {
 		name := checkpoints.DisplayPath(a.workspace, e.Path)
-		if !seen[name] {
+		if !seen[name] && e.NotBackedUp == 0 {
 			seen[name] = true
 			res.Restored = append(res.Restored, name)
+		}
+	}
+	for _, e := range undone {
+		name := checkpoints.DisplayPath(a.workspace, e.Path)
+		if !seen[name] {
+			seen[name] = true
+			res.NotBackedUp = append(res.NotBackedUp, name)
 		}
 	}
 	if err == nil {

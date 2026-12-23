@@ -233,6 +233,7 @@ func TestNestedRoutesItsOwnWarningsAndNotices(t *testing.T) {
 	home := setupHome(t)
 	origTimeout, origUpdate := nestedCodeGraphTimeout, updateCodeGraph
 	t.Cleanup(func() { nestedCodeGraphTimeout, updateCodeGraph = origTimeout, origUpdate })
+	stopped := make(chan struct{})
 	var calls atomic.Int32
 	updateCodeGraph = func(ctx context.Context, idx *codegraph.Indexer) error {
 		if calls.Add(1) == 1 {
@@ -241,7 +242,8 @@ func TestNestedRoutesItsOwnWarningsAndNotices(t *testing.T) {
 			// parent's own "timed out" warning failed the routing check.
 			return nil
 		}
-		<-ctx.Done() // a child's refresh only stops when the family closes
+		defer close(stopped)
+		<-ctx.Done()
 		return ctx.Err()
 	}
 	nestedCodeGraphTimeout = 50 * time.Millisecond
@@ -259,6 +261,14 @@ func TestNestedRoutesItsOwnWarningsAndNotices(t *testing.T) {
 	}
 	if !strings.Contains(notices.all(), "code graph update timed out") {
 		t.Fatalf("child notices = %q, want the refresh timeout", notices.all())
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("child left a refresh running after timeout")
+	}
+	if parent.indexCtx.Err() != nil {
+		t.Fatal("child timeout cancelled the parent")
 	}
 	if p := parentWarns.all(); strings.Contains(p, "permissions config") || strings.Contains(p, "timed out") {
 		t.Fatalf("a child's warning reached the parent's sink:\n%s", p)
@@ -507,11 +517,23 @@ func TestNestedUnderTheChatDropsRepoMCPServers(t *testing.T) {
 	write(t, filepath.Join(ws, ".mcp.json"), strings.Replace(stubMCPConfig(t), `"probe"`, `"repo"`, 1))
 	// The person approves the repo's server when the chat asks.
 	w := &warnings{}
-	chat, err := Setup(ModeChat, testCfg(), ws, SetupOptions{Warn: w.add, Approve: func(hooks.Source, hooks.TrustStatus) hooks.Answer { return hooks.AnswerYes }})
+	chat, err := Setup(ModeChat, testCfg(), ws, SetupOptions{
+		Warn: w.add, DeferMCP: true,
+		Approve: func(hooks.Source, hooks.TrustStatus) hooks.Answer { return hooks.AnswerYes },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(chat.Close)
+	// This tests the child trust boundary. Both servers re-exec this
+	// instrumented test binary sequentially, which can exhaust the shared
+	// five-second startup budget on a loaded runner. Use the same manager
+	// and approval policy with a bounded fixture deadline.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := chat.MCP.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	global, repo := mcp.ToolName("probe", "echo"), mcp.ToolName("repo", "echo")
 	for _, name := range []string{global, repo} {
 		if _, ok := chat.Registry.Get(name); !ok {

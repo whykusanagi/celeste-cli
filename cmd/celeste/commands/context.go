@@ -17,7 +17,7 @@ func HandleContextCommand(args []string, contextTracker *config.ContextTracker) 
 	if contextTracker == nil {
 		return CommandResult{
 			Success: true,
-			Message: "📭 No messages in this session yet\n\n" +
+			Message: "No messages in this session yet\n\n" +
 				"Context tracking will begin after your first message.\n" +
 				"Send a message to start tracking token usage.",
 			ShouldRender: true,
@@ -38,7 +38,7 @@ func HandleContextCommand(args []string, contextTracker *config.ContextTracker) 
 		// compactor is available (no session history to prune).
 		return CommandResult{
 			Success:      false,
-			Message:      "⚠️  Nothing to compact here. Compaction prunes old tool results from a chat or agent session.",
+			Message:      "Warning: Nothing to compact here. Compaction prunes old tool results from a chat or agent session.",
 			ShouldRender: true,
 		}
 	case "reset":
@@ -50,7 +50,7 @@ func HandleContextCommand(args []string, contextTracker *config.ContextTracker) 
 	default:
 		return CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Unknown /context subcommand: %s\n\nAvailable: status, compact, reset", subcommand),
+			Message:      fmt.Sprintf("Unknown /context subcommand: %s\n\nAvailable: status, compact, reset", subcommand),
 			ShouldRender: true,
 		}
 	}
@@ -104,27 +104,23 @@ func showContextStatus(ct *config.ContextTracker) CommandResult {
 
 	// Status indicator
 	level := ct.GetWarningLevel()
-	var statusEmoji, statusText, statusColor string
+	var statusText, statusColor string
 	switch level {
 	case "critical":
-		statusEmoji = "🔴"
 		statusText = "Critical"
 		statusColor = "(>95% - near the limit)"
 	case "caution":
-		statusEmoji = "🟠"
 		statusText = "Caution"
 		statusColor = "(>85% - high)"
 	case "warn":
-		statusEmoji = "🟡"
 		statusText = "Warning"
 		statusColor = "(>75% - approaching limit)"
 	default:
-		statusEmoji = "🟢"
 		statusText = "Normal"
 		statusColor = "(healthy)"
 	}
 
-	output.WriteString(fmt.Sprintf("STATUS:           %s %s %s\n\n", statusEmoji, statusText, statusColor))
+	output.WriteString(fmt.Sprintf("STATUS:           %s %s\n\n", statusText, statusColor))
 
 	// Recommendations
 	output.WriteString("RECOMMENDATIONS:\n")

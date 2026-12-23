@@ -18,9 +18,10 @@ import (
 // silent-corruption vector. It is the deterministic counterpart to patch_file.
 type SpliceFileTool struct {
 	BaseTool
-	workspace string
-	tracker   *checkpoints.FileTracker
-	snapMgr   *checkpoints.SnapshotManager
+	workspace   string
+	diagnostics *diagnostics
+	tracker     *checkpoints.FileTracker
+	snapMgr     *checkpoints.SnapshotManager
 }
 
 // NewSpliceFileTool creates a SpliceFileTool bound to the given workspace.
@@ -228,6 +229,11 @@ func (t *SpliceFileTool) Execute(ctx context.Context, input map[string]any, prog
 		"source_bytes":       len(sourceAfter),
 		"dest_bytes":         len(newDest),
 		"routed_through_llm": false,
+	}
+	if op == "move" && !sameFile {
+		t.diagnostics.after(ctx, result, destReal, sourceReal)
+	} else {
+		t.diagnostics.after(ctx, result, destReal)
 	}
 	return tools.ToolResult{Content: formatResult(result), Metadata: result}, nil
 }

@@ -29,7 +29,8 @@ type ChatModel struct {
 	// typingCursor is the styled corruption buffer shown after the reply
 	// being typed out. It is celeste's own styling, kept apart from the
 	// reply text so only the text is escaped (renderMessageOpt).
-	typingCursor string
+	typingCursor  string
+	historyRender []renderedTurn
 }
 
 // NewChatModel creates a new chat model.
@@ -442,19 +443,21 @@ func (m ChatModel) ApplySummary(cut int, summary []ChatMessage) ChatModel {
 			msg.ProviderBlocks = nil // replaced by the summary: an edit (2.0 F3)
 			marked++
 		} else if llmVisible && !inserted {
-			msgs = append(msgs, hideAll(summary)...)
+			msgs = append(msgs, HiddenSummary(summary)...)
 			inserted = true
 		}
 		msgs = append(msgs, msg)
 	}
 	if !inserted {
-		msgs = append(msgs, hideAll(summary)...)
+		msgs = append(msgs, HiddenSummary(summary)...)
 	}
 	m.messages = msgs
 	return m
 }
 
-func hideAll(in []ChatMessage) []ChatMessage {
+// HiddenSummary marks the replacement prefix for both the live loop
+// and scrollback so subsequent history snapshots keep it hidden.
+func HiddenSummary(in []ChatMessage) []ChatMessage {
 	out := make([]ChatMessage, len(in))
 	for i, msg := range in {
 		meta := map[string]any{"hidden": true}
@@ -506,12 +509,30 @@ func (m ChatModel) ShowingSkillCalls() bool {
 	return m.showSkillCalls
 }
 
+// Only completed turns may be reused during a reveal. No cache is shared
+// between conversations or retained after the final frame.
+type renderedTurn struct {
+	role, content, text string
+	stamp               time.Time
+	width               int
+	plain               bool
+}
+
 // updateContent rebuilds the viewport content from messages.
 func (m *ChatModel) updateContent() {
 	if !m.ready {
 		return
 	}
 
+	const cachedTurns = 512
+	const cacheBytes = 4 << 20
+	budget := cacheBytes
+	start := max(0, len(m.messages)-cachedTurns)
+	if !m.typingActive {
+		m.historyRender = nil
+	} else if n := len(m.messages) - start; len(m.historyRender) != n {
+		m.historyRender = make([]renderedTurn, n)
+	}
 	var lines []string
 	contentWidth := m.width - 4 // Account for padding and some margin
 
@@ -579,7 +600,19 @@ func (m *ChatModel) updateContent() {
 			}
 		}
 		skipMarkdown := (i == lastAssistantIdx)
-		lines = append(lines, m.renderMessageOpt(msg, contentWidth, skipMarkdown))
+		if skipMarkdown || i < start || m.historyRender == nil || len(msg.Content) > budget {
+			lines = append(lines, m.renderMessageOpt(msg, contentWidth, skipMarkdown))
+		} else {
+			slot := &m.historyRender[i-start]
+			if slot.role != msg.Role || slot.content != msg.Content || slot.stamp != msg.Timestamp || slot.plain != msg.plain || slot.width != contentWidth {
+				*slot = renderedTurn{role: msg.Role, content: msg.Content, stamp: msg.Timestamp, plain: msg.plain, width: contentWidth, text: m.renderMessageOpt(msg, contentWidth, false)}
+			}
+			lines = append(lines, slot.text)
+			budget -= len(slot.text) + len(slot.content)
+			if budget < 0 {
+				*slot = renderedTurn{}
+			}
+		}
 		lines = append(lines, "") // Spacing between messages
 	}
 
@@ -870,6 +903,10 @@ func (m ChatModel) SyncLLM(history []ChatMessage, keepLive bool) ChatModel {
 		msgs = append(msgs, h)
 	}
 	msgs = append(msgs, history[j:]...)
+	// Live user attachments belong only to the requesting turn.
+	for i := range msgs {
+		msgs[i].Images = nil
+	}
 	m.messages = msgs
 	m.updateContent()
 	if !m.userScrolled {

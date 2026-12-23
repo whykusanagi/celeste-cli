@@ -118,7 +118,8 @@ func TestMCPPanel_ApproveFailureReported(t *testing.T) {
 }
 
 func TestMCPHintsNameApprove(t *testing.T) {
-	assert.Contains(t, hintsFor("chat", true), "a approve")
+	p, _ := approvalPanel("pending")
+	assert.Contains(t, stripANSI(p.View()), "A approve")
 }
 
 // Review: r (reconnect) must not start a declined or pending server

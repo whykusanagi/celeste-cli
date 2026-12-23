@@ -25,25 +25,6 @@ func keyName(k tea.KeyMsg) string {
 	return k.String()
 }
 
-// typeEach feeds a text burst to the app one character at a time, the
-// way it arrives when typed: for a view whose text field reads single
-// keys (graph search). It stops once a letter leaves the view the burst
-// started in, so the rest never lands in another view's input.
-func (m AppModel) typeEach(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	var cmds []tea.Cmd
-	var model tea.Model = m
-	for _, r := range k.Runes {
-		app, ok := model.(AppModel)
-		if !ok || app.viewMode != m.viewMode {
-			break
-		}
-		var cmd tea.Cmd
-		model, cmd = app.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}, Alt: k.Alt})
-		cmds = append(cmds, cmd)
-	}
-	return model, tea.Batch(cmds...)
-}
-
 // burstWindow: keys closer together than this came in one input burst,
 // a paste on a terminal without bracketed paste. Nobody presses a key
 // and then Enter that fast, so a modal never takes such an Enter as a

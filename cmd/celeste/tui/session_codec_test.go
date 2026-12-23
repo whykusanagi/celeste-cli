@@ -165,3 +165,19 @@ func TestSessionCodecClearsBlocksWhenACallIsDropped(t *testing.T) {
 	require.Len(t, got[1].ToolCalls, 1)
 	assert.Nil(t, got[1].ProviderBlocks)
 }
+
+func TestSessionCodecRestrictsAnswersToOneExchange(t *testing.T) {
+	call := config.SessionMessage{Role: "assistant", ToolCalls: []config.SessionToolCall{{ID: "reused"}}}
+	result := config.SessionMessage{Role: "tool", ToolCallID: "reused", Content: "valid"}
+	later := config.SessionMessage{Role: "user", Content: "again"}
+	compacted := result
+	compacted.Compacted = true
+	got := ChatMessagesFromSession([]config.SessionMessage{
+		result, call, compacted, later, call, result, result, later, call,
+	})
+	require.Len(t, got, 4)
+	require.Equal(t, "user", got[0].Role)
+	require.Len(t, got[1].ToolCalls, 1)
+	require.Equal(t, "valid", got[2].Content)
+	require.Equal(t, "user", got[3].Role)
+}

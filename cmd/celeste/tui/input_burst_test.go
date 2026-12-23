@@ -128,14 +128,16 @@ func TestGraphSearchEscEndsSearchOnly(t *testing.T) {
 	assert.False(t, m.graphModel.searching)
 }
 
-// typeEach stops once a letter leaves the view the burst started in, so
-// the rest of the burst never lands in another view's input.
-func TestTypeEachStopsWhenViewChanges(t *testing.T) {
+// The graph handles search bursts as a whole. Outside search, a burst
+// containing q must neither leave the graph nor type into the draft.
+func TestGraphBurstDoesNotSwitchViews(t *testing.T) {
 	m := NewApp(nil)
-	m.graphModel = &GraphModel{} // not searching: q leaves the view
+	m.graphModel = &GraphModel{}
 	m.viewMode = "graph"
-	model, _ := m.typeEach(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("quick")})
-	app := model.(AppModel)
-	assert.Equal(t, "chat", app.viewMode)
-	assert.Equal(t, "", app.input.Value())
+	m, _ = step(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("quick")})
+	assert.Equal(t, "graph", m.viewMode)
+	assert.Empty(t, m.input.Value())
+	m, _ = step(t, m, runeKey('q'))
+	assert.Equal(t, "chat", m.viewMode)
+	assert.Empty(t, m.input.Value())
 }

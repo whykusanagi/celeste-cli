@@ -86,3 +86,18 @@ or else its last reply as the summary.
 The same JSON is the run's result in `/agents`, which shows each typed
 run's type and the first line of its summary, and it is what a DAG
 dependent receives as its dependency's result.
+
+## Managed review dependencies
+
+For a `review` or `explore` task, provide a fresh `task_id` and the saved
+`managed_run`. Reference earlier tasks in `depends_on` or
+`optional_depends_on`. A required task must have submitted a typed result
+for the same workspace and artifact. A fallback summary cannot satisfy it.
+Use `return_to` with a new task ID and describe the rejected evidence in
+the goal. The earlier result and its required descendants become stale.
+
+Open `/agents` to see ownership and dependencies. Use `/agents check <task_id>`
+to inspect required and optional results against the saved run. This graph
+belongs to the current session. For an accepted checked edit, a caller can
+[rerun the original checks](MANAGED-RUNS.md#bounded-repairs-and-review-dependencies)
+separately on macOS.

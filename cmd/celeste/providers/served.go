@@ -24,6 +24,13 @@ func overridden(provider string) bool {
 // ResolveFromMemory. It may block on the network: never call it from a
 // Bubble Tea Update.
 func PrepareModels(ctx context.Context, provider, baseURL, apiKey string, models ...string) {
+	// Refresh once when an endpoint first enters this process, even with a
+	// fresh disk fallback. Coalesce concurrent calls and preserve offline use.
+	if HasCatalog(provider) && !overridden(provider) && !fetchBlocked(catalogKey(provider, baseURL, apiKey)) {
+		if _, _, loaded := MemoryCatalog(provider, baseURL, apiKey); !loaded {
+			_, _ = RefreshCatalog(ctx, provider, baseURL, apiKey)
+		}
+	}
 	// A stale list can't prove a model gone: refresh it now (bounded), and
 	// keep the stale one if that fails.
 	if _, stale, cached := CachedCatalog(provider, baseURL, apiKey); cached && stale && !fetchBlocked(catalogKey(provider, baseURL, apiKey)) {

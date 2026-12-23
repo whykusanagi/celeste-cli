@@ -100,7 +100,7 @@ func TestDocsClaimsMatchCode(t *testing.T) {
 		{"docs/LLM_PROVIDERS.md", "`celeste chat` \\(TUI\\) \\| (\\d+) built-in", func(d docTruths) int { return d.chatTools }, "chat-mode tools"},
 		{"docs/LLM_PROVIDERS.md", "`celeste agent` \\| (\\d+) built-in", func(d docTruths) int { return d.agentTools }, "agent-mode tools"},
 		{"docs/PROVIDER_AUDIT_MATRIX.md", `(\d+) chat providers`, func(d docTruths) int { return d.chatProviders }, "chat providers"},
-		{"docs/CAPABILITIES.md", `\*\*(\d+) dev-crushing tools\*\*`, all, "built-in tools"},
+		{"docs/CAPABILITIES.md", `\*\*(\d+) built-in tools\*\*`, all, "built-in tools"},
 		{"docs/CAPABILITIES.md", `\*\*(\d+) Chat Providers:\*\*`, func(d docTruths) int { return d.chatProviders }, "chat providers"},
 		{"docs/ARCHITECTURE.md", `\*\*(\d+) Built-in Tools\*\*`, all, "built-in tools"},
 		{"docs/ARCHITECTURE.md", `(\d+) tools across categories`, all, "built-in tools"},

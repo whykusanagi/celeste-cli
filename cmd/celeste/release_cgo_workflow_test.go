@@ -27,12 +27,13 @@ type workflowFile struct {
 			} `yaml:"matrix"`
 		} `yaml:"strategy"`
 		Steps []struct {
-			Name string            `yaml:"name"`
-			If   string            `yaml:"if"`
-			Uses string            `yaml:"uses"`
-			Run  string            `yaml:"run"`
-			Env  map[string]string `yaml:"env"`
-			With map[string]any    `yaml:"with"`
+			ContinueOnError any               `yaml:"continue-on-error"`
+			Name            string            `yaml:"name"`
+			If              string            `yaml:"if"`
+			Uses            string            `yaml:"uses"`
+			Run             string            `yaml:"run"`
+			Env             map[string]string `yaml:"env"`
+			With            map[string]any    `yaml:"with"`
 		} `yaml:"steps"`
 	} `yaml:"jobs"`
 }
@@ -157,5 +158,45 @@ func TestCIRunsTreeSitterAndThePureGoFallback(t *testing.T) {
 	}
 	if !pureGo {
 		t.Error("ci.yml never tests a CGO_ENABLED=0 build")
+	}
+}
+
+// Windows Credential Manager must run in CI and against the actual Windows
+// candidate before upload. A release dry run must exercise the same checks.
+func TestWindowsCredentialGate(t *testing.T) {
+	for _, tc := range []struct {
+		workflow, job, condition, candidate string
+	}{
+		{"ci.yml", "test", "runner.os == 'Windows'", `"$RUNNER_TEMP/celeste-keyring.exe"`},
+		{"release.yml", "build", "matrix.target == 'windows-amd64'", "dist/celeste-windows-amd64.exe"},
+	} {
+		t.Run(tc.workflow, func(t *testing.T) {
+			_, wf := readWorkflow(t, tc.workflow)
+			gate, build, upload := -1, -1, -1
+			for i, step := range wf.Jobs[tc.job].Steps {
+				if step.Name == "Build binaries" {
+					build = i
+				}
+				if strings.HasPrefix(step.Uses, "actions/upload-artifact") {
+					upload = i
+				}
+				if !strings.Contains(step.Run, "bash scripts/ci-windows.sh "+tc.candidate) {
+					continue
+				}
+				gate = i
+				if step.If != tc.condition || step.ContinueOnError != nil {
+					t.Error("Windows gate must run unconditionally on the Windows target and propagate failures")
+				}
+				if len(step.Env) != 0 || strings.Contains(step.Run, "secrets.") {
+					t.Error("Windows gate must not receive workflow secrets")
+				}
+			}
+			if gate < 0 {
+				t.Fatal("missing Windows credential gate")
+			}
+			if tc.job == "build" && !(build >= 0 && build < gate && gate < upload) {
+				t.Errorf("expected build, credential gate, upload in order, got %d, %d, %d", build, gate, upload)
+			}
+		})
 	}
 }

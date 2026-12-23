@@ -295,9 +295,11 @@ func TestSetupTimingNoticesGoToNotice(t *testing.T) {
 	origTimeout, origUpdate := codeGraphTimeout, updateCodeGraph
 	t.Cleanup(func() { codeGraphTimeout, updateCodeGraph = origTimeout, origUpdate })
 	codeGraphTimeout = 50 * time.Millisecond
-	// The update blocks until Close cancels it, so the timeout always wins:
+	// The update blocks until the timeout cancels it, so the timeout always wins:
 	// no race between a real update and the timer.
+	stopped := make(chan struct{})
 	updateCodeGraph = func(ctx context.Context, _ *codegraph.Indexer) error {
+		defer close(stopped)
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -307,6 +309,14 @@ func TestSetupTimingNoticesGoToNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(env.Close)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup left the indexer running until exit")
+	}
+	if env.indexCtx.Err() != nil {
+		t.Fatal("cancelled the session instead of the update")
+	}
 	if !strings.Contains(notices.all(), "code graph update timed out") {
 		t.Fatalf("notices = %q", notices.all())
 	}
@@ -366,5 +376,125 @@ func TestEnvRefreshDiscoveryCountsLateTools(t *testing.T) {
 	env.RefreshDiscovery()
 	if !env.Registry.DiscoveryMode() {
 		t.Fatalf("%d tools and discovery still off", env.Registry.Count())
+	}
+}
+
+func TestSetupSkipsBroadGraphRoots(t *testing.T) {
+	home := setupHome(t)
+	write(t, filepath.Join(home, "project", "main.go"), "package main\n")
+	for _, ws := range []string{home, filepath.Dir(home), filepath.VolumeName(home) + string(os.PathSeparator)} {
+		if !broadGraphRoot(ws, home) {
+			t.Errorf("unsafe graph root %q", ws)
+		}
+	}
+	if broadGraphRoot(filepath.Join(home, "project"), home) {
+		t.Fatal("project under home was rejected")
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(home, alias); err == nil && !broadGraphRoot(alias, home) {
+		t.Fatal("home alias accepted")
+	}
+	db := codegraph.IndexPath(home)
+	for _, existing := range []bool{false, true} {
+		if existing {
+			write(t, db, "existing database")
+		}
+		var notes warnings
+		env, err := Setup(ModeChat, testCfg(), home, SetupOptions{Notice: notes.add})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.Close()
+		if env.Indexer != nil || !strings.Contains(notes.all(), "specific project") {
+			t.Fatalf("unexpected home graph or missing notice: %q", notes.all())
+		}
+		data, err := os.ReadFile(db)
+		if existing && (err != nil || string(data) != "existing database") {
+			t.Fatal("home cache modified")
+		}
+		if !existing && !os.IsNotExist(err) {
+			t.Fatal("home cache created")
+		}
+	}
+}
+
+func TestGraphAccountHomeWithInheritedEnvironment(t *testing.T) {
+	inherited := setupHome(t)
+	info, err := os.Stat(inherited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only compare identities. Never run setup or walk a real account home.
+	for _, h := range accountHomes(info) {
+		if st, err := os.Stat(h); err == nil && st.IsDir() && filepath.IsAbs(h) {
+			if !broadGraphRoot(h, inherited) {
+				t.Error("account home allowed with misleading HOME")
+			}
+			t.Log("independent account home protected")
+		}
+	}
+	if broadGraphRoot(t.TempDir(), inherited) {
+		t.Fatal("ordinary directory rejected")
+	}
+}
+
+func TestGraphUnusableHome(t *testing.T) {
+	ws := t.TempDir()
+	for _, h := range []string{"", "relative", filepath.Join(ws, "absent")} {
+		t.Setenv("HOME", h)
+		t.Setenv("USERPROFILE", h)
+		env := &Env{home: userHome(), opts: SetupOptions{Notice: func(string) {}}}
+		if env.setupCodeGraph(ws) != "" || env.Indexer != nil {
+			t.Fatal("index created with unusable home")
+		}
+	}
+	if _, err := os.Stat(filepath.Join(ws, ".celeste")); !os.IsNotExist(err) {
+		t.Fatal("created relative cache")
+	}
+}
+
+func TestGraphScopeIndependentOfAccount(t *testing.T) {
+	setupHome(t)
+	ws := t.TempDir()
+	path := filepath.Join(ws, "large.py")
+	write(t, path, "")
+	if err := os.Truncate(path, 65<<20); err != nil {
+		t.Fatal(err)
+	}
+	db := codegraph.IndexPath(ws)
+	env := &Env{home: userHome(), Registry: tools.NewRegistry(), opts: SetupOptions{IndexPrompt: true, Notice: func(string) {}}}
+	if s := env.setupCodeGraph(ws); !strings.Contains(s, "Index deferred") {
+		t.Fatal(s)
+	}
+	defer env.indexCancel()
+	defer env.Indexer.Close()
+	if env.Indexer.IndexDeferral() != codegraph.ErrAutomaticSize {
+		t.Fatal(env.Indexer.IndexDeferral())
+	}
+	tool, ok := env.Registry.Get("code_search")
+	if !ok {
+		t.Fatal("graph tool missing")
+	}
+	input := map[string]any{"query": "hello", "mode": "keyword"}
+	r, err := tool.Execute(t.Context(), input, nil)
+	if err != nil || !r.Error || !strings.Contains(r.Content, "/index update") {
+		t.Fatal(r, err)
+	}
+	write(t, path, "def hello():\n    pass\n")
+	if err := env.Indexer.UpdateAutomatic(t.Context()); err != codegraph.ErrAutomaticSize {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Dir(db)); !os.IsNotExist(err) {
+		t.Fatal("created cache before consent")
+	}
+	if err := env.Indexer.Update(); err != nil {
+		t.Fatal(err)
+	}
+	if env.Indexer.Pending() || env.Indexer.IndexDeferral() != "" {
+		t.Fatal("still deferred")
+	}
+	r, err = tool.Execute(t.Context(), input, nil)
+	if err != nil || r.Error || !strings.Contains(r.Content, "hello") {
+		t.Fatal(r, err)
 	}
 }

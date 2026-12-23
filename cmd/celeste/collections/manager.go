@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
@@ -88,6 +89,32 @@ func (m *Manager) ListCollections() ([]Collection, error) {
 // config.SaveCollections.
 func (m *Manager) SaveConfig() error {
 	return config.SaveCollections(m.config)
+}
+
+// SaveEnabled applies a toggle or a batch of stale IDs to a private copy.
+// A failed profile write must leave the live chat and picker in sync.
+func (m *Manager) SaveEnabled(ids []string, enabled bool) error {
+	cfg := *m.config
+	if cfg.Collections != nil {
+		c := *cfg.Collections
+		c.ActiveCollections = slices.Clone(c.ActiveCollections)
+		cfg.Collections = &c
+	}
+	staged := NewManager(m.client, &cfg)
+	change := staged.DisableCollection
+	if enabled {
+		change = staged.EnableCollection
+	}
+	for _, id := range ids {
+		if err := change(id); err != nil {
+			return err
+		}
+	}
+	if err := staged.SaveConfig(); err != nil {
+		return err
+	}
+	m.config.Collections = cfg.Collections
+	return nil
 }
 
 // ValidateDocument checks if a document is valid for upload

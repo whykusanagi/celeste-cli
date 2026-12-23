@@ -98,7 +98,10 @@ func (sm *SnapshotManager) oldSidesLocked() []oldSide {
 	olds := make([]oldSide, 0, len(paths))
 	for _, path := range paths {
 		o := oldSide{e: earliest[path]}
-		if o.e.Backup != "" {
+		switch {
+		case o.e.NotBackedUp > 0:
+			o.size, o.big = o.e.NotBackedUp, true
+		case o.e.Backup != "":
 			o.size, o.data, o.big, o.err = sm.readBackup(o.e)
 		}
 		olds = append(olds, o)
@@ -141,7 +144,7 @@ func compare(o oldSide, c *FileChange) error {
 	if o.err != nil {
 		return o.err
 	}
-	hasOld := o.e.Backup != ""
+	hasOld := o.e.Backup != "" || o.e.NotBackedUp > 0
 	if !hasOld {
 		c.IsNew = true
 	}

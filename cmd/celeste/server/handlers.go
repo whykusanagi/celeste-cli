@@ -131,6 +131,35 @@ func checkProtected(rel string) error {
 	return nil
 }
 
+// SensitiveWorkspace says why ws is a risky directory to serve: it is
+// home, a filesystem root, inside a protected directory or holds one at
+// its top level. "" means it is fine. resolveWorkspace takes the server's
+// own workspace unchecked, so the file tools reach everything under it
+// (Aikido 806869608).
+func SensitiveWorkspace(ws string) string {
+	real := diskCase(realPath(canonicalWorkspace(ws)))
+	if filepath.Dir(real) == real {
+		return "is a filesystem root"
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		realHome := diskCase(realPath(home))
+		if real == realHome {
+			return "is your home directory"
+		}
+		if rel, ok := relUnder(realHome, real); ok {
+			if err := checkProtected(rel); err != nil {
+				return "is inside a protected directory (" + err.Error() + ")"
+			}
+		}
+	}
+	for _, dir := range protectedWorkspaceDirs {
+		if _, err := os.Lstat(filepath.Join(real, filepath.FromSlash(dir))); err == nil {
+			return "contains " + dir
+		}
+	}
+	return ""
+}
+
 // realPath is the absolute path p with symlinks resolved. When p does not
 // exist yet its deepest existing ancestor is resolved and the rest joined
 // on, so a not-yet-created directory under a symlink is judged by where it
@@ -230,6 +259,11 @@ func celesteToolDef() mcp.MCPToolDef {
 				"default": "chat",
 				"description": "Execution mode: chat for single turn, agent for multi-step autonomous work"
 			},
+			"access": {
+				"type": "string",
+				"enum": ["review"],
+				"description": "With mode agent, request a read-only snapshot review. Returns a live run_id and durable agent_run_id for local status."
+			},
 			"workspace": {
 				"type": "string",
 				"description": "Working directory (defaults to server cwd)"
@@ -271,6 +305,20 @@ func registerCelesteTool(s *Server) {
 		cfg := s.config.CelesteConfig
 		if cfg == nil {
 			return nil, fmt.Errorf("celeste config not loaded")
+		}
+
+		if access, present := args["access"]; present {
+			if mode != "agent" || access != "review" || SensitiveWorkspace(workspace) != "" {
+				return nil, softError("access requires mode agent, review and a safe workspace")
+			}
+			for k := range args {
+				switch k {
+				case "mode", "workspace", "prompt", "access":
+				default:
+					return nil, softError("unexpected parameter in review")
+				}
+			}
+			return s.runManagedReview(ctx, cfg, prompt, workspace)
 		}
 
 		switch mode {

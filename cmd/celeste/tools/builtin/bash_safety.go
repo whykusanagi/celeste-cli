@@ -178,6 +178,31 @@ func privilegeCommand(words []string) bool {
 // forkLoopPattern: a fork in an endless loop.
 var forkLoopPattern = regexp.MustCompile(`\bfork\b.*\bwhile\b.*\btrue\b`)
 
+// shellFunction matches a function definition, name() { body } or
+// function name { body }, capturing the name and the body up to the first }.
+var shellFunction = regexp.MustCompile(`(?:\bfunction\s+([^\s(){};|&]+)\s*(?:\(\s*\))?|([^\s(){};|&]+)\s*\(\s*\))\s*\{([^}]*)\}`)
+
+// recursiveForkFunction reports a function that calls itself and pipes or
+// backgrounds: the shape of every fork bomb, whatever it is named (Aikido
+// 806869378 -- the literal :(){ :|:& };: check missed f(){ f|f& };f).
+// Best-effort, like the rest of this file.
+func recursiveForkFunction(command string) bool {
+	for _, m := range shellFunction.FindAllStringSubmatch(command, -1) {
+		name, body := m[1]+m[2], m[3]
+		if !strings.ContainsAny(body, "|&") {
+			continue
+		}
+		for _, w := range strings.FieldsFunc(body, func(r rune) bool {
+			return strings.ContainsRune(" \t\n;|&()<>", r)
+		}) {
+			if w == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // checkDangerousCommand inspects a shell command for dangerous patterns.
 // Returns a human-readable rejection reason, or "" if the command is safe.
 func checkDangerousCommand(command string) string {
@@ -252,7 +277,8 @@ func checkDangerousCommand(command string) string {
 	// === FORK BOMBS / RESOURCE EXHAUSTION ===
 	if strings.Contains(command, ":(){ :|:& };:") ||
 		strings.Contains(command, "./$0|./$0&") ||
-		forkLoopPattern.MatchString(lower) {
+		forkLoopPattern.MatchString(lower) ||
+		recursiveForkFunction(command) {
 		return "fork bombs are not permitted"
 	}
 

@@ -357,3 +357,48 @@ func TestSessionResumePickerChoiceIsRecorded(t *testing.T) {
 	assert.Equal(t, "openai", saved.GetEndpoint())
 	assert.False(t, saved.GetModelPinned())
 }
+
+type rejectingModelClient struct{ endpointClient }
+
+func (*rejectingModelClient) ChangeModel(string) error { return fmt.Errorf("rejected model") }
+
+func TestFailedModelSwitchKeepsResumedSession(t *testing.T) {
+	for _, picker := range []bool{false, true} {
+		t.Run(fmt.Sprintf("picker=%t", picker), func(t *testing.T) {
+			m, mgr, other := newSessionTestApp(t)
+			other.SetEndpoint("venice")
+			other.SetModel("venice-model")
+			require.NoError(t, mgr.mgr.Save(other))
+			cfg, err := config.Load()
+			require.NoError(t, err)
+			cfg.Model = "active"
+			require.NoError(t, config.Save(cfg))
+			m = m.WithEndpoint("openai")
+			m.model = "active"
+			m.header = m.header.SetModel("active")
+			m, _ = step(t, m, SendMessageMsg{Content: "/session resume " + other.ID})
+			m.llmClient = &rejectingModelClient{endpointClient{ep: ActiveEndpoint{Provider: "openai", Model: "active"}}}
+			before := m.header
+			require.NotNil(t, m.heldSession)
+			if picker {
+				m.selectorActive = true
+				m, _ = step(t, m, SelectorResultMsg{Selected: &SelectorItem{ID: "bad-model"}})
+			} else {
+				m, _ = step(t, m, SendMessageMsg{Content: "/set-model bad-model --force"})
+			}
+			assert.Contains(t, m.status.text, "rejected model")
+			assert.Equal(t, before, m.header)
+			assert.NotNil(t, m.heldSession)
+			assert.Equal(t, "active", m.model)
+			assert.Empty(t, m.modelTrial)
+			m.persistSession()
+			saved, err := mgr.mgr.Load(other.ID)
+			require.NoError(t, err)
+			assert.Equal(t, "venice", saved.GetEndpoint())
+			assert.Equal(t, "venice-model", saved.GetModel())
+			cfg, err = config.Load()
+			require.NoError(t, err)
+			assert.Equal(t, "active", cfg.Model)
+		})
+	}
+}

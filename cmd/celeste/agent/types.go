@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/llm"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/loop"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts"
@@ -22,6 +23,7 @@ const (
 	StatusRunning           = "running"
 	StatusCompleted         = "completed"
 	StatusFailed            = "failed"
+	StatusBlocked           = "blocked"
 	StatusMaxTurnsReached   = "max_turns_reached"
 	StatusNoProgressStopped = "no_progress_stopped"
 	StatusCancelled         = "cancelled"
@@ -110,6 +112,11 @@ type Options struct {
 	// resolves to Ask. The TUI's /agent sets it to its permission modal (#172);
 	// without it, Ask means deny.
 	PromptFunc tools.PromptFunc `json:"-"`
+	// SessionRulesOnly keeps an "always allow/deny" answered through
+	// PromptFunc to this run instead of saving it to permissions.json: set
+	// for a subagent fed another agent's output, whose asks that output may
+	// have provoked.
+	SessionRulesOnly bool `json:"-"`
 	// Nested marks a runner started by another run (a subagent, an
 	// orchestrator lane, the TUI's /agent). It skips SessionStart and Stop
 	// hooks, which belong to the top-level run; a subagent fires
@@ -222,6 +229,7 @@ type PlanStep struct {
 }
 
 type VerificationCheck struct {
+	Sandbox   string    `json:"sandbox,omitempty"`
 	Command   string    `json:"command"`
 	Passed    bool      `json:"passed"`
 	ExitCode  int       `json:"exit_code"`
@@ -240,6 +248,7 @@ type Step struct {
 }
 
 type RunState struct {
+	Shell                      *shellrun.Selection `json:"shell,omitempty"`
 	RunID                      string              `json:"run_id"`
 	Goal                       string              `json:"goal"`
 	Status                     string              `json:"status"`

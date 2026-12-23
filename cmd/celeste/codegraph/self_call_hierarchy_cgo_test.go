@@ -24,3 +24,15 @@ func TestBuild_SelfCallPrefersBaseClassMethod(t *testing.T) {
 	assert.False(t, got["Child.go -> Other.run"], "self call resolved to an unrelated class: %v", got)
 	assert.False(t, got["Child.go -> Other.tick"], "self call resolved to an unrelated class: %v", got)
 }
+
+func TestPythonConstructedReceiver(t *testing.T) {
+	idx, _ := buildFixture(t, map[string]string{
+		"shapes.py":            "class Shape:\n    def area(self): ...\n    def name(self): return 'shape'\nclass Circle(Shape):\n    def area(self): return 3.14159\n",
+		"tests/test_shapes.py": "from shapes import Circle\ndef check():\n    return Circle(2).area(), Circle(2).name()\n",
+	})
+	got := scopedEdgeKeys(t, idx, "tests/test_shapes.py")
+	assert.True(t, got[".check -> Circle.area"], "%v", got)
+	assert.True(t, got[".check -> Shape.name"], "%v", got)
+	assert.True(t, got[".check -> .Circle"], "%v", got)
+	assert.False(t, got[".check -> Shape.area"], "%v", got)
+}

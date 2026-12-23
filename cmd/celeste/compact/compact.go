@@ -12,13 +12,11 @@ import (
 	"sort"
 	"strings"
 
+	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
 )
 
 const (
-	// reserveTokens is the minimum room kept free for the next request and
-	// its reply; the reserve grows to 10% of the window on large windows.
-	reserveTokens = 16_000
 	// protectTokens is how much of the newest history is never pruned.
 	protectTokens = 40_000
 	// minSavingsTokens is the least a proactive prune must save. Pruning
@@ -59,15 +57,7 @@ func Estimate(msgs []tui.ChatMessage) int {
 // Threshold is the usage above which compaction runs: the window minus a
 // reserve of max(16k, 10% of the window). Small windows keep at least half.
 func Threshold(window int) int {
-	reserve := window / 10
-	if reserve < reserveTokens {
-		reserve = reserveTokens
-	}
-	t := window - reserve
-	if t < window/2 {
-		t = window / 2
-	}
-	return t
+	return ctxmgr.ThresholdFor(window, 0)
 }
 
 // Options controls a prune.
@@ -255,7 +245,7 @@ func Plan(msgs []tui.ChatMessage, opts Options) Result {
 	}
 	// The replacement text costs a little.
 	for _, e := range res.Edits {
-		res.SavedTokens -= len(e.Content) / 4
+		res.SavedTokens -= ctxmgr.EstimateTokens(e.Content)
 	}
 	return res
 }

@@ -16,10 +16,13 @@ import (
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/grimoire"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/atomicfile"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/clock"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/filelock"
 )
 
 // Session represents a saved conversation session.
 type Session struct {
+	ChatBudget int              `json:"chat_budget,omitempty"`
+	ChatCapped bool             `json:"chat_capped,omitempty"`
 	ID         string           `json:"id"`
 	Name       string           `json:"name,omitempty"`
 	CreatedAt  time.Time        `json:"created_at"`
@@ -157,6 +160,35 @@ func validSessionID(id string) error {
 		strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
 		return fmt.Errorf("invalid session id %q", id)
 	}
+	return nil
+}
+
+// ConsumeChatCap serializes competing /continue requests. A stale chat
+// must not spend a new turn on an already consumed stop. Read directly
+// because Load can rename and save an unnamed session.
+func (m *SessionManager) ConsumeChatCap(s *Session) error {
+	if !filelock.Supported || !s.ChatCapped || validSessionID(s.ID) != nil {
+		return fmt.Errorf("no resumable chat stop")
+	}
+	unlock, err := filelock.Lock(filepath.Join(m.sessionsDir, s.ID+".continue.lock"), 0)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	path := filepath.Join(m.sessionsDir, s.ID+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var current Session
+	if json.Unmarshal(data, &current) != nil || !current.ChatCapped || current.ID != s.ID || !current.UpdatedAt.Equal(s.UpdatedAt) || current.Workspace != s.Workspace {
+		return fmt.Errorf("chat stop changed")
+	}
+	current.ChatCapped = false
+	if err := m.Save(&current); err != nil {
+		return err
+	}
+	s.ChatCapped, s.UpdatedAt = false, current.UpdatedAt
 	return nil
 }
 
@@ -685,22 +717,37 @@ func (m *SessionManager) MergeSessions(session1, session2 *Session) *Session {
 		Name:      fmt.Sprintf("%s + %s", session1.Name, session2.Name),
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
-		Messages:  []SessionMessage{},
 		NSFWMode:  session1.NSFWMode, // Inherit from primary
 		Metadata:  make(map[string]any),
 		Model:     session1.Model,
 	}
 
-	// Combine messages from both sessions
-	allMessages := append([]SessionMessage{}, session1.Messages...)
-	allMessages = append(allMessages, session2.Messages...)
-
-	// Sort by timestamp
-	sort.SliceStable(allMessages, func(i, j int) bool {
-		return allMessages[i].Timestamp.Before(allMessages[j].Timestamp)
+	// Sort each tool exchange by the call time. Sorting individual results
+	// would let an unrelated turn (or another call with the same ID) split
+	// the exchange. Never attach an orphan from one session to the other.
+	var groups [][]SessionMessage
+	for _, messages := range [][]SessionMessage{session1.Messages, session2.Messages} {
+		for len(messages) > 0 {
+			n := 1
+			first := messages[0]
+			if first.Role == "assistant" && len(first.ToolCalls) > 0 {
+				for n < len(messages) && messages[n].Role == "tool" {
+					n++
+				}
+			}
+			if first.Role != "tool" {
+				groups = append(groups, messages[:n])
+			}
+			messages = messages[n:]
+		}
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		return groups[i][0].Timestamp.Before(groups[j][0].Timestamp)
 	})
-
-	merged.Messages = allMessages
+	merged.Messages = make([]SessionMessage, 0, len(session1.Messages)+len(session2.Messages))
+	for _, group := range groups {
+		merged.Messages = append(merged.Messages, group...)
+	}
 	merged.TokenCount = EstimateSessionTokens(merged)
 
 	return merged

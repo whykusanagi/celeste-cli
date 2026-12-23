@@ -1,20 +1,11 @@
-# Celeste's Collections Grimoire 🖤
+# xAI Collections
 
-## Overview
+Use `collections_search` to search active document collections during chat.
+Configure the xAI chat key and the management key on the same profile.
+The examples use the `grok` profile from [first run](../README.md#first-run).
+If xAI is your default profile, omit `-config grok` below.
 
-Collections enable Celeste to search your custom documents during conversations. Upload documentation, notes, lore, or any text-based knowledge, and Celeste will automatically search these documents when answering questions.
-
-**Key Features:**
-- Semantic search across uploaded documents
-- Support for multiple document formats (.md, .txt, .pdf, .html)
-- Interactive TUI for collection management
-- Automatic tool integration with xAI Grok
-
-**Powered by:** xAI Collections API with RAG (Retrieval-Augmented Generation)
-
----
-
-## collections_search Tool\n\nCeleste's `collections_search` tool performs **hybrid RAG (Retrieval-Augmented Generation)** search via the xAI `documents/search` API.\n\n**Hybrid Search Engine:**\n- **BM25**: Keyword matching for precision\n- **Semantic Embeddings**: Conceptual relevance\n\n**Automatic Workflow:**\n1. Query analyzed for collection relevance\n2. Searches active collections only\n3. Retrieves top snippets with scores\n4. Injects into Grok context\n5. Sources cited in response\n\n**Example Usage (logs):**\n```\n🔍 collections_search called\n   Query: \"Celeste personality\"\n   Sources: 3 from celeste-lore\n✅ 2 sources used\n```\n\nBoosts accuracy with *your* knowledge! 😈\n\n## Backend Architecture
+## Backend Architecture
 
 **Collections use the native xAI backend**, which provides:
 - Direct API control for full Collections support
@@ -51,8 +42,10 @@ Collections require an xAI Management API Key (separate from your Chat API key).
 ### 2. Configure the Key
 
 ```bash
-# Option 1: Save to config
-celeste config --set-management-key xai-YOUR-MANAGEMENT-KEY
+# Option 1: Save to config (paste the key at the prompt; it is not echoed)
+celeste -config grok config --set-management-key
+# or pipe it from a file, so it never appears in shell history or the process list
+celeste -config grok config --set-management-key < mgmt.key
 
 # Option 2: Environment variable
 export XAI_MANAGEMENT_API_KEY=xai-YOUR-MANAGEMENT-KEY
@@ -61,7 +54,7 @@ export XAI_MANAGEMENT_API_KEY=xai-YOUR-MANAGEMENT-KEY
 ### 3. Create a Collection
 
 ```bash
-celeste collections create "my-docs" --description "My documentation and notes"
+celeste -config grok collections create "my-docs" --description "My documentation and notes"
 ```
 
 Output:
@@ -72,33 +65,33 @@ Output:
    Description: My documentation and notes
 
 Next steps:
-  1. Upload documents: celeste collections upload collection_abc123def <files>
-  2. Enable for chat: celeste collections enable collection_abc123def
+  1. Upload documents: celeste -config grok collections upload collection_abc123def <files>
+  2. Enable for chat: celeste -config grok collections enable collection_abc123def
 ```
 
 ### 4. Upload Documents
 
 ```bash
 # Upload single file
-celeste collections upload collection_abc123def document.md
+celeste -config grok collections upload collection_abc123def document.md
 
 # Upload multiple files
-celeste collections upload collection_abc123def docs/*.md
+celeste -config grok collections upload collection_abc123def docs/*.md
 
 # Upload directory recursively
-celeste collections upload collection_abc123def docs/ --recursive
+celeste -config grok collections upload collection_abc123def docs/ --recursive
 ```
 
 ### 5. Enable for Chat
 
 ```bash
-celeste collections enable collection_abc123def
+celeste -config grok collections enable collection_abc123def
 ```
 
 ### 6. Start Chatting
 
 ```bash
-celeste chat
+celeste -config grok chat
 ```
 
 Celeste will now automatically search your documents when relevant to your questions!
@@ -107,7 +100,7 @@ Celeste will now automatically search your documents when relevant to your quest
 
 ## CLI Commands Reference
 
-### `celeste collections create <name>`
+### `celeste -config grok collections create <name>`
 
 Create a new collection.
 
@@ -116,16 +109,16 @@ Create a new collection.
 
 **Example:**
 ```bash
-celeste collections create "celeste-lore" --description "Celeste personality and backstory"
+celeste -config grok collections create "celeste-lore" --description "Celeste personality and backstory"
 ```
 
-### `celeste collections list`
+### `celeste -config grok collections list`
 
 List all collections with metadata.
 
 **Example:**
 ```bash
-celeste collections list
+celeste -config grok collections list
 ```
 
 **Output:**
@@ -147,7 +140,7 @@ Collections (2):
 ✓ = Active (enabled for chat)
 ```
 
-### `celeste collections upload <collection-id> <files...>`
+### `celeste -config grok collections upload <collection-id> <files...>`
 
 Upload documents to a collection.
 
@@ -165,34 +158,34 @@ Upload documents to a collection.
 **Examples:**
 ```bash
 # Single file
-celeste collections upload collection_abc123 lore.md
+celeste -config grok collections upload collection_abc123 lore.md
 
 # Multiple files
-celeste collections upload collection_abc123 docs/*.md
+celeste -config grok collections upload collection_abc123 docs/*.md
 
 # Directory recursively
-celeste collections upload collection_abc123 knowledge-base/ --recursive
+celeste -config grok collections upload collection_abc123 knowledge-base/ --recursive
 ```
 
-### `celeste collections enable <collection-id>`
+### `celeste -config grok collections enable <collection-id>`
 
 Add a collection to the active set (enabled for chat).
 
 **Example:**
 ```bash
-celeste collections enable collection_abc123
+celeste -config grok collections enable collection_abc123
 ```
 
-### `celeste collections disable <collection-id>`
+### `celeste -config grok collections disable <collection-id>`
 
 Remove a collection from the active set.
 
 **Example:**
 ```bash
-celeste collections disable collection_abc123
+celeste -config grok collections disable collection_abc123
 ```
 
-### `celeste collections delete <collection-id>`
+### `celeste -config grok collections delete <collection-id>`
 
 Delete a collection and all its documents.
 
@@ -201,16 +194,16 @@ Delete a collection and all its documents.
 
 **Example:**
 ```bash
-celeste collections delete collection_abc123
+celeste -config grok collections delete collection_abc123
 ```
 
-### `celeste collections show <collection-id>`
+### `celeste -config grok collections show <collection-id>`
 
 Display detailed information about a collection.
 
 **Example:**
 ```bash
-celeste collections show collection_abc123
+celeste -config grok collections show collection_abc123
 ```
 
 ---
@@ -243,9 +236,9 @@ Access the interactive collections manager from within chat:
 
 ```bash
 # Create domain-specific collections
-celeste collections create "celeste-personality" --description "Celeste's character and lore"
-celeste collections create "project-docs" --description "Current project documentation"
-celeste collections create "reference" --description "General reference materials"
+celeste -config grok collections create "celeste-personality" --description "Celeste's character and lore"
+celeste -config grok collections create "project-docs" --description "Current project documentation"
+celeste -config grok collections create "reference" --description "General reference materials"
 ```
 
 **Benefits:**
@@ -282,12 +275,12 @@ Practical examples with context.
 **Enable only what you need:**
 ```bash
 # For a coding session
-celeste collections enable programming-docs
-celeste collections disable celeste-personality
+celeste -config grok collections enable programming-docs
+celeste -config grok collections disable celeste-personality
 
 # For creative writing
-celeste collections enable celeste-personality
-celeste collections disable programming-docs
+celeste -config grok collections enable celeste-personality
+celeste -config grok collections disable programming-docs
 ```
 
 **Why:** Active collections improve response speed and relevance.
@@ -302,7 +295,7 @@ celeste collections disable programming-docs
 
 **Solution:**
 ```bash
-celeste config --set-management-key xai-YOUR-KEY
+celeste -config grok config --set-management-key   # paste the key at the prompt
 # OR
 export XAI_MANAGEMENT_API_KEY=xai-YOUR-KEY
 ```
@@ -319,14 +312,14 @@ export XAI_MANAGEMENT_API_KEY=xai-YOUR-KEY
 ### Collections not being searched in chat
 
 **Checklist:**
-1. ✓ Collection is enabled: `celeste collections list` (check for ✓)
+1. ✓ Collection is enabled: `celeste -config grok collections list` (check for ✓)
 2. ✓ Using xAI provider (Grok)
 3. ✓ Documents uploaded successfully
 4. ✓ Questions are relevant to uploaded content
 
 **Enable collection:**
 ```bash
-celeste collections enable <collection-id>
+celeste -config grok collections enable <collection-id>
 ```
 
 ### Upload fails with connection error
@@ -350,9 +343,9 @@ celeste collections enable <collection-id>
 # Script for bulk upload
 for dir in docs/*/; do
   name=$(basename "$dir")
-  id=$(celeste collections create "$name" | grep "Collection ID" | awk '{print $3}')
-  celeste collections upload "$id" "$dir" --recursive
-  celeste collections enable "$id"
+  id=$(celeste -config grok collections create "$name" | grep "Collection ID" | awk '{print $3}')
+  celeste -config grok collections upload "$id" "$dir" --recursive
+  celeste -config grok collections enable "$id"
 done
 ```
 
@@ -364,7 +357,7 @@ done
 ```bash
 #!/bin/bash
 COLLECTION_ID="collection_abc123"
-celeste collections upload "$COLLECTION_ID" docs/ --recursive
+celeste -config grok collections upload "$COLLECTION_ID" docs/ --recursive
 ```
 
 ### Context-Specific Collections
@@ -373,8 +366,8 @@ celeste collections upload "$COLLECTION_ID" docs/ --recursive
 
 ```bash
 # Switch to project-specific setup
-celeste collections disable all  # (disable individually)
-celeste collections enable project-xyz-docs
+celeste -config grok collections disable all  # (disable individually)
+celeste -config grok collections enable project-xyz-docs
 celeste config use project-xyz  # If using named configs
 ```
 
@@ -442,41 +435,41 @@ A: Enable only relevant collections for best performance. xAI handles the search
 
 ```bash
 # Create and populate personal knowledge base
-celeste collections create "knowledge-base" --description "Personal notes and references"
+celeste -config grok collections create "knowledge-base" --description "Personal notes and references"
 
 # Upload various documents
-celeste collections upload <id> ~/Documents/notes/*.md --recursive
-celeste collections upload <id> ~/Documents/references/*.pdf
+celeste -config grok collections upload <id> ~/Documents/notes/*.md --recursive
+celeste -config grok collections upload <id> ~/Documents/references/*.pdf
 
 # Enable for all chats
-celeste collections enable <id>
+celeste -config grok collections enable <id>
 ```
 
 ### Example 2: Project Documentation
 
 ```bash
 # Create project-specific collection
-celeste collections create "project-alpha" --description "Project Alpha documentation"
+celeste -config grok collections create "project-alpha" --description "Project Alpha documentation"
 
 # Upload project docs
-celeste collections upload <id> ./docs/ --recursive
+celeste -config grok collections upload <id> ./docs/ --recursive
 
 # Enable only when working on this project
-celeste collections enable <id>
+celeste -config grok collections enable <id>
 ```
 
 ### Example 3: Learning Material
 
 ```bash
 # Create learning collection
-celeste collections create "learning" --description "Tutorials and learning resources"
+celeste -config grok collections create "learning" --description "Tutorials and learning resources"
 
 # Upload course materials
-celeste collections upload <id> ~/Courses/web-dev/*.md
-celeste collections upload <id> ~/Courses/web-dev/resources/*.html --recursive
+celeste -config grok collections upload <id> ~/Courses/web-dev/*.md
+celeste -config grok collections upload <id> ~/Courses/web-dev/resources/*.html --recursive
 
 # Enable for study sessions
-celeste collections enable <id>
+celeste -config grok collections enable <id>
 ```
 
 ---

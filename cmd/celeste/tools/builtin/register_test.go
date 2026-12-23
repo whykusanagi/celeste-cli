@@ -67,9 +67,9 @@ func TestRegisterAll_NoWorkspace(t *testing.T) {
 func TestToolCount(t *testing.T) {
 	registry := tools.NewRegistry()
 	RegisterAll(registry, t.TempDir(), nil, nil, nil, nil)
-	// 7 dev tools (incl. splice_file) + 2 git tools + 2 web tools + 1 save_memory + 14 config-free skills + 1 todo + 1 tts + 1 audio_render + 1 ask + 1 find_tools + 1 recall_tool_result = 32
+	// 7 dev tools (incl. splice_file) + 2 git tools + 2 web tools + 2 memory tools + 14 config-free skills + 1 todo + 1 tts + 1 audio_render + 1 ask + 1 find_tools + 1 recall_tool_result = 33
 	// (config-dependent and code graph tools not registered when configLoader/indexer is nil)
-	assert.Equal(t, 32, registry.Count(), "expected 32 tools without configLoader")
+	assert.Equal(t, 33, registry.Count(), "expected 33 tools without configLoader")
 }
 
 // countingConfigLoader satisfies ConfigLoader so the config-gated tools
@@ -92,13 +92,13 @@ func (countingConfigLoader) GetWalletSecurityConfig() (WalletSecuritySettingsCon
 
 // The counts the README and docs/ advertise. RegisterAll is the always-on set;
 // codegraph registers only once a project is indexed (main.go:398) and
-// collections only when active collections exist. 41 + 6 + 1 = the 48 the docs
+// collections only when active collections exist. 42 + 6 + 1 = the 49 the docs
 // quote as the full surface.
 //
 // These had drifted to a documented 45 against a real 40/47 because nothing
 // asserted them.
 const (
-	docsCoreToolCount      = 41
+	docsCoreToolCount      = 42
 	docsCodegraphToolCount = 6
 )
 
@@ -132,12 +132,12 @@ func TestRegisterConfigToolsCompletesRegisterAll(t *testing.T) {
 	RegisterAll(all, ws, countingConfigLoader{}, nil, nil, nil)
 	split := tools.NewRegistry()
 	RegisterAll(split, ws, nil, nil, nil, nil)
-	RegisterConfigTools(split, countingConfigLoader{})
+	RegisterConfigTools(split, t.TempDir(), countingConfigLoader{})
 	if got, want := names(split), names(all); !reflect.DeepEqual(got, want) {
 		t.Fatalf("split registration = %v\nwant %v", got, want)
 	}
 	none := tools.NewRegistry()
-	RegisterConfigTools(none, nil)
+	RegisterConfigTools(none, "", nil)
 	if none.Count() != 0 {
 		t.Fatalf("a nil loader registered %d tools", none.Count())
 	}

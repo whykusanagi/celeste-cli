@@ -17,11 +17,14 @@ func indexRunResult(op, done string, err error, indexer *codegraph.Indexer) tea.
 	if err != nil && !busy {
 		return StreamErrorMsg{Err: fmt.Errorf("%s failed: %w", op, err)}
 	}
-	stats, _ := indexer.Stats()
+	stats, statsErr := indexer.Stats()
+	if statsErr != nil {
+		return StreamErrorMsg{Err: statsErr}
+	}
 	counts := fmt.Sprintf("%d files, %d symbols, %d edges", stats.TotalFiles, stats.TotalSymbols, stats.TotalEdges)
 	if busy {
 		return AgentProgressMsg{Kind: AgentProgressResponse,
-			Text: fmt.Sprintf("Index %s skipped: another celeste process is indexing this project. The index as it is: %s", op, counts)}
+			Text: fmt.Sprintf("Index %s skipped: another celeste process is indexing this project. Partial counts: %s", op, counts)}
 	}
 	return AgentProgressMsg{Kind: AgentProgressResponse, Text: fmt.Sprintf("Index %s: %s", done, counts)}
 }

@@ -55,7 +55,7 @@ func (m AppModel) compactContext(force bool) (AppModel, CompactOutcome) {
 		m.contextTracker.CurrentTokens -= out.SavedTokens
 	}
 	m.header = m.header.SetContextUsage(m.contextTracker.CurrentTokens, m.contextTracker.MaxTokens)
-	m.chat = m.chat.AddSystemMessage(fmt.Sprintf("🗜 Context compacted: %s", out.Summary))
+	m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Context compacted: %s", out.Summary))
 	LogInfo("context compacted: " + out.Summary)
 	return m, out
 }
@@ -85,7 +85,7 @@ func (m AppModel) startSummaryAs(focus string, manual bool, trigger string) (App
 		return m, nil
 	}
 	m.summarizing = true
-	m.chat = m.chat.AddSystemMessage("🗜 Summarizing older context…")
+	m.chat = m.chat.AddSystemMessage("Summarizing older context…")
 	snapshot := append([]ChatMessage(nil), msgs...)
 	timeout := c.SummaryTimeout()
 	return m, func() tea.Msg {
@@ -135,7 +135,7 @@ func (m AppModel) applySummary(msg ContextSummarizedMsg) (AppModel, bool) {
 			m.chat = m.chat.AddSystemMessage("Context summary not applied: " + errorText(msg.Err))
 		default:
 			// "Summarizing older context…" is on screen; close it (#234).
-			m.chat = m.chat.AddSystemMessage("🗜 Summary skipped: the older history is too small to shrink.")
+			m.chat = m.chat.AddSystemMessage("Summary skipped: the older history is too small to shrink.")
 		}
 		return m, false
 	}
@@ -144,19 +144,28 @@ func (m AppModel) applySummary(msg ContextSummarizedMsg) (AppModel, bool) {
 		return m, false
 	}
 	sentSince := m.chat.GetLLMMessages()[len(msg.snapshot):]
-	m.chat = m.chat.ApplySummary(msg.Outcome.Cut, msg.Outcome.Messages)
+	return m.recordSummary(msg.Outcome, sentSince), true
+}
+
+// recordSummary keeps the scrollback, budget and saved session in sync for
+// both a background summary and the loop's synchronous overflow recovery.
+func (m AppModel) recordSummary(out SummaryOutcome, sentSince []ChatMessage) AppModel {
+	m.chat = m.chat.ApplySummary(out.Cut, out.Messages)
 	if m.contextTracker != nil {
 		m.contextTracker.CompactionCount++
-		if n := summaryContextTokens(msg.Outcome, sentSince); n > 0 {
+		if n := summaryContextTokens(out, sentSince); n > 0 {
 			m.contextTracker.CurrentTokens = n
+			if b := m.contextTracker.Budget; b != nil {
+				b.RecordCompaction(max(0, n-b.SystemPromptTokens-b.ToolDefinitionTokens))
+			}
 			m.header = m.header.SetContextUsage(m.contextTracker.CurrentTokens, m.contextTracker.MaxTokens)
 			m = m.syncContextBar() // K1: the bar follows the header
 		}
 	}
-	m.chat = m.chat.AddSystemMessage("🗜 Context compacted: " + msg.Outcome.Line)
-	LogInfo("context summarized: " + msg.Outcome.Line)
+	m.chat = m.chat.AddSystemMessage("Context compacted: " + out.Line)
+	LogInfo("context summarized: " + out.Line)
 	m.persistSession()
-	return m, true
+	return m
 }
 
 // summaryContextTokens is the size of the next request after a summary
@@ -251,7 +260,7 @@ func (m AppModel) startHandoff(focus string) (AppModel, tea.Cmd) {
 	m.handoffHeld = append(append(m.handoffHeld, m.steerQueue...), m.followUpQueue...)
 	m.steerQueue, m.followUpQueue = nil, nil
 	m.status = m.status.SetText(handoffStatus)
-	m.chat = m.chat.AddSystemMessage("🤝 Writing handoff notes… (Esc cancels)")
+	m.chat = m.chat.AddSystemMessage("Writing handoff notes… (Esc cancels)")
 	snapshot := append([]ChatMessage(nil), msgs...)
 	ctx, cancel := context.WithTimeout(context.Background(), c.SummaryTimeout())
 	m.handoffCancel = cancel
@@ -268,7 +277,7 @@ func (m AppModel) startHandoff(focus string) (AppModel, tea.Cmd) {
 }
 
 // handoffStatus is the status bar text while /handoff writes its notes.
-const handoffStatus = "🤝 Handoff in progress: input waits for the new session · Esc cancels"
+const handoffStatus = "Handoff in progress: input waits for the new session · Esc cancels"
 
 // cancelHandoff stops a running handoff. Its HandoffReadyMsg still arrives
 // and takes the failure path, which releases held input to the current
@@ -308,7 +317,7 @@ func isLegacyTextCommand(content string) bool {
 // session it is replacing (#352).
 func (m AppModel) holdForHandoff(content string) AppModel {
 	m.handoffHeld = append(m.handoffHeld, content)
-	m.chat = m.chat.AddSystemMessage("⏳ Held until the handoff's new session is ready: " + truncateQueued(content))
+	m.chat = m.chat.AddSystemMessage("Held until the handoff's new session is ready: " + truncateQueued(content))
 	return m
 }
 
@@ -376,7 +385,7 @@ func (m AppModel) applyHandoff(msg HandoffReadyMsg) AppModel {
 	m.chat = m.chat.Clear()
 	m = m.resetContextForNewSession()
 	m.input = m.input.SetValue(msg.Text)
-	m.chat = m.chat.AddSystemMessage("🤝 New session started. The handoff notes are in the input: edit them and press Enter to send.")
+	m.chat = m.chat.AddSystemMessage("New session started. The handoff notes are in the input: edit them and press Enter to send.")
 	return m.releaseHandoffHeld(true)
 }
 
@@ -403,7 +412,7 @@ func (m AppModel) syncContextBar() AppModel {
 // resetContextForNewSession starts the token tracking over for the session
 // /handoff, /clear or /session new just opened: a fresh tracker bound to it (the old one kept writing
 // the old session's token count and turn counter), a zeroed header, and a
-// context bar that keeps only the window size (V15). The ⚙ tool status row
+// context bar that keeps only the window size (V15). The tool status row
 // starts empty too (#398 C1).
 func (m AppModel) resetContextForNewSession() AppModel {
 	if m.contextTracker != nil {
