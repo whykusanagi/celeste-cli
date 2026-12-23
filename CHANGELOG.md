@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [2.1.0](https://github.com/whykusanagi/celeste-cli/compare/v2.0.0...v2.1.0) (2026-12-23)
+
+
+### Features
+
+* add managed runs, safer credentials and cross-platform chat for 2.1 ([#478](https://github.com/whykusanagi/celeste-cli/issues/478)) ([67a6180](https://github.com/whykusanagi/celeste-cli/commit/67a618091e52bbb6a3dad13ec31fd566a253392b))
+
+
+### Bug Fixes
+
+* **deps:** update vulnerable gRPC and IPLD modules ([#447](https://github.com/whykusanagi/celeste-cli/issues/447)) ([82f209c](https://github.com/whykusanagi/celeste-cli/commit/82f209cb3024d0bae4e0a5d1386bcb6b0cbc7a65))
+* **security:** harden credential output and spill ownership ([#446](https://github.com/whykusanagi/celeste-cli/issues/446)) ([cb097b5](https://github.com/whykusanagi/celeste-cli/commit/cb097b54d811115ab40f1f5396c8dd21450a44d2))
+
 ### 2.1.0
 
 Read [what changed](docs/WHATS-NEW-2.1.md) and the
