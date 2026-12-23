@@ -19,11 +19,10 @@ import (
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools/builtin"
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools/mcp"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
 )
 
-// mcpConnectTimeout bounds connecting one client MCP server at session/new.
+// mcpConnectTimeout bounds connecting one client MCP server at first use.
 const mcpConnectTimeout = 10 * time.Second
 
 // session is one ACP session: a celeste session (its store record and
@@ -66,7 +65,7 @@ type session struct {
 	// Setup runs them even if storing the trust failed. skipped are the
 	// ones the user skipped: never asked about again in this session.
 	trusted, skipped []hooks.Source
-	// mcpServers are the editor's MCP servers, connected again when the
+	// mcpServers are the editor's MCP servers, rediscovered when the
 	// Env is rebuilt.
 	mcpServers []McpServer
 	// notice is the small-window guard's message (W5 ruling 7), shown
@@ -129,12 +128,12 @@ func (a *Agent) setupEnv(ctx context.Context, s *session) *RPCError {
 		Approve:   s.recordHook,
 		// A repo's MCP servers would start before the editor's user could
 		// be asked; the editor passes the servers it wants instead.
-		GlobalMCPOnly: true,
+		GlobalMCPOnly: true, DeferMCP: true,
 	})
 	if err != nil {
 		return &RPCError{Code: CodeInternal, Message: "setting up the session: " + err.Error()}
 	}
-	a.connectMCP(ctx, s.id, s.cwd, env, s.mcpServers)
+	a.prepareMCP(s.id, s.cwd, env, s.mcpServers)
 	env.RefreshDiscovery()
 
 	client := llm.NewClient(llm.ConfigFrom(s.cfg), env.Registry)
@@ -201,39 +200,6 @@ func (s *session) recordHook(src hooks.Source, _ hooks.TrustStatus) hooks.Answer
 	// Not a decline: the editor's user has not been asked yet, and a
 	// "Skip" there holds for this session only.
 	return hooks.AnswerLater
-}
-
-// connectMCP connects the client's stdio MCP servers (ruling 4), started
-// in the session's cwd. Failures are logged and the session goes on; http
-// and sse servers (not advertised) are ignored, and so is one named like a
-// global server already connected (logged).
-func (a *Agent) connectMCP(ctx context.Context, sid, cwd string, env *loop.Env, servers []McpServer) {
-	for _, srv := range servers {
-		if srv.Type != "" && srv.Type != "stdio" {
-			a.logf("acp: session %s: ignoring %s MCP server %q (only stdio is supported)", sid, srv.Type, srv.Name)
-			continue
-		}
-		if srv.Name == "" || srv.Command == "" {
-			a.logf("acp: session %s: ignoring an MCP server without a name or command", sid)
-			continue
-		}
-		if env.MCP.IsConnected(srv.Name) {
-			a.logf("acp: session %s: MCP server %q is already configured globally; the editor's entry is ignored", sid, srv.Name)
-			continue
-		}
-		envVars := map[string]string{}
-		for _, v := range srv.Env {
-			envVars[v.Name] = v.Value
-		}
-		cctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
-		err := env.MCP.Connect(cctx, srv.Name, mcp.ServerConfig{
-			Enabled: true, Transport: "stdio", Command: srv.Command, Args: srv.Args, Env: envVars, Dir: cwd,
-		})
-		cancel()
-		if err != nil {
-			a.logf("acp: session %s: MCP server %q: %v", sid, srv.Name, err)
-		}
-	}
 }
 
 // close releases the session's Env.

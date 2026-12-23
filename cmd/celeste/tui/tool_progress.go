@@ -20,12 +20,12 @@ var corruptionGlyphs = []string{"◈", "◆", "⬡", "⬢", "▣", "◉", "⊕",
 
 // elementColors maps element names to their ANSI color codes.
 var elementColors = map[string]string{
-	"earth": "#10b981", // green
-	"fire":  "#f59e0b", // amber
-	"water": "#0891b2", // cyan
-	"light": "#f0ecf8", // white
-	"dark":  "#8b5cf6", // purple
-	"wind":  "#d94f90", // pink
+	"earth": "#10b981",             // green
+	"fire":  "#f59e0b",             // amber
+	"water": "#0891b2",             // cyan
+	"light": string(ColorTextGlow), // white
+	"dark":  string(ColorPurple),   // purple
+	"wind":  string(ColorAccent),   // pink
 }
 
 // toolProgressEntry tracks the state of a single tool execution.
@@ -82,7 +82,9 @@ func (m ToolProgressModel) Update(msg tea.Msg) (ToolProgressModel, tea.Cmd) {
 	case ToolProgressMsg:
 		m.handleProgress(msg)
 	case TickMsg:
-		m.spinFrame = (m.spinFrame + 1) % len(brailleSpinner)
+		if !reducedMotion() {
+			m.spinFrame = (m.spinFrame + 1) % len(brailleSpinner)
+		}
 	}
 	return m, nil
 }
@@ -189,6 +191,9 @@ func (m ToolProgressModel) renderEntry(e toolProgressEntry) string {
 		} else {
 			// Regular tool: standard braille spinner
 			icon = string(brailleSpinner[m.spinFrame])
+			if reducedMotion() || asciiMode() {
+				icon = "*"
+			}
 			stateStyle = lipgloss.NewStyle().Foreground(ColorWarning)
 		}
 	case "done":
@@ -229,7 +234,7 @@ func (m ToolProgressModel) renderEntry(e toolProgressEntry) string {
 	}
 
 	line := fmt.Sprintf("%s %s %s %s",
-		stateStyle.Render(icon),
+		stateStyle.Render(chrome(icon)),
 		nameStyle.Render(displayName),
 		stateStyle.Render(e.state),
 		lipgloss.NewStyle().Foreground(ColorTextMuted).Render(elapsedStr),
@@ -247,7 +252,7 @@ func (m ToolProgressModel) renderEntry(e toolProgressEntry) string {
 
 	// Nested subagent activity with element-colored prefix.
 	if e.subMessage != "" && (e.state == "executing" || e.state == "waiting") {
-		subColor := lipgloss.Color("#6d28d9")
+		subColor := ColorPurpleDeep
 		if elemColor != "" {
 			subColor = lipgloss.Color(elemColor)
 		}

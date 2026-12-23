@@ -1,5 +1,5 @@
 // Package promptstest installs the synthetic test persona for tests outside
-// package prompts (W5 ruling 19): realistic profile sizes (full ~10.5k
+// package prompts (W5 ruling 19): historical profile sizes (full ~10.5k
 // tokens, spine ~6k, lite ~3k) through the decrypt path, sealed under the
 // public test key. The text is filler, not Celeste's persona.
 package promptstest

@@ -222,11 +222,19 @@ func TestLoadSameServersKeepsEnv(t *testing.T) {
 	s := c.agent.session(sid)
 	envOf := func() any { s.mu.Lock(); defer s.mu.Unlock(); return s.env }
 	before := envOf()
+	s.mu.Lock()
+	s.allow["open_mcp"] = true
+	s.allow["mcp__example__custom"] = true
+	s.allow["write_file"] = true
+	s.mu.Unlock()
 	if _, err := c.call("session/load", map[string]any{"sessionId": sid, "cwd": ws, "mcpServers": servers}); err != nil {
 		t.Fatal(err)
 	}
 	if envOf() != before {
 		t.Fatal("reloading with the same MCP servers rebuilt the Env")
+	}
+	if !s.allowed("open_mcp") || !s.allowed("mcp__example__custom") || !s.allowed("write_file") {
+		t.Fatal("identical reload dropped permissions")
 	}
 	other := []any{map[string]any{"type": "http", "name": "h2", "url": "https://example.invalid/mcp"}}
 	if _, err := c.call("session/load", map[string]any{"sessionId": sid, "cwd": ws, "mcpServers": other}); err != nil {
@@ -234,5 +242,14 @@ func TestLoadSameServersKeepsEnv(t *testing.T) {
 	}
 	if envOf() == before {
 		t.Fatal("reloading with other MCP servers kept the old Env")
+	}
+	if s.allowed("open_mcp") || s.allowed("mcp__example__custom") || !s.allowed("write_file") {
+		t.Fatal("a changed server list must reset only the MCP permissions")
+	}
+	if _, err := c.call("session/load", map[string]any{"sessionId": sid, "cwd": t.TempDir(), "mcpServers": other}); err != nil {
+		t.Fatal(err)
+	}
+	if s.allowed("write_file") {
+		t.Fatal("a moved workspace retained file grants")
 	}
 }

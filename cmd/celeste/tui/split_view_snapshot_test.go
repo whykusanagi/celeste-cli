@@ -28,7 +28,7 @@ func splitViewWithPrompt(t *testing.T, w, h int) string {
 	m, _ = m.Update(OrchestratorEventMsg{Kind: 1, Lane: "unknown", Model: "fugu", Text: "primary agent"})
 	m, _ = m.Update(OrchestratorEventMsg{Kind: 1, Model: "fugu", Text: "turn 1/50"})
 	m, _ = m.Update(OrchestratorEventMsg{Kind: 1, Model: "fugu", Text: "↩ turn 1 with a long summary line that runs well past the width of the left pane at either size", Response: "I will print a greeting.\n" + strings.Repeat("a very long line of model output that must be cut at the pane edge ", 4)})
-	m, _ = m.Update(OrchestratorEventMsg{Kind: 2, Text: "⚙ bash"})
+	m, _ = m.Update(OrchestratorEventMsg{Kind: 2, Text: "tool bash"})
 	m, _ = m.Update(PermissionRequestMsg{ToolName: "bash", InputSummary: `printf 'hi\n'`, RiskLevel: "write", Response: make(chan PermissionResponse, 1)})
 	return m.View()
 }

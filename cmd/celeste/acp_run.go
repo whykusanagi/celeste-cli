@@ -33,7 +33,7 @@ func runACPCommand(args []string) {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	load := func() (*config.Config, error) { return config.LoadNamedWithEnv(configName) }
+	load := func() (*config.Config, error) { return loadRunConfig() }
 	if err := runACP(ctx, os.Stdin, os.Stdout, os.Stderr, load); err != nil {
 		fmt.Fprintf(os.Stderr, "celeste acp: %v\n", err)
 		os.Exit(1)

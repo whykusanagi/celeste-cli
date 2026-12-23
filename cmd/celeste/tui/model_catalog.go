@@ -6,16 +6,17 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/providers"
 )
 
 // ActiveEndpoint is the endpoint the LLM client is talking to now.
 type ActiveEndpoint struct {
-	Provider string // detected from BaseURL
-	BaseURL  string
-	APIKey   string // only ever handed to the catalog fetch; never shown or logged
-	Model    string
+	ContextLimit int
+	ImageInput   bool   // explicitly enabled by the current profile
+	Provider     string // detected from BaseURL
+	BaseURL      string
+	APIKey       string // only ever handed to the catalog fetch; never shown or logged
+	Model        string
 	// AgentModel and SmallModel are checked with Model in the same fetch.
 	AgentModel string
 	SmallModel string
@@ -89,7 +90,7 @@ func (m AppModel) resolveFromMemory() (AppModel, bool) {
 	}
 	ep := src.ActiveEndpoint()
 	if m.modelPinned || ep.Pinned {
-		return m.recomputeSkills(), false
+		return m.recomputeSkills().updateModelLimits(), false
 	}
 	model, note, pending := providers.ResolveFromMemory(ep.Provider, ep.BaseURL, ep.APIKey, m.model)
 	if m.modelTrial != "" && m.modelTrial == m.model {
@@ -98,15 +99,12 @@ func (m AppModel) resolveFromMemory() (AppModel, bool) {
 			// back, rather than pick some other model for them.
 			typed, previous := m.modelTrial, m.modelBeforeTrial
 			m.modelTrial, m.modelBeforeTrial = "", ""
-			m.chat = m.chat.AddSystemMessage("❌ model not found: " + typed)
+			m.chat = m.chat.AddSystemMessage("model not found: " + typed)
 			if previous == "" {
 				previous = model
 			}
 			// /set-model saved the typed name to the config; undo that too.
-			if cfg, err := config.Load(); err == nil && cfg.Model == typed {
-				cfg.Model = previous
-				_ = config.Save(cfg)
-			}
+			m.saveModelChoice(previous, typed)
 			return m.applyModel(previous, ""), false
 		}
 		if !pending {
@@ -127,6 +125,7 @@ func (m AppModel) onCatalogReady(msg catalogReadyMsg) AppModel {
 		r.RefreshServedModels()
 	}
 	m, _ = m.resolveFromMemory()
+	m = m.updateModelLimits()
 	return m.verifyServedModel(src.ActiveEndpoint())
 }
 
@@ -159,18 +158,18 @@ func (m AppModel) applyModel(model, note string) AppModel {
 			}
 		}
 		if note != "" {
-			m.chat = m.chat.AddSystemMessage("⚠ " + note)
+			m.chat = m.chat.AddSystemMessage("Warning: " + note)
 			LogInfo(note)
 		}
 		m = m.syncStatusLine()
 		m.persistSession()
 	}
-	return m.recomputeSkills()
+	return m.recomputeSkills().updateModelLimits()
 }
 
 func (m AppModel) recomputeSkills() AppModel {
 	if m.provider != "" {
-		m.skillsEnabled = providers.ToolsEnabledForModel(m.provider, m.model)
+		m.skillsEnabled = m.endpointTools(m.model)
 		m.header = m.header.SetSkillsEnabled(m.skillsEnabled)
 	}
 	return m
@@ -180,9 +179,17 @@ func (m AppModel) recomputeSkills() AppModel {
 // first, so its new config decides the model; that model is then resolved
 // against the endpoint's cached catalog (a Cmd fetches it when there is
 // none).
-func (m AppModel) switchEndpoint(endpoint string) (AppModel, tea.Cmd) {
+func (m AppModel) switchEndpoint(endpoint string) (AppModel, tea.Cmd, error) {
+	if switcher, ok := m.llmClient.(EndpointSwitcher); ok {
+		if err := switcher.SwitchEndpoint(endpoint); err != nil {
+			return m, nil, err
+		}
+	}
 	m.endpoint = endpoint
-	m.provider = endpoint // provider names match endpoint names
+	// The label is not the provider: a profile named "openai" may point at
+	// any server. The provider is set below only once the client reports a
+	// known one (Aikido 806869831); the header shows m.endpoint.
+	m.provider = ""
 	m.modelPinned = false // a /set-model --force pin belongs to the old endpoint
 	m.modelTrial, m.modelBeforeTrial = "", ""
 	// The /nsfw snapshot is kept only while NSFW mode stays on (/endpoint
@@ -197,13 +204,6 @@ func (m AppModel) switchEndpoint(endpoint string) (AppModel, tea.Cmd) {
 		m.nsfwMode = false
 		m.header = m.header.SetNSFWMode(false)
 		LogInfo("NSFW mode disabled when switching away from Venice")
-	}
-
-	switcher, canSwitch := m.llmClient.(EndpointSwitcher)
-	if canSwitch {
-		if err := switcher.SwitchEndpoint(m.endpoint); err != nil {
-			m.status = m.status.SetText(fmt.Sprintf("Error switching endpoint: %v", err))
-		}
 	}
 
 	// The provider is the one the client now talks to (2.0 F2e): the client
@@ -227,7 +227,7 @@ func (m AppModel) switchEndpoint(endpoint string) (AppModel, tea.Cmd) {
 	m.header = m.header.SetEndpoint(m.endpoint)
 	m.header = m.header.SetSkillsEnabled(m.skillsEnabled)
 	m.persistSession()
-	return m, cmd
+	return m, cmd, nil
 }
 
 // adoptActiveModel takes the model from the client's active endpoint (after
@@ -251,8 +251,16 @@ func (m AppModel) adoptActiveModel() (AppModel, tea.Cmd) {
 	m.model = model
 	m.header = m.header.SetModel(m.model)
 	if m.provider != "" {
-		m.skillsEnabled = providers.ToolsEnabledForModel(m.provider, m.model)
+		m.skillsEnabled = m.endpointTools(m.model)
 		m.header = m.header.SetSkillsEnabled(m.skillsEnabled)
 	}
 	return m.resolveServedModel()
+}
+
+func (m *AppModel) saveModelChoice(model, expected string) {
+	if saver, ok := m.llmClient.(interface{ SaveModelChoice(string, string) error }); ok {
+		if err := saver.SaveModelChoice(model, expected); err != nil {
+			m.chat = m.chat.AddPlainSystemMessage("Model changed for this session only. The saved profile was left unchanged.")
+		}
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/sandbox"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/permissions"
 )
@@ -22,6 +24,7 @@ import (
 // PermissionRequest describes a pending tool invocation that requires user approval.
 // It is passed to PromptFunc when the permission checker returns Ask.
 type PermissionRequest struct {
+	Review       ApprovalReview `json:"-"`
 	ToolName     string
 	InputSummary string // short human-readable summary of what the tool will do
 	RiskLevel    string // "read", "write", or "destructive"
@@ -638,6 +641,9 @@ func (r *Registry) ExecuteWithProgress(ctx context.Context, name string, input m
 	}
 
 	advice := ""
+	if s, ok := tool.(interface{ RequireShellConfirmation() bool }); ok && s.RequireShellConfirmation() {
+		forceAsk, advice = true, "Shell changed for this session"
+	}
 	if a, _ := ctx.Value(advisorKey{}).(AskAdvisor); a != nil && !forceAsk && allowed(tool, input, checker) {
 		if ask, why := a(hookCtx, AdvisedCall{Name: name, Input: input, ReadOnly: PermissionReadOnly(tool, input)}); ask {
 			forceAsk, advice = true, why
@@ -711,7 +717,17 @@ func (r *Registry) checkPermission(tool Tool, name string, input map[string]any,
 	}
 	// Runs in the tool-execution goroutine (off the Bubble Tea Update loop),
 	// so blocking on the answer is safe.
-	resp := prompt(PermissionRequest{ToolName: name, InputSummary: summary, RiskLevel: riskLevel(tool, name, input), Forced: forceAsk})
+	review, err := approvalReview(tool, name, input)
+	if err != nil {
+		return ToolResult{Content: "Permission denied: cannot verify action or input files", Error: true}, true
+	}
+	resp := prompt(PermissionRequest{ToolName: name, InputSummary: summary, RiskLevel: riskLevel(tool, name, input), Forced: forceAsk, Review: review})
+	if resp.Decision == "allow_once" || resp.Decision == "always_allow" {
+		current, err := approvalReview(tool, name, input)
+		if err != nil || current != review {
+			return ToolResult{Content: "Permission denied: action or file changed during approval", Error: true}, true
+		}
+	}
 	pattern := resp.Pattern
 	if pattern == "" {
 		pattern = name
@@ -816,6 +832,8 @@ const customToolTimeout = 2 * time.Minute
 
 // customToolWrapper wraps a JSON-defined custom tool.
 type customToolWrapper struct {
+	policy      *sandbox.Policy
+	shell       shellrun.Selection
 	name        string
 	description string
 	params      json.RawMessage
@@ -831,7 +849,7 @@ func (c *customToolWrapper) ValidateInput(input map[string]any) error    { retur
 func (c *customToolWrapper) InterruptBehavior() InterruptBehavior        { return InterruptCancel }
 func (c *customToolWrapper) Execute(ctx context.Context, input map[string]any, progress chan<- ProgressEvent) (ToolResult, error) {
 	if c.command == "" {
-		return ToolResult{Content: "Custom tool schema loaded, but no 'command' field defined. Add 'command' (shell-executable) to ~/.celeste/skills/" + c.name + ".json for execution support."}, nil
+		return ToolResult{Content: "Custom tool schema loaded, but no 'command' field defined. Add 'command' (shell-executable) to ~/.celeste/commands/" + c.name + ".json for execution support."}, nil
 	}
 
 	data, err := json.Marshal(input)
@@ -842,7 +860,11 @@ func (c *customToolWrapper) Execute(ctx context.Context, input map[string]any, p
 	// The command is user-authored (trusted, so no denylist), but the
 	// model chooses when it runs: it still gets its own process group,
 	// a timeout, a bounded pipe wait and an output cap.
-	res := shellrun.Run(ctx, shellrun.Options{Command: c.command, Stdin: data, Timeout: customToolTimeout})
+	var dir string
+	if c.policy != nil && c.policy.Enabled {
+		dir = c.policy.Workspace
+	}
+	res := shellrun.Run(ctx, shellrun.Options{Dir: dir, Policy: c.policy, Shell: c.shell, Command: c.command, Stdin: data, Timeout: customToolTimeout})
 	var failure string
 	// A caller's context that has ended explains the failure, even when it
 	// ended before the shell started and the start error is just ctx.Err().
@@ -870,6 +892,36 @@ func (c *customToolWrapper) Execute(ctx context.Context, input map[string]any, p
 	return ToolResult{Content: output}, nil
 }
 
+var deprecatedCommands sync.Map // once per process and home, including nested runs
+
+// LoadCommands registers trusted user commands. The first definition wins:
+// built-ins, then commands/*.json, then legacy skills/*.json.
+func (r *Registry) LoadCommands(home string, shell shellrun.Selection, notice func(string)) error {
+	return r.LoadCommandsWithPolicy(home, shell, nil, notice)
+}
+
+// LoadCommandsWithPolicy applies the session shell policy to both command directories.
+func (r *Registry) LoadCommandsWithPolicy(home string, shell shellrun.Selection, policy *sandbox.Policy, notice func(string)) error {
+	if !filepath.IsAbs(home) {
+		return errors.New("custom commands require an absolute home directory")
+	}
+	preferred := filepath.Join(home, ".celeste", "commands")
+	legacy := filepath.Join(home, ".celeste", "skills")
+	preferredErr := r.loadWithPolicy(preferred, shell, policy)
+	if notice != nil {
+		files, _ := os.ReadDir(legacy)
+		for _, file := range files {
+			if !file.IsDir() && filepath.Ext(file.Name()) == ".json" {
+				if _, seen := deprecatedCommands.LoadOrStore(home, true); !seen {
+					notice("Move custom command JSON from ~/.celeste/skills/ to ~/.celeste/commands/. Both locations still load.")
+				}
+				break
+			}
+		}
+	}
+	return errors.Join(preferredErr, r.loadWithPolicy(legacy, shell, policy))
+}
+
 // LoadCustomTools loads JSON tool definitions from a directory.
 // This provides backwards compatibility with ~/.celeste/skills/*.json files.
 //
@@ -877,6 +929,12 @@ func (c *customToolWrapper) Execute(ctx context.Context, input map[string]any, p
 // directory, and would load (and later run) commands from the current
 // directory, which may be an untrusted checkout.
 func (r *Registry) LoadCustomTools(dir string) error {
+	return r.LoadCustomToolsWithShell(dir, shellrun.Selection{})
+}
+func (r *Registry) LoadCustomToolsWithShell(dir string, shell shellrun.Selection) error {
+	return r.loadWithPolicy(dir, shell, nil)
+}
+func (r *Registry) loadWithPolicy(dir string, shell shellrun.Selection, policy *sandbox.Policy) error {
 	if !filepath.IsAbs(dir) {
 		return fmt.Errorf("custom tools directory %q is not absolute (no home directory?); not loading it", dir)
 	}
@@ -896,7 +954,8 @@ func (r *Registry) LoadCustomTools(dir string) error {
 		path := filepath.Join(dir, entry.Name())
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return fmt.Errorf("reading custom tool file %s: %w", path, err)
+			taken = append(taken, fmt.Errorf("reading custom tool file %s: %w", path, err))
+			continue
 		}
 
 		var def struct {
@@ -906,16 +965,25 @@ func (r *Registry) LoadCustomTools(dir string) error {
 			Command     string          `json:"command"`
 		}
 		if err := json.Unmarshal(data, &def); err != nil {
-			return fmt.Errorf("parsing custom tool file %s: %w", path, err)
+			taken = append(taken, fmt.Errorf("parsing custom tool file %s: %w", path, err))
+			continue
 		}
 
-		if def.Name == "" {
+		if strings.TrimSpace(def.Name) == "" {
+			taken = append(taken, fmt.Errorf("missing tool name in %s", path))
 			continue
 		}
 
 		// Add, not Register: a custom tool never replaces a builtin or
 		// another custom tool (2.0 W4); the rest of the directory loads.
+		// Reserve user command names ahead of chat-only tools while a TUI
+		// probe runs. A checking selection cannot execute. Never let a
+		// command claim the built-in bash binding during that window.
+		if shell.State != "" && !shell.Ready() && (def.Name == "bash" || (shell.State != "checking" && def.Command != "")) {
+			continue
+		}
 		if err := r.Add(&customToolWrapper{
+			shell: shell, policy: policy,
 			name:        def.Name,
 			description: def.Description,
 			params:      def.Parameters,
@@ -925,4 +993,39 @@ func (r *Registry) LoadCustomTools(dir string) error {
 		}
 	}
 	return errors.Join(taken...)
+}
+
+func (c *customToolWrapper) RequireShellConfirmation() bool {
+	return c.command != "" && c.shell.Source == "session"
+}
+
+// InstallShell swaps bindings from a private, fully staged registry. Keep
+// hooks, grants, discovery, MCP servers and unrelated tool instances intact.
+func (r *Registry) InstallShell(staged *Registry, selected shellrun.Selection, restore bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if staged.tools["bash"] == nil || (restore && r.tools["bash"] != nil) {
+		return errors.New("cannot replace an existing bash binding")
+	}
+	r.put(staged.tools["bash"], staged.modes["bash"])
+	if restore {
+		for _, name := range []string{"write_file", "patch_file", "splice_file"} {
+			if t := staged.tools[name]; t != nil && reflect.TypeOf(t) == reflect.TypeOf(r.tools[name]) {
+				r.put(t, staged.modes[name])
+			}
+		}
+		for name, t := range staged.tools {
+			if c, ok := t.(*customToolWrapper); ok && c.command != "" && r.tools[name] == nil {
+				r.put(t, staged.modes[name])
+			}
+		}
+	}
+	for name, t := range r.tools {
+		if c, ok := t.(*customToolWrapper); ok && c.command != "" {
+			copy := *c
+			copy.shell = selected
+			r.tools[name] = &copy
+		}
+	}
+	return nil
 }

@@ -192,7 +192,7 @@ func (tb *TokenBudget) GetUsagePercent() float64 {
 // compaction threshold (80% of model limit). This is checked after every
 // API response.
 func (tb *TokenBudget) ShouldCompactReactive() bool {
-	return tb.GetUsagePercent() >= 0.80
+	return tb.GetUsagePercent() >= Reactive
 }
 
 // ShouldCompactProactive returns true when the turn count has reached a
@@ -226,17 +226,7 @@ func (tb *TokenBudget) RecordCompaction(historyTokens int) {
 // GetWarningLevel returns a severity string based on current usage.
 // Returns "ok", "warn" (75%), "caution" (85%), or "critical" (95%).
 func (tb *TokenBudget) GetWarningLevel() string {
-	pct := tb.GetUsagePercent()
-	switch {
-	case pct >= 0.95:
-		return "critical"
-	case pct >= 0.85:
-		return "caution"
-	case pct >= 0.75:
-		return "warn"
-	default:
-		return "ok"
-	}
+	return WarningLevel(tb.GetUsagePercent())
 }
 
 // Summary returns a human-readable one-line summary of the budget state.
@@ -276,7 +266,7 @@ func LookupModelLimit(model string) (int, bool) {
 // EstimateTokens approximates token count from text length.
 // Uses the rough heuristic of 4 characters per token.
 func EstimateTokens(text string) int {
-	return len(text) / 4
+	return EstimateBytes(len(text))
 }
 
 // FormatTokenCount formats a token count with K/M suffix for display.

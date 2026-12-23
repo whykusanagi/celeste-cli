@@ -63,9 +63,11 @@ type Client struct {
 
 // Config holds LLM client configuration.
 type Config struct {
-	APIKey  string
-	BaseURL string
-	Model   string
+	Profile          string
+	NativeCompaction bool
+	APIKey           string
+	BaseURL          string
+	Model            string
 	// Backend forces a backend instead of detecting it from BaseURL. Tests
 	// use it to reach a fake provider on 127.0.0.1 with a native backend.
 	// Empty keeps detection.
@@ -97,6 +99,8 @@ type Config struct {
 // different overrides it on the result at its call site.
 func ConfigFrom(cfg *config.Config) *Config {
 	return &Config{
+		Profile:               cfg.ProfileName(),
+		NativeCompaction:      cfg.NativeCompaction,
 		APIKey:                cfg.APIKey,
 		BaseURL:               cfg.BaseURL,
 		Model:                 cfg.Model,
@@ -343,9 +347,9 @@ type ToolCallResult struct {
 func (c *Client) SendMessageSync(ctx context.Context, messages []tui.ChatMessage, tools []tui.SkillDefinition) (*ChatCompletionResult, error) {
 	var res *ChatCompletionResult
 	err := withRetry(ctx, c.attemptOpts(), func(reqCtx context.Context) error {
-		backend, _ := c.snapshot()
+		backend, cfg := c.snapshot()
 		var e error
-		res, e = backend.SendMessageSync(reqCtx, messages, tools)
+		res, e = backend.SendMessageSync(reqCtx, messages, allowedTools(cfg, tools))
 		return e
 	}, func(d time.Duration) { time.Sleep(d) })
 	return res, err
@@ -435,8 +439,8 @@ func (c *Client) SendMessageStream(ctx context.Context, messages []tui.ChatMessa
 	return withRetry(ctx, c.attemptOpts(), func(reqCtx context.Context) error {
 		started := false
 		wrapped := func(chunk StreamChunk) { started = true; touchStall(reqCtx); callback(chunk) }
-		backend, _ := c.snapshot()
-		err := backend.SendMessageStream(reqCtx, messages, tools, wrapped)
+		backend, cfg := c.snapshot()
+		err := backend.SendMessageStream(reqCtx, messages, allowedTools(cfg, tools), wrapped)
 		if err != nil && started {
 			return fatalErr(err)
 		}
@@ -461,8 +465,8 @@ func (c *Client) SendMessageStreamEvents(ctx context.Context, messages []tui.Cha
 			}
 			callback(ev)
 		}
-		backend, _ := c.snapshot()
-		err := backend.SendMessageStreamEvents(reqCtx, messages, tools, wrapped)
+		backend, cfg := c.snapshot()
+		err := backend.SendMessageStreamEvents(reqCtx, messages, allowedTools(cfg, tools), wrapped)
 		if err != nil && started {
 			return fatalErr(err)
 		}
@@ -508,7 +512,7 @@ func (c *Client) GetSkills() []tui.SkillDefinition {
 	c.mu.RLock()
 	mode, cfg, system, windowFn, filter := c.toolMode, c.config, c.systemPrompt, c.windowFn, c.toolFilter
 	c.mu.RUnlock()
-	defs := skillDefinitions(c.registry, mode)
+	defs := allowedTools(cfg, skillDefinitions(c.registry, mode))
 	if filter != nil {
 		defs = filter(defs)
 	}

@@ -90,6 +90,13 @@ const DefaultTypingSpeed = 60
 
 // Config holds all configuration for Celeste CLI.
 type Config struct {
+	NativeCompaction bool   `json:"native_compaction,omitempty"`
+	SecretStore      string `json:"secret_store,omitempty"`
+	credentials      credentialSnapshot
+	ImageInputModels []string `json:"image_input_models,omitempty"`
+	// Shell is a trusted profile preference. The command-line override is never persisted.
+	Shell         string `json:"shell,omitempty"`
+	ShellOverride string `json:"-"`
 	// API settings
 	APIKey  string `json:"api_key"`
 	BaseURL string `json:"base_url"`
@@ -322,6 +329,10 @@ func Paths() (configDir, configFile, secretsFile, skillsFile string) {
 	return
 }
 
+// ProfileName identifies the loaded profile, including an implicitly selected
+// default. The unnamed config.json profile uses the empty string.
+func (c *Config) ProfileName() string { return c.profile }
+
 // ValidateProfileName reports whether name can name a profile file,
 // config.<name>.json in ~/.celeste: a plain file-name part, with no path
 // separator, drive or stream colon, NUL, or dot segment. A name read from
@@ -347,13 +358,16 @@ func NamedConfigPath(name string) string {
 
 // LoadSkillsConfig loads skill-specific configuration from skills.json.
 func LoadSkillsConfig() (*Config, error) {
+	if err := prepareCredentials(); err != nil {
+		return nil, err
+	}
 	_, _, _, skillsFile := Paths()
 
 	skillsConfig := &Config{}
 
 	// Load skills.json if it exists
 	if data, err := os.ReadFile(skillsFile); err == nil {
-		if err := json.Unmarshal(data, skillsConfig); err != nil {
+		if err := systemCredentials().decode(skillsFile, data, skillsConfig); err != nil {
 			return nil, fmt.Errorf("failed to parse skills config: %w", err)
 		}
 	}
@@ -380,6 +394,7 @@ func SaveSkillsConfig(skillsConfig *Config) error {
 		TwitterAccessTokenSecret:    skillsConfig.TwitterAccessTokenSecret,
 		WeatherDefaultZipCode:       skillsConfig.WeatherDefaultZipCode,
 		TwitchClientID:              skillsConfig.TwitchClientID,
+		TwitchClientSecret:          skillsConfig.TwitchClientSecret,
 		TwitchDefaultStreamer:       skillsConfig.TwitchDefaultStreamer,
 		YouTubeAPIKey:               skillsConfig.YouTubeAPIKey,
 		YouTubeDefaultChannel:       skillsConfig.YouTubeDefaultChannel,
@@ -405,7 +420,7 @@ func SaveSkillsConfig(skillsConfig *Config) error {
 
 	// Atomic and exactly 0600: skills.json holds API keys, and a torn write
 	// would lose every one of them.
-	return atomicfile.Write(skillsFile, data, 0600)
+	return systemCredentials().persist(skillsFile, skillsConfig, data, func(p string, b []byte) error { return atomicfile.Write(p, b, 0600) })
 }
 
 // Environment overrides. Precedence is environment > config file.
@@ -487,6 +502,9 @@ func LoadNamedWithEnv(name string) (*Config, error) {
 // LoadNamed loads configuration from a named config file.
 // If name is empty, loads the default config.
 func LoadNamed(name string) (*Config, error) {
+	if err := prepareCredentials(); err != nil {
+		return nil, err
+	}
 	if name == "" {
 		// No explicit profile: honor a config.<name>.json flagged "default": true.
 		// Falls back to the legacy config.json when none is flagged.
@@ -513,7 +531,7 @@ func LoadNamed(name string) (*Config, error) {
 	tightenPrivate(configPath)
 	data = migrateFile(configPath, data)
 
-	if err := json.Unmarshal(data, config); err != nil {
+	if err := systemCredentials().decode(configPath, data, config); err != nil {
 		return nil, fmt.Errorf("failed to parse config '%s': %w", name, err)
 	}
 
@@ -534,7 +552,10 @@ func LoadNamed(name string) (*Config, error) {
 	}
 
 	// Load shared json (for all skill configurations)
-	if skillsConfig, err := LoadSkillsConfig(); err == nil {
+	if skillsConfig, err := LoadSkillsConfig(); err != nil {
+		return nil, err
+	} else {
+		config.mergeCredentials(skillsConfig)
 		// Merge skill configs (json takes precedence if set)
 		if skillsConfig.VeniceAPIKey != "" {
 			config.VeniceAPIKey = skillsConfig.VeniceAPIKey
@@ -723,6 +744,9 @@ func ListConfigs() ([]string, error) {
 
 // Load loads configuration from file and environment.
 func Load() (*Config, error) {
+	if err := prepareCredentials(); err != nil {
+		return nil, err
+	}
 	config := DefaultConfig()
 	configDir, configFile, secretsFile, skillsFile := Paths()
 
@@ -747,7 +771,7 @@ func Load() (*Config, error) {
 	// Load main config file
 	if data, err := os.ReadFile(configFile); err == nil {
 		data = migrateFile(configFile, data)
-		if err := json.Unmarshal(data, config); err != nil {
+		if err := systemCredentials().decode(configFile, data, config); err != nil {
 			return nil, fmt.Errorf("failed to parse config: %w", err)
 		}
 	}
@@ -755,7 +779,10 @@ func Load() (*Config, error) {
 	// Load secrets file (for API keys - backward compatibility)
 	if data, err := os.ReadFile(secretsFile); err == nil {
 		var secrets Config
-		if err := json.Unmarshal(data, &secrets); err == nil {
+		if err := systemCredentials().decode(secretsFile, data, &secrets); err != nil {
+			return nil, err
+		} else {
+			config.mergeCredentials(&secrets)
 			if secrets.APIKey != "" {
 				config.APIKey = secrets.APIKey
 			}
@@ -763,7 +790,10 @@ func Load() (*Config, error) {
 	}
 
 	// Load json (shared across all configs)
-	if skillsConfig, err := LoadSkillsConfig(); err == nil {
+	if skillsConfig, err := LoadSkillsConfig(); err != nil {
+		return nil, err
+	} else {
+		config.mergeCredentials(skillsConfig)
 		// Merge skill configs
 		if skillsConfig.VeniceAPIKey != "" {
 			config.VeniceAPIKey = skillsConfig.VeniceAPIKey
@@ -909,6 +939,11 @@ func reconcileLoaded(config *Config) (dirty bool) {
 // owner write permission is left as it is: the user made it read-only, and
 // the atomic rename would replace it regardless of its mode.
 func persistReconciled(path string, config *Config) error {
+	unlock, err := credentialLock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if readOnlyFile(path) {
 		return nil
 	}
@@ -1023,7 +1058,7 @@ func Save(config *Config) error {
 
 	// Atomic, so a crash or a concurrent reader never sees half a config,
 	// and owner-only, new or existing: the config can hold an API key.
-	return writePrivate(configFile, data)
+	return systemCredentials().persist(configFile, config, data, writePrivate)
 }
 
 // SaveNamed writes the config to a named profile file (config.<name>.json).
@@ -1051,7 +1086,7 @@ func SaveNamed(name string, config *Config) error {
 	}
 
 	// Owner-only: a named profile carries the API key inline.
-	return writePrivate(path, data)
+	return systemCredentials().persist(path, config, data, writePrivate)
 }
 
 // SaveCollections writes cfg's collections block back to the file cfg was
@@ -1060,6 +1095,57 @@ func SaveNamed(name string, config *Config) error {
 // nothing a load merged in (config.json's sandbox, skills.json and
 // secrets.json values, defaults) is copied into the wrong file (#324).
 func SaveCollections(cfg *Config) error {
+	return updateProfile(cfg, func(raw map[string]json.RawMessage) error {
+		if cfg.Collections == nil {
+			delete(raw, "collections")
+			return nil
+		}
+		b, err := json.Marshal(cfg.Collections)
+		if err != nil {
+			return fmt.Errorf("failed to marshal collections: %w", err)
+		}
+		raw["collections"] = b
+		return nil
+	})
+}
+
+// SaveModelChoice updates only the model of the loaded profile. A temporary
+// endpoint never changes a different provider's saved selection. Rollback
+// applies only if the rejected trial is still the value on disk.
+func SaveModelChoice(cfg *Config, base, model, expected string) error {
+	return updateProfile(cfg, func(raw map[string]json.RawMessage) error {
+		if readOnlyFile(NamedConfigPath(cfg.profile)) {
+			return fmt.Errorf("read-only profile")
+		}
+		var stored struct {
+			Base  string `json:"base_url"`
+			Model string `json:"model"`
+		}
+		stored.Base = DefaultConfig().BaseURL
+		if b, ok := raw["base_url"]; ok && json.Unmarshal(b, &stored.Base) != nil {
+			return fmt.Errorf("invalid profile endpoint")
+		}
+		if b, ok := raw["model"]; ok && json.Unmarshal(b, &stored.Model) != nil {
+			return fmt.Errorf("invalid profile model")
+		}
+		if base != stored.Base || (expected != "" && expected != stored.Model) {
+			return fmt.Errorf("profile changed")
+		}
+		b, err := json.Marshal(model)
+		if err != nil {
+			return err
+		}
+		raw["model"] = b
+		return nil
+	})
+}
+
+func updateProfile(cfg *Config, update func(map[string]json.RawMessage) error) error {
+	unlock, err := credentialLock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if cfg == nil {
 		return fmt.Errorf("no config to save")
 	}
@@ -1075,25 +1161,19 @@ func SaveCollections(cfg *Config) error {
 			raw = map[string]json.RawMessage{}
 		}
 	case os.IsNotExist(err) && cfg.profile == "":
-		// No config.json yet: create one holding just the collections.
+		// No config.json yet: create one holding only the selected field.
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return fmt.Errorf("failed to create config dir: %w", err)
 		}
 	case os.IsNotExist(err):
-		// Writing only the collections would leave a profile with no
+		// Writing only one field would leave a profile with no
 		// provider or key; never create one here.
 		return fmt.Errorf("config '%s' not found at %s: %w", cfg.profile, path, err)
 	default:
 		return err
 	}
-	if cfg.Collections == nil {
-		delete(raw, "collections")
-	} else {
-		b, err := json.Marshal(cfg.Collections)
-		if err != nil {
-			return fmt.Errorf("failed to marshal collections: %w", err)
-		}
-		raw["collections"] = b
+	if err := update(raw); err != nil {
+		return err
 	}
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
@@ -1118,7 +1198,7 @@ func SaveSecrets(config *Config) error {
 	}
 
 	// Atomic and exactly 0600, even over an older file with a looser mode.
-	return atomicfile.Write(secretsFile, data, 0600)
+	return systemCredentials().persist(secretsFile, config, data, func(p string, b []byte) error { return atomicfile.Write(p, b, 0600) })
 }
 
 // ConfigLoader provides configuration values to tools.

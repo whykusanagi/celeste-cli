@@ -98,7 +98,7 @@ func (bigFileTool) Execute(_ context.Context, input map[string]any, _ chan<- too
 	return tools.ToolResult{Content: path + "\n" + strings.Repeat("x", 40_000)}, nil
 }
 
-func newCompactionRunner(t *testing.T, backend *windowBackend, budgetWindow int) (*Runner, *compact.Store) {
+func newCompactionRunner(t *testing.T, backend llm.LLMBackend, budgetWindow int) (*Runner, *compact.Store) {
 	t.Helper()
 	registry := tools.NewRegistry()
 	registry.Register(bigFileTool{})

@@ -25,9 +25,11 @@ func ConfigStamp(ws string) string {
 		hooks.TrustPath(home),
 		filepath.Join(home, ".celeste", "grimoire.md"),
 		filepath.Join(home, ".celeste", "skills"),
+		filepath.Join(home, ".celeste", "commands"),
 		filepath.Join(ws, ".grimoire"),
 		filepath.Join(ws, ".grimoire.local"),
 		filepath.Join(ws, ".celeste", "grimoire"),
+		filepath.Join(ws, ".celeste", "skills"),
 		filepath.Join(ws, ".celeste", "hooks.json"),
 		filepath.Join(ws, ".celeste", "config.json"), // its "sandbox" settings (W4)
 		// Not the memory index: save_memory writes it on every call, and a

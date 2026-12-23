@@ -12,17 +12,19 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts/personacrypt"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts/personakey"
 )
 
 // personaDir is where the sealed persona lives, relative to the repository.
@@ -39,7 +41,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: personaseal seal|open|check [flags]")
+		return errors.New("usage: personaseal seal|open|check|import-keychain|build [flags]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	in := flags.String("in", "", "directory holding celeste_<profile>.json (seal, check)")
@@ -47,8 +49,30 @@ func run(args []string, out io.Writer) error {
 	core := flags.String("core", "", "the core-persona commit the build is from (seal)")
 	container := flags.String("container", "", "the persona-container commit (seal)")
 	repo := flags.String("repo", ".", "the celeste-cli checkout")
+	ldflags := flags.String("ldflags", "", "additional non-secret Go linker flags for build")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected arguments")
+	}
+	if args[0] == "build" || args[0] == "import-keychain" {
+		path := os.Getenv("CELESTE_PERSONA_KEY_FILE")
+		if path == "" {
+			return errors.New("select the local build key using CELESTE_PERSONA_KEY_FILE")
+		}
+		if args[0] == "build" {
+			return buildCLI(path, *outDir, *ldflags)
+		}
+		src, _ := readCommitted(filepath.Join(*repo, personaDir))
+		if src == nil {
+			return errors.New("missing persona manifest")
+		}
+		if err := personakey.Import(path, src.KeyID); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "Verified build key in OS store. Keep the persona.key reference private.")
+		return nil
 	}
 	key, err := readKey()
 	if err != nil {
@@ -84,33 +108,33 @@ func readKey() ([]byte, error) {
 		}
 		path = filepath.Join(home, ".celeste", "persona.key")
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("no persona key: set CELESTE_PERSONA_KEY or create %s with mode 0600", displayPath(path))
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%s can be read by group or others (mode %o); run chmod 600 on it", displayPath(path), info.Mode().Perm())
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", displayPath(path), err)
-	}
-	key, err := personacrypt.ParseKey(string(data))
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", displayPath(path), err)
-	}
-	return key, nil
+	return personakey.Read(path)
 }
 
-// displayPath shows a path under the home directory as ~/…, so output
-// never carries a machine's user directory.
-func displayPath(p string) string {
-	if home, err := os.UserHomeDir(); err == nil {
-		if rel, err := filepath.Rel(home, p); err == nil && !strings.HasPrefix(rel, "..") {
-			return filepath.Join("~", rel)
-		}
+// buildCLI preserves the existing -trimpath linker injection without
+// ever returning a key to a shell or including it in the build report.
+func buildCLI(path, output, flags string) error {
+	if output == "" {
+		return errors.New("missing build output")
 	}
-	return p
+	key, err := personakey.Read(path)
+	if err != nil {
+		return err
+	}
+	src, _ := readCommitted(personaDir)
+	if src == nil || src.KeyID != personacrypt.KeyID(key) {
+		return errors.New("local build key does not match the sealed persona")
+	}
+	encoded := hex.EncodeToString(key)
+	flags += " -X github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts.personaKey=" + encoded
+	cmd := exec.Command("go", "build", "-mod=readonly", "-trimpath", "-ldflags", flags, "-o", output, "./cmd/celeste")
+	if log, err := cmd.CombinedOutput(); err != nil {
+		if len(log) > 0 && !bytes.Contains(log, []byte(encoded)) {
+			fmt.Fprint(os.Stderr, string(log))
+		}
+		return errors.New("keyed CLI build failed")
+	}
+	return nil
 }
 
 // readPlain reads a build's four profiles.

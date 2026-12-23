@@ -325,7 +325,7 @@ func TestTUIPreCompactHookSeesManualTrigger(t *testing.T) {
 	})
 	m = longHistory(t, m)
 	drive(t, m, []tea.Msg{tui.SendMessageMsg{Content: "/compact"}},
-		func(m tea.Model) bool { return hasSystemLine(m, "🗜 Context compacted:") }, 30*time.Second)
+		func(m tea.Model) bool { return hasSystemLine(m, "Context compacted:") }, 30*time.Second)
 	if payload := waitJSON(t, rec); payload["trigger"] != "manual" {
 		t.Fatalf("PreCompact payload = %v", payload)
 	}

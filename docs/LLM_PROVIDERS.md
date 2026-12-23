@@ -1,26 +1,51 @@
 # LLM Providers
 
-Celeste CLI supports **9 chat providers**: eight call tools, and Venice's tool calling depends on the model (checked against the live Venice catalog — some Venice models support tools, some don't). `celeste providers` lists 11, adding DigitalOcean (its tools run in its own cloud) and ElevenLabs (voice). All OpenAI-compatible for Celeste's 48 tools. Grok reigns with collections RAG.
+Celeste supports **9 chat providers**. The full registry contains Celeste's 49 tools. `celeste providers` also lists
+DigitalOcean and ElevenLabs. Tool and image support vary by model and endpoint.
+
+## Model discovery
+
+Use `/limits` in chat to inspect the current model and `/limits refresh` to
+request updated metadata. For JSON, run
+`celeste -config venice config --limits deepseek-v4-1-flash` with your own
+profile and model ID. Check the context window, maximum response size, tool
+and image support separately. A provider may publish only some of these.
+
+Capability lookups share in-flight requests and a 24-hour in-process cache
+scoped by provider, base URL and credential. Check each value's source.
+Configured context, server probes and model defaults can fill gaps. A missing
+output limit stays unknown. A reported ceiling can still be reduced by the
+remaining context or endpoint policy. See the [provider matrix](PROVIDER_AUDIT_MATRIX.md).
+
+## Optional native compaction
+
+Set `"native_compaction": true` in the active chat profile to enable supported
+Anthropic or OpenAI Responses compaction. Use `/compact`, then resume with the
+same profile, endpoint and model to preserve replay. Changing them can leave
+only a partial local excerpt. Treat saved sessions as private. See the
+[replay and fallback checks](TEST-BUILDS.md#optional-previews).
+
+## Chat providers
 
 | Provider | Tools | Collections | Notes |
 |----------|-------|-------------|-------|
-| **Grok/xAI** | ✅ | ✅ Native | 2M ctx, agent king
-| **OpenAI** | ✅ | ❌ | Gold std
-| **Anthropic** | ✅ Native | ❌ | Claude power
+| **Grok/xAI** | ✅ | ✅ Native | Collections search
+| **OpenAI** | ✅ | ❌ | Responses API and Chat Completions fallback
+| **Anthropic** | ✅ Native | ❌ | Native Messages API
 | **Gemini (Google)** | ✅ | ❌ | Multi-modal; needs v1.15.0+ for agent mode (see below)
-| **Venice.ai** | ⚠️ Per model | ❌ | Uncensored opt; tool calling depends on the model (live catalog-checked)
+| **Venice.ai** | ⚠️ Per model | ❌ | Tool calling depends on the model
 | **Vertex AI** | ✅ | ❌ | GCP enterprise; default `gemini-2.0-flash` unverified
-| **OpenRouter** | ✅ Model-dep | ❌ | Model bazaar
+| **OpenRouter** | ✅ Model-dep | ❌ | Model and route restrictions apply
 | **Sakana AI** | ✅ | ❌ | Fugu/Fugu Ultra, 1M ctx (the default)
 | **Local** | ✅ | ❌ | mlx-vlm, Ollama, LM Studio, llama.cpp (see below)
 
 **Which model runs:** celeste uses the model the provider serves now. It reads the provider's `/models` list at startup (OpenAI, Grok, Anthropic, OpenRouter, Sakana, Venice), caches it for 24 hours in `~/.celeste/cache/models`, and if your configured model has been retired it falls back to the provider's current default and says so (in the chat, or on stderr for `celeste agent`, `celeste message` and the `serve` log). The config file is not rewritten. A model is replaced only when celeste is sure it's gone: IDs match case-insensitively; OpenRouter presets (`@...`), fine-tunes (`ft:...`) and path-like IDs are never replaced; and for Anthropic, OpenAI and xAI a model missing from the list is checked with `GET /models/{id}` first (200 keeps it, 404 replaces it, anything else keeps it). A Grok fallback never picks grok-4.3 or the grok-4-1-* family. Turn resolution off with `"pin_model": true` or `CELESTE_PIN_MODEL=1`; `/set-model <name> --force` pins a model for the session until the next endpoint switch. Right after switching endpoints with no cached list, the first message may still go to the old profile's model until the list loads (a few seconds at most). Orchestrator lanes resolve on their own endpoints. Providers without a list (Gemini, Vertex, DigitalOcean, local) use the configured model as is. Registry defaults are offline fallbacks only.
 
-**Setup:** `celeste config --set-url https://api.x.ai/v1 --set-key xai-...`
+**Grok:** `celeste config --init grok` then `celeste -config grok config --set-key-stdin` and `celeste -config grok chat`.
 
-**Sakana/Fugu:** `celeste config --init sakana` then `celeste -config sakana config --set-url https://api.sakana.ai/v1 --set-key <key> --set-model fugu` (or `fugu-ultra`), then `celeste -config sakana chat`. OpenAI-compatible chat completions; reasoning effort is fixed server-side (default high).
+**Sakana/Fugu:** `celeste config --init sakana` then `celeste -config sakana config --set-url https://api.sakana.ai/v1 --set-key-stdin --set-model fugu` (or `fugu-ultra`), then `celeste -config sakana chat`. OpenAI-compatible chat completions; reasoning effort is fixed server-side (default high).
 
-**Anthropic:** `celeste -config anthropic config --set-url https://api.anthropic.com --set-key sk-ant-...`. Use the host without `/v1`: celeste adds `/v1/messages` for chat and `/v1/models` for the model list. A base URL that already ends in `/v1` (what earlier versions printed) still works.
+**Anthropic:** `celeste -config anthropic config --set-url https://api.anthropic.com --set-key-stdin`. Use the host without `/v1`: celeste adds `/v1/messages` for chat and `/v1/models` for the model list. A base URL that already ends in `/v1` (what earlier versions printed) still works.
 
 **Anthropic prompt caching and `/effort`:** celeste caches the tools, the persona (the first system block, with its own breakpoint, so `/user` or a new day re-writes only the system prompt's dynamic part) and the conversation, and a toggle of `/effort` changes nothing in them: celeste sends the same bytes, and only the request's thinking settings change. Anthropic keeps a separate prompt cache for each effort setting, though (thinking on or off counts too), so the first request after you change `/effort` finds nothing cached for the new setting and writes the whole prefix again: the tools, the system prompt and the conversation (about 23K tokens in one measured chat). That is one full re-write per change, then caching resumes. If you switch back to an earlier setting while its entry is still cached (Anthropic keeps an entry for 5 minutes after its last use), that request reads the earlier entry and writes only what the conversation gained since. celeste itself never changes the thinking setting within a tool turn: on budget-thinking models (Sonnet 4.5, Opus 4.5, Haiku 4.5) a turn that started with thinking keeps it until the turn ends, and a turn that started without it stays without it. If you run `/effort` while a tool loop is running, turning thinking off (or, on adaptive models, changing the effort) applies to the next request in that turn; turning it on for a budget-thinking model waits for the next turn. To avoid the re-writes, pick an effort for the session rather than switching back and forth.
 
@@ -50,14 +75,14 @@ and a server that does not report its window gets the 8192 fallback, even when
 it serves a hosted model such as `gpt-4o`. For such a proxy, set both:
 
 ```bash
-celeste config -config proxy --set-key <the proxy's key>
-celeste config -config proxy --set-context-limit 128000
+celeste -config proxy config --set-key-stdin
+celeste -config proxy config --set-context-limit 128000
 ```
 
 ```bash
-celeste config -config local --set-url http://127.0.0.1:8080/v1
-celeste config -config local --set-key not-needed
-celeste config -config local --set-model <whatever your server expects>   # REQUIRED
+celeste -config local config --set-url http://127.0.0.1:8080/v1
+celeste -config local config --set-key-stdin
+celeste -config local config --set-model <whatever your server expects>   # REQUIRED
 ```
 
 `--set-model` is not optional. A new profile inherits the default profile's
@@ -65,7 +90,7 @@ model, so skipping that line leaves your local server receiving a hosted
 model's name and returning 404. Confirm before you start:
 
 ```bash
-celeste config -config local     # Model: must be YOUR model, not fugu
+celeste -config local config     # Model: must be YOUR model, not fugu
 ```
 
 `local` above is just a profile name; pick anything. There is no
@@ -115,8 +140,8 @@ truncates a model with a 128k window long before it needs to be, so set it to
 whatever you started the server with:
 
 ```bash
-celeste config -config local --set-context-limit 32768
-celeste config -config local            # Context Limit: 32768 tokens (configured)
+celeste -config local config --set-context-limit 32768
+celeste -config local config            # Context Limit: 32768 tokens (configured)
 ```
 
 `config` reports where the number came from: `configured`,
@@ -145,8 +170,8 @@ sent as before.
 
 | | tools |
 |---|---|
-| `celeste chat` (TUI) | 48 built-in, plus `spawn_agent` and `post_message` |
-| `celeste agent` | 24 built-in (dev, git, web, code graph, memory, todo) |
+| `celeste chat` (TUI) | 49 built-in, plus `spawn_agent` and `post_message` |
+| `celeste agent` | 25 built-in (dev, git, web, code graph, memory, todo) |
 | `celeste message`, and the `celeste "..."` shorthand | none |
 
 Tools from MCP servers and custom skills come on top of the built-in counts.
@@ -180,9 +205,9 @@ provider) whose timeout is unset or still the 60 s default gets
 **600 s**. `config` shows the value in use:
 
 ```bash
-celeste config -config local                       # Request Timeout: 600s without data (local default), 1800s for the first byte
-celeste config -config local --set-timeout 1200    # a slower machine or a bigger model
-celeste config -config local --set-timeout 0       # back to the default
+celeste -config local config                       # Request Timeout: 600s without data (local default), 1800s for the first byte
+celeste -config local config --set-timeout 1200    # a slower machine or a bigger model
+celeste -config local config --set-timeout 0       # back to the default
 ```
 
 The first byte of a reply gets a separate, longer budget on a local server:
@@ -218,9 +243,9 @@ There is no `--init gemini` template, so build the profile by hand. Get a key
 from https://aistudio.google.com/apikey (free tier is enough):
 
 ```bash
-celeste config -config gemini --set-url https://generativelanguage.googleapis.com/v1beta
-celeste config -config gemini --set-key AIza...
-celeste config -config gemini --set-model gemini-flash-latest
+celeste -config gemini config --set-url https://generativelanguage.googleapis.com/v1beta
+celeste -config gemini config --set-key-stdin
+celeste -config gemini config --set-model gemini-flash-latest
 celeste -config gemini chat
 ```
 
@@ -229,7 +254,7 @@ rather than a key, and needs a GCP project with billing.
 
 ```bash
 gcloud auth application-default login
-celeste config -config vertex --set-url https://aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/LOCATION
+celeste -config vertex config --set-url https://aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/LOCATION
 ```
 
 `celeste providers info gemini` prints the base URL and default model for any

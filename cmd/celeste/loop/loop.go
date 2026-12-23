@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -180,7 +181,7 @@ func (l *Loop) Run(ctx context.Context, history []Message) (msgs []Message, res 
 
 		// Checked before the turn is recorded or run, so the stopped turn
 		// leaves no unpaired tool_calls behind.
-		if ident.observe(batchSig(calls)) {
+		if ident.observe(batchSig(calls, rep.listChecks)) {
 			res.StopReason = StopIdentical
 			return msgs, res, nil
 		}
@@ -195,6 +196,7 @@ func (l *Loop) Run(ctx context.Context, history []Message) (msgs []Message, res 
 		msgs = append(msgs, turnMsg)
 		l.emit(Event{Kind: EventCallsRecorded, Turn: turn, History: cloneHistory(msgs)})
 		l.offered = rep.offered
+		l.listChecks = rep.listChecks
 		out := l.runCalls(ctx, calls, lim)
 		msgs = append(msgs, out.messages...)
 		res.ToolCallsLastTurn = len(calls)
@@ -229,6 +231,7 @@ func (l *Loop) Steer(msg string) {
 		return
 	}
 	l.mu.Lock()
+	l.steerRevision++
 	l.steers = append(l.steers, msg)
 	l.mu.Unlock()
 }
@@ -246,6 +249,9 @@ func (l *Loop) hasSteers() bool {
 func (l *Loop) joinSteers(ctx context.Context, msgs []Message) ([]Message, int) {
 	l.mu.Lock()
 	pending := l.steers
+	if len(pending) > 0 {
+		l.steerRevision++
+	}
 	l.steers = nil
 	l.mu.Unlock()
 	joined := 0
@@ -273,6 +279,7 @@ func (l *Loop) joinSteers(ctx context.Context, msgs []Message) ([]Message, int) 
 // requeue puts steers back at the front of the queue.
 func (l *Loop) requeue(steers []string) {
 	l.mu.Lock()
+	l.steerRevision++
 	l.steers = append(append([]string(nil), steers...), l.steers...)
 	l.mu.Unlock()
 }
@@ -284,6 +291,7 @@ func (l *Loop) TakeSteers() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	s := l.steers
+	l.steerRevision++
 	l.steers = nil
 	return s
 }
@@ -312,7 +320,8 @@ type reply struct {
 	// blocksRejected: the provider refused the replayed blocks (2.0 F3).
 	blocksRejected bool
 	// offered are the tools the request offered (offeredNames).
-	offered map[string]bool
+	offered    map[string]bool
+	listChecks map[string]listCheck
 }
 
 // offeredNames is the set of tool names skills offers the model. nil
@@ -379,7 +388,8 @@ func (l *Loop) request(ctx context.Context, msgs []Message, lim Limits, turn int
 	var text strings.Builder
 	acc := llm.NewToolUseAccumulator()
 	start := time.Now()
-	skills := l.Client.GetSkills()
+	skills, checks := listOffers(msgs, l.Client.GetSkills(), lim.IdenticalCalls > 0)
+	r.listChecks = checks
 	r.offered = offeredNames(skills)
 	err := l.Client.SendMessageStreamEvents(reqCtx, withHookContext(msgs), skills, func(ev llm.StreamEvent) {
 		switch ev.Type {
@@ -467,4 +477,24 @@ func droppedUsage(sent []Message, rep reply) *llm.TokenUsage {
 	in := compact.Estimate(sent)
 	out := (len(rep.text) + 3) / 4
 	return &llm.TokenUsage{PromptTokens: in, CompletionTokens: out, TotalTokens: in + out, Estimated: true}
+}
+
+// PendingSteers returns only work still removable before the tool boundary.
+func (l *Loop) PendingSteers() ([]string, uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.steers), l.steerRevision
+}
+
+// RemoveSteer checks the generation under the same lock as joinSteers.
+// An identical later message must not be deleted by a stale UI selection.
+func (l *Loop) RemoveSteer(index int, revision uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.steerRevision != revision || index < 0 || index >= len(l.steers) {
+		return false
+	}
+	l.steers = slices.Delete(l.steers, index, index+1)
+	l.steerRevision++
+	return true
 }

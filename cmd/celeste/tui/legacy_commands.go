@@ -63,11 +63,11 @@ func (m AppModel) legacySkills() (AppModel, tea.Cmd) {
 // legacyDebug shows the tools/skills debug info.
 func (m AppModel) legacyDebug() (AppModel, tea.Cmd) {
 	skills := m.getAvailableSkills()
-	debugMsg := fmt.Sprintf("📋 Available Tools (%d):\n", len(skills))
+	debugMsg := fmt.Sprintf("Available Tools (%d):\n", len(skills))
 	for _, s := range skills {
 		debugMsg += fmt.Sprintf("  • %s: %s\n", s.Name, s.Description)
 	}
-	debugMsg += "\n⚠️  Tool calls need a model and endpoint that support tool calling.\n"
+	debugMsg += "\nWarning: Tool calls need a model and endpoint that support tool calling.\n"
 	debugMsg += fmt.Sprintf("\nLog file: %s", GetLogPath())
 	m.chat = m.chat.AddSystemMessage(debugMsg)
 	return m, nil

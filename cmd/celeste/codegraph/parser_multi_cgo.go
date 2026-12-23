@@ -145,7 +145,8 @@ type multiWalker struct {
 	currentScope string
 	// fnScope is the Symbol.Scope of the function the walk is inside
 	// (currentFn), the scope its outgoing edges start from.
-	fnScope string
+	fnScope    string
+	fnAccessor string
 }
 
 // rustImplType is the type a Rust impl block is for, without its path or
@@ -229,6 +230,7 @@ func (w *multiWalker) walk(node *tree_sitter.Node, currentFn string) {
 	// Function/method declarations
 	if w.funcSet[kind] {
 		name := w.extractName(node)
+		accessor := ""
 		if name != "" {
 			symKind := SymbolFunction
 			// Heuristic: if we're inside a class context or the node
@@ -255,25 +257,32 @@ func (w *multiWalker) walk(node *tree_sitter.Node, currentFn string) {
 						if dec != nil && w.decoratorSet[dec.Kind()] {
 							if target := w.decoratorTarget(dec); target != "" {
 								decNames = append(decNames, target)
-								w.result.Edges = append(w.result.Edges, RawEdge{
-									SourceName:  name,
-									SourceScope: w.currentScope,
-									TargetName:  target,
-									Kind:        EdgeCalls,
-								})
 							}
 						}
 					}
 				}
 			}
 
+			decorators := strings.Join(decNames, ",")
+			if w.lang == "python" && w.currentScope != "" {
+				accessor = pythonAccessor(name, decorators)
+			}
+			for _, target := range decNames {
+				w.result.Edges = append(w.result.Edges, RawEdge{
+					SourceName:     name,
+					SourceScope:    w.currentScope,
+					sourceAccessor: accessor,
+					TargetName:     target,
+					Kind:           EdgeCalls,
+				})
+			}
 			w.result.Symbols = append(w.result.Symbols, Symbol{
 				Name:        name,
 				Kind:        symKind,
 				File:        w.path,
 				Line:        int(node.StartPosition().Row) + 1,
 				Signature:   sig,
-				Decorators:  strings.Join(decNames, ","),
+				Decorators:  decorators,
 				BaseClasses: w.currentClassBases,
 				Scope:       w.currentScope,
 			})
@@ -282,15 +291,15 @@ func (w *multiWalker) walk(node *tree_sitter.Node, currentFn string) {
 		if fnName == "" {
 			fnName = currentFn
 		}
-		prevScope, prevFnScope := w.currentScope, w.fnScope
+		prevScope, prevFnScope, prevAccessor := w.currentScope, w.fnScope, w.fnAccessor
 		if name != "" {
-			w.fnScope = w.currentScope
+			w.fnScope, w.fnAccessor = w.currentScope, accessor
 		}
 		w.currentScope = ""
 		for i := uint(0); i < node.NamedChildCount(); i++ {
 			w.walk(node.NamedChild(i), fnName)
 		}
-		w.currentScope, w.fnScope = prevScope, prevFnScope
+		w.currentScope, w.fnScope, w.fnAccessor = prevScope, prevFnScope, prevAccessor
 		return
 	}
 
@@ -315,11 +324,13 @@ func (w *multiWalker) walk(node *tree_sitter.Node, currentFn string) {
 		target := w.extractCallTarget(node)
 		if target != "" {
 			w.result.Edges = append(w.result.Edges, RawEdge{
-				SourceName:  currentFn,
-				SourceScope: w.fnScope,
-				TargetName:  target,
-				Kind:        EdgeCalls,
-				SelfCall:    w.fnScope != "" && w.isSelfCall(node),
+				SourceName:     currentFn,
+				SourceScope:    w.fnScope,
+				sourceAccessor: w.fnAccessor,
+				TargetName:     target,
+				Constructor:    w.receiverConstructor(node),
+				Kind:           EdgeCalls,
+				SelfCall:       w.fnScope != "" && w.isSelfCall(node),
 			})
 		}
 		for i := uint(0); i < node.NamedChildCount(); i++ {
@@ -340,37 +351,55 @@ func (w *multiWalker) walk(node *tree_sitter.Node, currentFn string) {
 		return
 	}
 
-	// Attribute assignment `obj.attr = v` may invoke a @property.setter. Emit a
-	// call edge from the current function to the attribute's tail name so setter
-	// methods aren't reported as edge-less. (#45)
-	//
-	// Confirmed AST shape (tree-sitter Python, diagnostic run 2026-06-02):
-	//   assignment
-	//     left: attribute ("c.x")
-	//       object: identifier ("c")
-	//       attribute: identifier ("x")   ← tail name we emit
-	//     right: integer ("5")
-	if w.lang == "python" && kind == "assignment" && currentFn != "" {
-		if left := node.ChildByFieldName("left"); left != nil && left.Kind() == "attribute" {
-			if attr := left.ChildByFieldName("attribute"); attr != nil {
-				if name := w.nodeText(attr); name != "" {
-					w.result.Edges = append(w.result.Edges, RawEdge{
-						SourceName:  currentFn,
-						SourceScope: w.fnScope,
-						TargetName:  name,
-						Kind:        EdgeCalls,
-					})
-				}
-			}
-		}
-		// Do NOT return here — fall through to the default recursion below so
-		// the RHS (e.g. `c.x = make()`) still visits child call nodes.
+	// A property read calls its getter, an assignment the setter (#45).
+	// Recurse as usual so nested attributes and calls on the RHS survive.
+	if w.lang == "python" && kind == "attribute" && currentFn != "" {
+		w.pythonAttribute(node, currentFn)
 	}
 
 	// Default: recurse
 	for i := uint(0); i < node.NamedChildCount(); i++ {
 		w.walk(node.NamedChild(i), currentFn)
 	}
+}
+
+func (w *multiWalker) pythonAttribute(node *tree_sitter.Node, fn string) {
+	name := w.nodeText(node.ChildByFieldName("attribute"))
+	if name == "" {
+		return
+	}
+	obj := node.ChildByFieldName("object")
+	e := RawEdge{
+		SourceName: fn, SourceScope: w.fnScope, sourceAccessor: w.fnAccessor,
+		TargetName: name, Kind: EdgeCalls, targetAccessor: "getter",
+		SelfCall:    obj != nil && obj.Kind() == "identifier" && w.nodeText(obj) == "self",
+		Constructor: w.pythonConstructor(obj),
+	}
+	// A tuple or list may itself be a binding target. Stop at any other
+	// expression: obj.child in obj.child.name = value is still a read.
+	target := node
+	for parent := target.Parent(); parent != nil; parent = target.Parent() {
+		switch parent.Kind() {
+		case "parenthesized_expression", "tuple_pattern", "list_pattern", "pattern_list", "expression_list":
+			target = parent
+			continue
+		case "assignment", "augmented_assignment", "for_statement", "for_in_clause":
+			if left := parent.ChildByFieldName("left"); left != nil && left.Equals(*target) {
+				if parent.Kind() == "augmented_assignment" {
+					w.result.Edges = append(w.result.Edges, e) // x += y reads then writes
+				}
+				e.targetAccessor = "setter"
+			}
+		case "delete_statement":
+			e.targetAccessor = "deleter"
+		case "call":
+			if callee := parent.ChildByFieldName("function"); callee != nil && callee.Equals(*target) {
+				return // ordinary method call, recorded by the call walker
+			}
+		}
+		break
+	}
+	w.result.Edges = append(w.result.Edges, e)
 }
 
 // extractName gets the identifier name from a declaration node.
@@ -447,6 +476,29 @@ func (w *multiWalker) extractImportName(node *tree_sitter.Node) string {
 	// Fallback: first named child text
 	if node.NamedChildCount() > 0 {
 		return w.nodeText(node.NamedChild(0))
+	}
+	return ""
+}
+
+// receiverConstructor recognizes Circle(2).area() without guessing a
+// receiver from argument text, chained calls or ordinary variable names.
+func (w *multiWalker) receiverConstructor(node *tree_sitter.Node) string {
+	if w.lang != "python" {
+		return ""
+	}
+	fn := node.ChildByFieldName("function")
+	if fn == nil || fn.Kind() != "attribute" {
+		return ""
+	}
+	return w.pythonConstructor(fn.ChildByFieldName("object"))
+}
+
+func (w *multiWalker) pythonConstructor(obj *tree_sitter.Node) string {
+	if obj == nil || obj.Kind() != "call" {
+		return ""
+	}
+	if ctor := obj.ChildByFieldName("function"); ctor != nil && ctor.Kind() == "identifier" {
+		return w.nodeText(ctor)
 	}
 	return ""
 }

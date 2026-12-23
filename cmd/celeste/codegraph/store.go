@@ -1,6 +1,7 @@
 package codegraph
 
 import (
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
@@ -137,8 +138,8 @@ type Store struct {
 func NewStore(dbPath string) (*Store, error) {
 	// synchronous=NORMAL on every pooled connection (a DSN pragma, unlike
 	// db.Exec, reaches each one): in WAL mode a commit then appends to the
-	// WAL without an fsync, which is deferred to checkpoints. Index writes
-	// are autocommitted, about a hundred per symbol, and with the default
+	// WAL without an fsync, which is deferred to checkpoints. Band and token rows are
+	// batched per symbol. With the default
 	// FULL each fsync costs tens of milliseconds on Windows, which made an
 	// index build take seconds to minutes there (#385). The index is
 	// derived data: a power loss can drop the last commits, never corrupt
@@ -233,6 +234,8 @@ func (s *Store) createSchema() error {
 
 	CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 	CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file);
+	-- Cover both the index status totals and the file explorer's degree counts.
+	CREATE INDEX IF NOT EXISTS idx_symbols_kind_file ON symbols(kind, file);
 	CREATE INDEX IF NOT EXISTS idx_symbols_package ON symbols(package);
 	CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
 	CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
@@ -245,6 +248,7 @@ func (s *Store) createSchema() error {
 		"ALTER TABLE symbols ADD COLUMN implements TEXT",
 		"ALTER TABLE files ADD COLUMN resolution TEXT",
 		"ALTER TABLE symbols ADD COLUMN scope TEXT",
+		"ALTER TABLE symbols ADD COLUMN accessor TEXT NOT NULL DEFAULT ''",
 	} {
 		if _, err := s.db.Exec(col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migrate schema: %w", err)
@@ -321,34 +325,60 @@ func (s *Store) DeleteMetaIf(key, value string) error {
 	return nil
 }
 
-// UpsertSymbol inserts or updates a symbol. Uniqueness is determined by
-// (name, kind, package, file, qual_name), so two Go methods with the same
-// name on different receivers in one file stay separate rows. Returns the
-// row ID.
-func (s *Store) UpsertSymbol(sym Symbol) (int64, error) {
+// UpsertSymbol returns the inserted or updated row ID. Along with name,
+// kind, package and file, the key includes Go's qualified name, class
+// scope and Python property operation (getter, setter or deleter).
+func (s *Store) UpsertSymbol(sym Symbol) (int64, error) { return upsertSymbol(s.db, sym) }
+
+// pythonAccessor identifies a property's operation without changing its public
+// name or class. Additional decorators such as abstractmethod can appear too.
+func pythonAccessor(name, decorators string) string {
+	for dec := range strings.SplitSeq(decorators, ",") {
+		if dec == "property" || dec == "builtins.property" {
+			return "getter"
+		}
+		// A subclass may use @Base.name.setter.
+		if i := strings.LastIndexByte(dec, '.'); i >= 0 && (dec[:i] == name || strings.HasSuffix(dec[:i], "."+name)) {
+			switch op := dec[i+1:]; op {
+			case "getter", "setter", "deleter":
+				return op
+			}
+		}
+	}
+	return ""
+}
+
+func upsertSymbol(db symbolWriter, sym Symbol) (int64, error) {
+	accessor := ""
+	if sym.Decorators != "" && sym.Scope != "" && DetectLanguage(sym.File) == "python" {
+		accessor = pythonAccessor(sym.Name, sym.Decorators)
+	}
 	// Check if symbol already exists.
 	var existingID int64
-	err := s.db.QueryRow(
+	err := db.QueryRow(
 		`SELECT id FROM symbols WHERE name = ? AND kind = ? AND package = ? AND file = ?
-		 AND COALESCE(qual_name, '') = ? AND COALESCE(scope, '') = ?`,
-		sym.Name, sym.Kind, sym.Package, sym.File, sym.QualName, sym.Scope,
+		 AND COALESCE(qual_name, '') = ? AND COALESCE(scope, '') = ? AND accessor = ?`,
+		sym.Name, sym.Kind, sym.Package, sym.File, sym.QualName, sym.Scope, accessor,
 	).Scan(&existingID)
 
 	if err == nil {
 		// Update existing row.
-		_, err = s.db.Exec(
+		_, err = db.Exec(
 			`UPDATE symbols SET line = ?, signature = ?, decorators = ?, base_classes = ?, implements = ? WHERE id = ?`,
 			sym.Line, sym.Signature, sym.Decorators, sym.BaseClasses, sym.Implements, existingID,
 		)
 		return existingID, err
 	}
 
+	if err != sql.ErrNoRows {
+		return 0, err
+	}
 	// Insert new row.
-	result, err := s.db.Exec(
-		`INSERT INTO symbols (name, kind, package, file, line, signature, decorators, base_classes, qual_name, implements, scope)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	result, err := db.Exec(
+		`INSERT INTO symbols (name, kind, package, file, line, signature, decorators, base_classes, qual_name, implements, scope, accessor)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sym.Name, sym.Kind, sym.Package, sym.File, sym.Line, sym.Signature, sym.Decorators, sym.BaseClasses,
-		sym.QualName, sym.Implements, sym.Scope,
+		sym.QualName, sym.Implements, sym.Scope, accessor,
 	)
 	if err != nil {
 		return 0, err
@@ -418,8 +448,10 @@ func scanEdges(rows *sql.Rows) ([]Edge, error) {
 }
 
 // UpsertFile inserts or updates a file record.
-func (s *Store) UpsertFile(f FileRecord) error {
-	_, err := s.db.Exec(
+func (s *Store) UpsertFile(f FileRecord) error { return upsertFile(s.db, f) }
+
+func upsertFile(db symbolWriter, f FileRecord) error {
+	_, err := db.Exec(
 		`INSERT INTO files (path, language, size, content_hash, indexed_at, resolution)
 		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(path) DO UPDATE SET
@@ -455,11 +487,15 @@ func (s *Store) DeleteFileSymbols(file string) error {
 
 // GetSymbolsByFile returns all symbols in the given file.
 func (s *Store) GetSymbolsByFile(file string) ([]Symbol, error) {
-	rows, err := s.db.Query(
+	return s.GetSymbolsByFileContext(context.Background(), file)
+}
+
+func (s *Store) GetSymbolsByFileContext(ctx context.Context, file string) ([]Symbol, error) {
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, kind, package, file, line, COALESCE(signature, ''),
 		        COALESCE(decorators, ''), COALESCE(base_classes, ''),
 		        COALESCE(qual_name, ''), COALESCE(implements, ''), COALESCE(scope, '')
-		 FROM symbols WHERE file = ? ORDER BY line`, file,
+		 FROM symbols WHERE file = ? ORDER BY line, name, id`, file,
 	)
 	if err != nil {
 		return nil, err
@@ -513,6 +549,18 @@ func scanSymbols(rows *sql.Rows) ([]Symbol, error) {
 		syms = append(syms, sym)
 	}
 	return syms, rows.Err()
+}
+
+// propertyCandidate returns the only matching Python accessor, zero for
+// none or -1 for an ambiguous name that requires a known receiver type.
+func (s *Store) propertyCandidate(name, operation string) int64 {
+	var id int64
+	err := s.db.QueryRow(`SELECT CASE COUNT(*) WHEN 0 THEN 0 WHEN 1 THEN MIN(id) ELSE -1 END
+		FROM (SELECT id FROM symbols WHERE name = ? AND accessor = ? LIMIT 2)`, name, operation).Scan(&id)
+	if err != nil {
+		return 0
+	}
+	return id
 }
 
 // GetCallableIDByName resolves a call target by name. Among symbols with
@@ -601,8 +649,12 @@ var languageClauses = func() map[string]string {
 
 // UpdateMinHash stores the MinHash signature for a symbol.
 func (s *Store) UpdateMinHash(symbolID int64, sig MinHashSignature) error {
+	return updateMinHash(s.db, symbolID, sig)
+}
+
+func updateMinHash(db symbolWriter, symbolID int64, sig MinHashSignature) error {
 	blob := encodeMinHash(sig)
-	_, err := s.db.Exec(`UPDATE symbols SET minhash = ? WHERE id = ?`, blob, symbolID)
+	_, err := db.Exec(`UPDATE symbols SET minhash = ? WHERE id = ?`, blob, symbolID)
 	return err
 }
 
@@ -737,6 +789,13 @@ func (s *Store) GetPackageGraph() ([]PackageInfo, []PackageEdge, error) {
 	return packages, edges, rows2.Err()
 }
 
+// populated checks for partial progress without counting the whole graph.
+func (s *Store) populated() (bool, error) {
+	var ok bool
+	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM files) OR EXISTS(SELECT 1 FROM symbols)").Scan(&ok)
+	return ok, err
+}
+
 // Stats returns aggregate counts for the indexed codebase.
 func (s *Store) Stats() (*StoreStats, error) {
 	stats := &StoreStats{
@@ -744,39 +803,36 @@ func (s *Store) Stats() (*StoreStats, error) {
 		FilesByLang:   make(map[string]int),
 	}
 
-	// Total symbols
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM symbols`).Scan(&stats.TotalSymbols)
-
-	// Total edges
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&stats.TotalEdges)
-
-	// Total files
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM files`).Scan(&stats.TotalFiles)
-
-	// Symbols by kind
-	rows, err := s.db.Query(`SELECT kind, COUNT(*) FROM symbols GROUP BY kind`)
-	if err == nil {
+	// Read the counts together. A failed query is not an empty graph.
+	err := s.inTx(func(tx *sql.Tx) error {
+		if err := tx.QueryRow("SELECT COUNT(*) FROM edges").Scan(&stats.TotalEdges); err != nil {
+			return err
+		}
+		rows, err := tx.Query(`SELECT 'symbol',kind,COUNT(*) FROM symbols GROUP BY kind
+ UNION ALL SELECT 'file',COALESCE(language,''),COUNT(*) FROM files GROUP BY language`)
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
-			var kind SymbolKind
-			var count int
-			_ = rows.Scan(&kind, &count)
-			stats.SymbolsByKind[kind] = count
+			var group, key string
+			var n int
+			if err := rows.Scan(&group, &key, &n); err != nil {
+				return err
+			}
+			if group == "symbol" {
+				stats.SymbolsByKind[SymbolKind(key)] = n
+				stats.TotalSymbols += n
+			} else {
+				stats.FilesByLang[key] += n
+				stats.TotalFiles += n
+			}
 		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("index statistics: %w", err)
 	}
-
-	// Files by language
-	rows2, err := s.db.Query(`SELECT language, COUNT(*) FROM files GROUP BY language`)
-	if err == nil {
-		defer rows2.Close()
-		for rows2.Next() {
-			var lang string
-			var count int
-			_ = rows2.Scan(&lang, &count)
-			stats.FilesByLang[lang] = count
-		}
-	}
-
 	return stats, nil
 }
 
@@ -849,4 +905,10 @@ func decodeMinHash(blob []byte) MinHashSignature {
 		sig[i] = binary.LittleEndian.Uint64(blob[i*8:])
 	}
 	return sig
+}
+
+// Standalone APIs and the file transaction use the same identity rules.
+type symbolWriter interface {
+	QueryRow(string, ...any) *sql.Row
+	Exec(string, ...any) (sql.Result, error)
 }

@@ -167,7 +167,7 @@ func handleNSFW(cmd *Command, ctx *CommandContext) *CommandResult {
 	defaultImageModel := "lustify-sdxl"
 	return &CommandResult{
 		Success:      true,
-		Message:      "🔥 NSFW Mode Enabled\n\nSwitched to Venice.ai endpoint for uncensored content.\nImage Model: lustify-sdxl\n\nUse /set-model <model> to change image model.\nUse /nsfw again or /safe to exit.",
+		Message:      "NSFW Mode Enabled\n\nSwitched to Venice.ai endpoint for uncensored content.\nImage Model: lustify-sdxl\n\nUse /set-model <model> to change image model.\nUse /nsfw again or /safe to exit.",
 		ShouldRender: true,
 		StateChange: &StateChange{
 			NSFWMode:   &enabled,
@@ -181,7 +181,7 @@ func handleSafe(cmd *Command) *CommandResult {
 	disabled := false
 	return &CommandResult{
 		Success:      true,
-		Message:      "✅ Safe Mode Enabled\n\nReturned to your default endpoint.\nSkills/function calling will be re-enabled if supported by the model.",
+		Message:      "Safe Mode Enabled\n\nReturned to your default endpoint.\nSkills/function calling will be re-enabled if supported by the model.",
 		ShouldRender: true,
 		StateChange: &StateChange{
 			NSFWMode: &disabled,
@@ -222,7 +222,7 @@ func handleEndpoint(cmd *Command) *CommandResult {
 	if ok {
 		return &CommandResult{
 			Success:      true,
-			Message:      fmt.Sprintf("🔄 Switched to %s\n\nAll requests will use this endpoint until changed.", displayName),
+			Message:      fmt.Sprintf("Switched to %s\n\nAll requests will use this endpoint until changed.", displayName),
 			ShouldRender: true,
 			StateChange: &StateChange{
 				EndpointChange: &endpoint,
@@ -273,7 +273,7 @@ func handleModel(cmd *Command, ctx *CommandContext) *CommandResult {
 	model := strings.Join(cmd.Args, " ")
 	return &CommandResult{
 		Success:      true,
-		Message:      fmt.Sprintf("🤖 Model changed to: %s", model),
+		Message:      fmt.Sprintf("Model changed to: %s", model),
 		ShouldRender: true,
 		StateChange: &StateChange{
 			Model: &model,
@@ -320,7 +320,7 @@ func handleImageModel(cmd *Command, ctx *CommandContext) *CommandResult {
 	if desc, ok := validModels[modelLower]; ok {
 		return &CommandResult{
 			Success:      true,
-			Message:      fmt.Sprintf("🎨 Image model changed to: %s\n%s\n\nThis will be used for all image: prompts until changed.", imageModel, desc),
+			Message:      fmt.Sprintf("Image model changed to: %s\n%s\n\nThis will be used for all image: prompts until changed.", imageModel, desc),
 			ShouldRender: true,
 			StateChange: &StateChange{
 				ImageModel: &imageModel,
@@ -368,7 +368,7 @@ func handleChatModel(cmd *Command, ctx *CommandContext) *CommandResult {
 		if forceModel {
 			return &CommandResult{
 				Success:      true,
-				Message:      fmt.Sprintf("🤖 Model changed to: %s\n⚠️  Model validation unavailable", modelName),
+				Message:      fmt.Sprintf("Model changed to: %s\nWarning: Model validation unavailable", modelName),
 				ShouldRender: true,
 				StateChange: &StateChange{
 					Model:           &modelName,
@@ -380,7 +380,7 @@ func handleChatModel(cmd *Command, ctx *CommandContext) *CommandResult {
 
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Model '%s' not found for provider %s\n\nUse /set-model to see available models.\nUse /set-model %s --force to set anyway.", modelName, caps.Name, modelName),
+			Message:      fmt.Sprintf("Model '%s' not found for provider %s\n\nUse /set-model to see available models.\nUse /set-model %s --force to set anyway.", modelName, caps.Name, modelName),
 			ShouldRender: true,
 		}
 	}
@@ -390,7 +390,7 @@ func handleChatModel(cmd *Command, ctx *CommandContext) *CommandResult {
 		if !forceModel {
 			return &CommandResult{
 				Success:      false,
-				Message:      fmt.Sprintf("⚠️  Model '%s' does not support function calling.\n\n%s\n\nSkills will be disabled with this model.\n\n✓ Use /set-model %s for skills support\n  Or proceed with /set-model %s --force", modelName, modelInfo.Description, caps.PreferredToolModel, modelName),
+				Message:      fmt.Sprintf("Warning: Model '%s' does not support function calling.\n\n%s\n\nSkills will be disabled with this model.\n\n✓ Use /set-model %s for skills support\n  Or proceed with /set-model %s --force", modelName, modelInfo.Description, caps.PreferredToolModel, modelName),
 				ShouldRender: true,
 			}
 		}
@@ -398,7 +398,7 @@ func handleChatModel(cmd *Command, ctx *CommandContext) *CommandResult {
 		// Forced non-tool model
 		return &CommandResult{
 			Success:      true,
-			Message:      fmt.Sprintf("🤖 Model changed to: %s\n⚠️  Skills disabled - model does not support function calling\n\n%s", modelName, modelInfo.Description),
+			Message:      fmt.Sprintf("Model changed to: %s\nWarning: Skills disabled - model does not support function calling\n\n%s", modelName, modelInfo.Description),
 			ShouldRender: true,
 			StateChange: &StateChange{
 				Model:           &modelName,
@@ -416,7 +416,7 @@ func handleChatModel(cmd *Command, ctx *CommandContext) *CommandResult {
 
 	return &CommandResult{
 		Success:      true,
-		Message:      fmt.Sprintf("🤖 Model changed to: %s%s\n\n%s", modelName, checkmark, modelInfo.Description),
+		Message:      fmt.Sprintf("Model changed to: %s%s\n\n%s", modelName, checkmark, modelInfo.Description),
 		ShouldRender: true,
 		StateChange: &StateChange{
 			Model:           &modelName,
@@ -439,7 +439,7 @@ func validateAgainstCatalog(provider, baseURL, apiKey, modelID string) (info pro
 			ID:            modelID,
 			Name:          modelID,
 			Provider:      provider,
-			SupportsTools: providers.NewModelDetection(provider).SupportsTools(modelID),
+			SupportsTools: providers.EndpointTools(provider, baseURL, apiKey, modelID),
 			Description:   "Model validation unavailable",
 		}, false, nil
 	}
@@ -456,7 +456,7 @@ func validateAgainstCatalog(provider, baseURL, apiKey, modelID string) (info pro
 			ID:            modelID,
 			Name:          modelID,
 			Provider:      provider,
-			SupportsTools: providers.NewModelDetection(provider).SupportsTools(modelID),
+			SupportsTools: providers.EndpointTools(provider, baseURL, apiKey, modelID),
 			Description:   "Not in the provider's model list; checking it with the provider",
 		}, false, nil
 	}
@@ -468,7 +468,11 @@ func listAvailableModels(ctx *CommandContext, caps providers.ProviderCapabilitie
 	// The loaded catalog, else the offline list. Never fetches: this runs
 	// inside the TUI's Update.
 	var models []providers.ModelInfo
-	if cat, ok := providers.CatalogFor(ctx.Provider); ok {
+	cat, ok := providers.CatalogFor(ctx.Provider)
+	if ctx.BaseURL != "" {
+		cat, _, ok = providers.MemoryCatalog(ctx.Provider, ctx.BaseURL, ctx.APIKey)
+	}
+	if ok {
 		models = providers.ModelInfosFromCatalog(ctx.Provider, cat)
 	} else {
 		models = providers.StaticModels(ctx.Provider)
@@ -498,9 +502,9 @@ func listAvailableModels(ctx *CommandContext, caps providers.ProviderCapabilitie
 	}
 
 	// Create selector data
-	title := fmt.Sprintf("📋 Available Models for %s", caps.Name)
+	title := fmt.Sprintf("Available Models for %s", caps.Name)
 	if caps.PreferredToolModel != "" {
-		title += fmt.Sprintf(" (💡 Recommended: %s)", caps.PreferredToolModel)
+		title += fmt.Sprintf(" (Recommended: %s)", caps.PreferredToolModel)
 	}
 
 	return &CommandResult{
@@ -560,26 +564,26 @@ func handleConfig(cmd *Command) *CommandResult {
 		if err != nil {
 			return &CommandResult{
 				Success: false, ShouldRender: true,
-				Message: fmt.Sprintf("❌ Failed to load config: %v", err),
+				Message: fmt.Sprintf("Failed to load config: %v", err),
 			}
 		}
 		cfg.APIKey = key
 		if err := config.Save(cfg); err != nil {
 			return &CommandResult{
 				Success: false, ShouldRender: true,
-				Message: fmt.Sprintf("❌ Failed to save config: %v", err),
+				Message: fmt.Sprintf("Failed to save config: %v", err),
 			}
 		}
 		// Keep the legacy secrets file in sync; its value overrides config.json on load.
 		if err := config.SaveSecrets(cfg); err != nil {
 			return &CommandResult{
 				Success: false, ShouldRender: true,
-				Message: fmt.Sprintf("❌ Failed to save secrets: %v", err),
+				Message: fmt.Sprintf("Failed to save secrets: %v", err),
 			}
 		}
 		return &CommandResult{
 			Success: true, ShouldRender: true,
-			Message: "⚙️  API key updated.\nRestart or /config to apply.",
+			Message: "API key updated.\nRestart or /config to apply.",
 		}
 
 	case "set-model":
@@ -594,19 +598,19 @@ func handleConfig(cmd *Command) *CommandResult {
 		if err != nil {
 			return &CommandResult{
 				Success: false, ShouldRender: true,
-				Message: fmt.Sprintf("❌ Failed to load config: %v", err),
+				Message: fmt.Sprintf("Failed to load config: %v", err),
 			}
 		}
 		cfg.Model = model
 		if err := config.Save(cfg); err != nil {
 			return &CommandResult{
 				Success: false, ShouldRender: true,
-				Message: fmt.Sprintf("❌ Failed to save config: %v", err),
+				Message: fmt.Sprintf("Failed to save config: %v", err),
 			}
 		}
 		return &CommandResult{
 			Success: true, ShouldRender: true,
-			Message: fmt.Sprintf("⚙️  Model changed to: %s\nTakes effect on next LLM call.", model),
+			Message: fmt.Sprintf("Model changed to: %s\nTakes effect on next LLM call.", model),
 		}
 
 	case "set-url":
@@ -621,19 +625,19 @@ func handleConfig(cmd *Command) *CommandResult {
 		if err != nil {
 			return &CommandResult{
 				Success: false, ShouldRender: true,
-				Message: fmt.Sprintf("❌ Failed to load config: %v", err),
+				Message: fmt.Sprintf("Failed to load config: %v", err),
 			}
 		}
 		cfg.BaseURL = url
 		if err := config.Save(cfg); err != nil {
 			return &CommandResult{
 				Success: false, ShouldRender: true,
-				Message: fmt.Sprintf("❌ Failed to save config: %v", err),
+				Message: fmt.Sprintf("Failed to save config: %v", err),
 			}
 		}
 		return &CommandResult{
 			Success: true, ShouldRender: true,
-			Message: fmt.Sprintf("⚙️  Base URL changed to: %s\nRestart or /config to apply.", url),
+			Message: fmt.Sprintf("Base URL changed to: %s\nRestart or /config to apply.", url),
 		}
 
 	default:
@@ -641,7 +645,7 @@ func handleConfig(cmd *Command) *CommandResult {
 		configName := cmd.Args[0]
 		return &CommandResult{
 			Success:      true,
-			Message:      fmt.Sprintf("⚙️  Loaded config profile: %s", configName),
+			Message:      fmt.Sprintf("Loaded config profile: %s", configName),
 			ShouldRender: true,
 			StateChange: &StateChange{
 				EndpointChange: &configName,
@@ -660,7 +664,7 @@ func listAvailableConfigs() *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Error reading config directory: %v\n\nConfig directory: %s", err, configDir),
+			Message:      fmt.Sprintf("Error reading config directory: %v\n\nConfig directory: %s", err, configDir),
 			ShouldRender: true,
 		}
 	}
@@ -684,14 +688,14 @@ func listAvailableConfigs() *CommandResult {
 	if len(configs) == 0 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ No configuration profiles found.\n\nCreate configs in: ~/.celeste/\n\nExample:\n  config.json (default)\n  config.grok.json\n  config.vertex.json",
+			Message:      "No configuration profiles found.\n\nCreate configs in: ~/.celeste/\n\nExample:\n  config.json (default)\n  config.grok.json\n  config.vertex.json",
 			ShouldRender: true,
 		}
 	}
 
 	// Build message
 	var msg strings.Builder
-	msg.WriteString("⚙️  Available Configuration Profiles:\n\n")
+	msg.WriteString("Available Configuration Profiles:\n\n")
 
 	for _, profile := range configs {
 		// Load config to show details
@@ -741,7 +745,7 @@ func listAvailableConfigs() *CommandResult {
 		if providerCaps.SupportsFunctionCalling {
 			indicator = " ✓"
 		} else if provider != "unknown" {
-			indicator = " ⚠️"
+			indicator = " !"
 		}
 
 		msg.WriteString(fmt.Sprintf("  • %s%s\n", profile, indicator))
@@ -756,7 +760,7 @@ func listAvailableConfigs() *CommandResult {
 	msg.WriteString("Example: /config grok\n\n")
 	msg.WriteString("Legend:\n")
 	msg.WriteString("  ✓  = Function calling supported (skills available)\n")
-	msg.WriteString("  ⚠️  = No function calling (skills unavailable)\n")
+	msg.WriteString("  !   = No function calling (skills unavailable)\n")
 
 	return &CommandResult{
 		Success:      true,
@@ -781,9 +785,11 @@ func handleClear(cmd *Command) *CommandResult {
 // chatCommandsHelp lists every slash command, grouped. /help shows it in both
 // modes; help_coverage_test checks it against the dispatch tables (#313).
 const chatCommandsHelp = `Chat:
+  /budget            Show chat cap or set N, session N, reset
+  /continue [N]      Continue a capped chat turn (1–200)
   /clear             Clear conversation history
   /help              Show this help message
-  /menu              Open the command menu
+  /menu              Open the command menu · / filters
   /session           Open the session picker
   /session <sub>     new, resume, list, clear, merge, info, rename, delete
   /endpoint <name>   Switch AI provider (openai, venice, grok, google)
@@ -814,8 +820,19 @@ Project:
   /memories          List project memories
   /grimoire          Show project grimoire and AGENTS.md / CLAUDE.md
   /init [agents]     Create .grimoire (and AGENTS.md) for this project
+  F6                 Collect a paste, F6 to review, Esc to cancel
+  /limits [refresh]  Model limits and capabilities
+  /shell             Inspect or switch shells · /shell refresh
+  /links [copy N]    List, copy or open with /links open N
+  /attach <path>     Stage a PNG or JPEG for the next message
+  /attach --clipboard
+                     Stage a screenshot for review
+  /preview N         Review an image (F7 opens the picker)
+  /detach [N]        Remove image N or the last staged image
+  /split <id|off>    Pin a session for reference or close the split
   /index             Show code graph status
   /graph             Browse the code graph
+  /index tree        Show the package graph
   /index rebuild     Full re-index (populates LSH + BM25)
   /index update      Incremental re-index (changed files only)
   /index snapshot    Save graph state for later diffing
@@ -838,6 +855,7 @@ Project:
   /mcp               Show MCP server status and tools
 
 Agent & Orchestrator:
+  /run [id]          F2 checks · /run diff (F3) · /run impact (F4)
   /agent <goal>      Run autonomous task loop
   /agent list-runs   List checkpointed agent runs
   /agent resume <id>
@@ -872,7 +890,7 @@ func handleHelp(cmd *Command, ctx *CommandContext) *CommandResult {
 
 	if ctx.NSFWMode {
 		// NSFW Mode Help
-		helpText = versionHeader + `🔥 NSFW Mode - Venice.ai Uncensored
+		helpText = versionHeader + `NSFW Mode - Venice.ai Uncensored
 
 Media Generation Commands:
   image: <prompt>              Generate images with current model
@@ -1038,7 +1056,7 @@ func handleSession(cmd *Command, ctx *CommandContext) *CommandResult {
 		}
 		return &CommandResult{
 			Success:      true,
-			Message:      "📝 Creating new session...",
+			Message:      "Creating new session...",
 			ShouldRender: true,
 			StateChange: &StateChange{
 				SessionAction: &SessionAction{
@@ -1058,7 +1076,7 @@ func handleSession(cmd *Command, ctx *CommandContext) *CommandResult {
 		}
 		return &CommandResult{
 			Success:      true,
-			Message:      fmt.Sprintf("📂 Loading session %s...", sessionRef(cmd.Args[1:])),
+			Message:      fmt.Sprintf("Loading session %s...", sessionRef(cmd.Args[1:])),
 			ShouldRender: true,
 			StateChange: &StateChange{
 				SessionAction: &SessionAction{
@@ -1083,7 +1101,7 @@ func handleSession(cmd *Command, ctx *CommandContext) *CommandResult {
 	case "clear":
 		return &CommandResult{
 			Success:      true,
-			Message:      "🗑️  Clearing current session...",
+			Message:      "Clearing current session...",
 			ShouldRender: true,
 			StateChange: &StateChange{
 				ClearHistory: true,
@@ -1103,7 +1121,7 @@ func handleSession(cmd *Command, ctx *CommandContext) *CommandResult {
 		}
 		return &CommandResult{
 			Success:      true,
-			Message:      fmt.Sprintf("🔀 Merging session %s...", cmd.Args[1]),
+			Message:      fmt.Sprintf("Merging session %s...", cmd.Args[1]),
 			ShouldRender: true,
 			StateChange: &StateChange{
 				SessionAction: &SessionAction{

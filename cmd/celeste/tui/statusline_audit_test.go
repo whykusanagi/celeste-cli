@@ -39,15 +39,15 @@ func TestStatusLineSkillsSegmentShowsOfferedTools(t *testing.T) {
 
 			frame := auditView(m)
 			row := statusRow(t, frame)
-			if !strings.Contains(row, "⚙ 3") || strings.Contains(row, "⚙ off") {
-				t.Errorf("status row = %q, want ⚙ 3", row)
+			if !strings.Contains(row, "tools 3") || strings.Contains(row, "tools off") {
+				t.Errorf("status row = %q, want tools 3", row)
 			}
 			assertFrameFits(t, frame, sz.w, sz.h)
 
 			// Tools withdrawn (NSFW) shows off without waiting for a resync.
 			m.nsfwMode = true
-			if row := statusRow(t, auditView(m)); !strings.Contains(row, "⚙ off") {
-				t.Errorf("NSFW status row = %q, want ⚙ off", row)
+			if row := statusRow(t, auditView(m)); !strings.Contains(row, "tools off") {
+				t.Errorf("NSFW status row = %q, want tools off", row)
 			}
 		})
 	}

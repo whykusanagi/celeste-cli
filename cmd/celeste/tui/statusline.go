@@ -64,13 +64,13 @@ func (m StatusLineModel) SetPlan(on bool) StatusLineModel { m.plan = on; return 
 // SetSession sets the session-name segment.
 func (m StatusLineModel) SetSession(name string) StatusLineModel { m.session = name; return m }
 
-// SetSkills sets the skills segment ("⚙ N" enabled, "⚙ off" disabled). This
+// SetSkills sets the skills segment ("tools N" enabled, "tools off" disabled). This
 // replaces the old always-on skills panel's count line.
 func (m StatusLineModel) SetSkills(enabled bool, count int) StatusLineModel {
 	if enabled {
-		m.skills = fmt.Sprintf("⚙ %d", count)
+		m.skills = fmt.Sprintf("tools %d", count)
 	} else {
-		m.skills = "⚙ off"
+		m.skills = "tools off"
 	}
 	return m
 }
@@ -92,9 +92,9 @@ func (m StatusLineModel) gitSegment() string {
 	if m.branch == "" {
 		return ""
 	}
-	seg := lipgloss.NewStyle().Foreground(ColorPurple).Render("⎇ " + m.branch)
+	seg := lipgloss.NewStyle().Foreground(ColorPurple).Render(m.branch)
 	if m.dirtyCount > 0 {
-		seg += lipgloss.NewStyle().Foreground(ColorWarning).Render(fmt.Sprintf(" ✎%d", m.dirtyCount))
+		seg += lipgloss.NewStyle().Foreground(ColorWarning).Render(fmt.Sprintf(" +%d", m.dirtyCount))
 	}
 	if m.ahead > 0 {
 		seg += lipgloss.NewStyle().Foreground(ColorSuccess).Render(fmt.Sprintf(" ↑%d", m.ahead))
@@ -256,18 +256,27 @@ func gitPollCmd(workDir string) tea.Cmd {
 	return tea.Tick(gitPollInterval, func(time.Time) tea.Msg { return gitStatus(workDir) })
 }
 
-// hintsFor returns the contextual key-hint row for the current view.
-// turnHints replaces the chat hints while a turn is running (#172).
-const turnHints = "↵ steer · ⇥ follow-up · esc interrupt · ⇧↑↓ scroll · Ctrl+C×2 quit"
-
-func hintsFor(mode string, mcpActive bool) string {
-	if mcpActive {
-		return "space toggle · a approve · c connect · d disconnect · r reconnect · esc close"
+// chatKeys reserves the last slot for the way out, even on narrow terminals.
+func (m AppModel) chatKeys() string {
+	keys := "Enter send|Shift+Enter newline|/ commands|Ctrl+K calls|Ctrl+C×2 quit"
+	if m.width >= 92 {
+		keys = "Enter send|Shift+Enter newline|/ commands|Shift+↑↓ scroll|Ctrl+K calls|Ctrl+C×2 quit"
 	}
-	switch mode {
-	case "skills", "sessions", "graph", "memories", "collections", "menu", "persona":
-		return "↑↓ move · ↵ select · esc close"
-	default:
-		return "↵ send · ⇧↵ newline · / commands · ⇧↑↓ scroll · Ctrl+K calls · Ctrl+C×2 quit"
+	if m.width < 70 {
+		keys = "Enter send|/ commands|Ctrl+C×2 quit"
 	}
+	switch {
+	case m.input.capture:
+		keys = "Ctrl+R/F6 review|Esc cancel"
+		if m.input.captureOverflow {
+			keys = "Esc cancel"
+		}
+	case m.turnActive():
+		keys = "Enter steer|Tab follow-up|F9 queue|Esc interrupt"
+	case m.reference != nil && m.splitVisible():
+		keys = "Enter send|PgUp/Dn conversation|Alt+↑/↓ reference|/split off close"
+	case m.reference != nil:
+		keys = "F5 view pinned conversation|/split off close"
+	}
+	return panelKeys(keys, m.width)
 }

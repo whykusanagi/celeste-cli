@@ -21,10 +21,11 @@ func (c *Config) ModelPinned() bool {
 // can answer, so it may block on the network. It changes this in-memory
 // config only; nothing is saved. The notes say what was replaced.
 func (c *Config) ResolveServedModels(ctx context.Context) (notes []string) {
+	provider := providers.DetectProvider(c.BaseURL)
 	if c.ModelPinned() {
+		providers.PrepareModels(ctx, provider, c.BaseURL, c.APIKey)
 		return nil
 	}
-	provider := providers.DetectProvider(c.BaseURL)
 	providers.PrepareModels(ctx, provider, c.BaseURL, c.APIKey, c.Model, c.AgentModel, c.SmallModel)
 	notes, _ = c.ResolveServedModelsCached()
 	return notes

@@ -19,6 +19,7 @@
 package codegraph
 
 import (
+	"database/sql"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -88,14 +89,19 @@ func ComputeBandHashes(sig MinHashSignature) []uint64 {
 // UpsertLSHBands writes the band hashes for a single symbol. Deletes
 // any existing rows first (re-index case) then bulk-inserts 64 rows.
 func (s *Store) UpsertLSHBands(symbolID int64, bands []uint64) error {
+	return s.inTx(func(tx *sql.Tx) error { return upsertLSHBands(tx, symbolID, bands) })
+}
+
+func upsertLSHBands(tx *sql.Tx, symbolID int64, bands []uint64) error {
 	if len(bands) == 0 {
-		return nil
+		_, err := tx.Exec("DELETE FROM lsh_bands WHERE symbol_id = ?", symbolID)
+		return err
 	}
 	// Delete existing rows for this symbol (re-index).
-	if _, err := s.db.Exec("DELETE FROM lsh_bands WHERE symbol_id = ?", symbolID); err != nil {
+	if _, err := tx.Exec("DELETE FROM lsh_bands WHERE symbol_id = ?", symbolID); err != nil {
 		return fmt.Errorf("delete lsh_bands: %w", err)
 	}
-	stmt, err := s.db.Prepare("INSERT INTO lsh_bands(band_id, band_hash, symbol_id) VALUES(?, ?, ?)")
+	stmt, err := tx.Prepare("INSERT INTO lsh_bands(band_id, band_hash, symbol_id) VALUES(?, ?, ?)")
 	if err != nil {
 		return fmt.Errorf("prepare lsh insert: %w", err)
 	}

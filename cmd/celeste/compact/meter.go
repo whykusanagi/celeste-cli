@@ -3,6 +3,7 @@ package compact
 import (
 	"encoding/json"
 
+	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
 )
 
@@ -76,5 +77,5 @@ func DefinitionTokens(defs []tui.SkillDefinition) int {
 	if err != nil {
 		return 0
 	}
-	return len(b) / 4
+	return ctxmgr.EstimateBytes(len(b))
 }

@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"context"
+	"maps"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 )
@@ -11,11 +12,13 @@ import (
 // IPFSTool provides IPFS decentralized storage operations.
 type IPFSTool struct {
 	BaseTool
+	workspace    string
 	configLoader ConfigLoader
 }
 
-// NewIPFSTool creates an IPFSTool.
-func NewIPFSTool(configLoader ConfigLoader) *IPFSTool {
+// NewIPFSTool creates an IPFSTool. An upload's file_path must resolve inside
+// workspace: the gateway is public, and the path is the model's choice.
+func NewIPFSTool(workspace string, configLoader ConfigLoader) *IPFSTool {
 	return &IPFSTool{
 		BaseTool: BaseTool{
 			ToolName:        "ipfs",
@@ -48,11 +51,23 @@ func NewIPFSTool(configLoader ConfigLoader) *IPFSTool {
 			Interrupt:       tools.InterruptCancel,
 			RequiredFields:  []string{"operation"},
 		},
+		workspace:    workspace,
 		configLoader: configLoader,
 	}
 }
 
 func (t *IPFSTool) Execute(ctx context.Context, input map[string]any, progress chan<- tools.ProgressEvent) (tools.ToolResult, error) {
+	// Confine file_path to the workspace before anything reads it: it was
+	// opened as given, so a prompt-injected model could publish ~/.ssh keys
+	// (Aikido 806782111).
+	if p, ok := input["file_path"].(string); ok && p != "" {
+		_, real, err := resolvePathReal(t.workspace, p, false)
+		if err != nil {
+			return tools.ToolResult{Content: err.Error(), Error: true}, nil
+		}
+		input = maps.Clone(input)
+		input["file_path"] = real
+	}
 	result, err := ipfsHandler(input, t.configLoader)
 	if err != nil {
 		return tools.ToolResult{}, err

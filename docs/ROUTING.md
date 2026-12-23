@@ -4,7 +4,10 @@ How user input is routed through the TUI to modes, tools, and LLM providers.
 
 ## Slash Commands
 
-All slash commands are parsed in `tui/app.go` and dispatched before reaching the LLM:
+`tui/app.go` dispatches Bubble Tea events to focused handlers in `tui/update_*.go`.
+`update_keys.go` handles input and `update_commands.go` handles slash commands.
+A captured multiline paste remains literal text, including lines starting with `/`.
+See the [chat controls](WHATS-NEW-2.1.md#review-a-change-in-chat).
 
 ```mermaid
 flowchart TD

@@ -379,7 +379,7 @@ func TestTUICompactSummarizesLongHistory(t *testing.T) {
 		func(m tea.Model) bool { return lastAssistant(m) == "ack2" && turnIdle(m) }, 30*time.Second)
 	drive(t, m, []tea.Msg{tui.SendMessageMsg{Content: "/compact"}}, func(m tea.Model) bool {
 		for _, x := range chatMessages(m) {
-			if x.Role == "system" && strings.Contains(x.Content, "🗜 Context compacted:") {
+			if x.Role == "system" && strings.Contains(x.Content, "Context compacted:") {
 				return true
 			}
 		}

@@ -5,12 +5,14 @@ package tui
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools/mcp"
@@ -25,14 +27,17 @@ type MCPPanelModel struct {
 	width   int
 	height  int
 
-	manager *mcp.Manager
-	configs map[string]mcp.ServerConfig // discovered server configs, keyed by name
+	manager  *mcp.Manager
+	configs  map[string]mcp.ServerConfig // discovered server configs, keyed by name
+	toggling bool                        // serialize config writes, including different rows in one file
 
 	approval MCPApproval // nil: no server needs approval
 	// confirm is the server whose approval waits for a y (#411); "" when
 	// no confirmation is showing. confirmText describes it.
-	confirm     string
-	confirmText string
+	confirm       string
+	confirmText   string
+	confirmOffset int
+	notice        string
 }
 
 // MCPApproval reports and records the approval of a workspace MCP server
@@ -66,8 +71,8 @@ func (m MCPPanelModel) Init() tea.Cmd {
 
 // SetSize updates the component dimensions.
 func (m *MCPPanelModel) SetSize(width, height int) {
-	m.width = width
-	m.height = height
+	m.width, m.height = max(1, width), max(1, height)
+	m.confirmOffset = 0
 }
 
 // Active returns whether the MCP panel is currently displayed.
@@ -79,14 +84,14 @@ func (m MCPPanelModel) Active() bool {
 // connect/disconnect servers and toggle their enabled flag at runtime.
 func (m *MCPPanelModel) SetManager(manager *mcp.Manager, configs map[string]mcp.ServerConfig) {
 	m.manager = manager
-	m.configs = configs
+	m.configs = maps.Clone(configs)
 }
 
 // Show activates the MCP panel and refreshes its rows from live state.
 func (m *MCPPanelModel) Show() {
 	m.active = true
 	m.cursor = 0
-	m.confirm = ""
+	m.confirm, m.confirmText, m.notice = "", "", ""
 	m.servers = m.rowsFromStatus()
 }
 
@@ -171,9 +176,9 @@ func (m MCPPanelModel) toggleEnabledCmd(name string, enabled bool) tea.Cmd {
 	path := m.configs[name].Origin
 	return func() tea.Msg {
 		if path == "" {
-			return MCPConnectResultMsg{Name: name, Err: fmt.Errorf("no config file to write for %q", name)}
+			return MCPConnectResultMsg{Name: name, StartupEnabled: &enabled, Err: fmt.Errorf("no config file to write for %q", name)}
 		}
-		return MCPConnectResultMsg{Name: name, Err: mcp.SetServerEnabled(path, name, enabled)}
+		return MCPConnectResultMsg{Name: name, StartupEnabled: &enabled, Err: mcp.SetServerEnabled(path, name, enabled)}
 	}
 }
 
@@ -186,6 +191,7 @@ func (m MCPPanelModel) needsApproval(row *MCPServerInfo) bool {
 // askApproval shows the confirmation for row.
 func (m MCPPanelModel) askApproval(row *MCPServerInfo) MCPPanelModel {
 	m.confirm = row.Name
+	m.confirmOffset = 0
 	m.confirmText = m.approval.Describe(row.Name, m.configs[row.Name])
 	return m
 }
@@ -204,55 +210,53 @@ func (m MCPPanelModel) approveCmd(name string) tea.Cmd {
 // Update handles messages for the MCP panel.
 func (m MCPPanelModel) Update(msg tea.Msg) (MCPPanelModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.SetSize(msg.Width, msg.Height)
 	case tea.KeyMsg:
-		if !m.active {
+		if !m.active || msg.Paste || isTextBurst(msg) {
 			break
 		}
+		w, h := m.dimensions()
 		if m.confirm != "" {
-			// Only y approves; any other key (esc included) cancels and
-			// keeps the panel open.
-			name := m.confirm
-			m.confirm, m.confirmText = "", ""
-			if s := msg.String(); s == "y" || s == "Y" {
-				return m, m.approveCmd(name)
-			}
+			return m.confirmKey(msg.String(), w, h)
+		}
+		switch msg.String() {
+		case "esc", "q", "ctrl+c":
+			m.active = false
+			return m, nil
+		case "up", "k", "down", "j", "pgup", "pgdown", "home", "end":
+			m.cursor = pickerMove(msg.String(), m.cursor, len(m.servers), max(1, h-pickerReserved))
+			m.notice = ""
+			return m, nil
+		}
+		row := m.current()
+		if row == nil || !pickerFits(w, h, termsafe.Line(row.Name)) {
 			return m, nil
 		}
 		switch msg.String() {
-		case "esc", "q":
-			m.active = false
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-		case "down", "j":
-			if m.cursor < len(m.servers)-1 {
-				m.cursor++
-			}
-		case "a":
-			if row := m.current(); row != nil && m.needsApproval(row) {
+		case "a", "A":
+			if m.needsApproval(row) {
 				return m.askApproval(row), nil
 			}
-		case "c":
-			if row := m.current(); row != nil && !row.Connected {
+		case "c", "C":
+			if !row.Connected {
 				if m.needsApproval(row) {
 					return m.askApproval(row), nil
 				}
 				return m, m.connectCmd(row.Name)
 			}
-		case "d":
-			if row := m.current(); row != nil && row.Connected {
+		case "d", "D":
+			if row.Connected {
 				return m, m.disconnectCmd(row.Name)
 			}
-		case "r":
-			if row := m.current(); row != nil {
-				if m.needsApproval(row) {
-					return m.askApproval(row), nil
-				}
-				return m, tea.Sequence(m.disconnectCmd(row.Name), m.connectCmd(row.Name))
+		case "r", "R":
+			if m.needsApproval(row) {
+				return m.askApproval(row), nil
 			}
+			return m, tea.Sequence(m.disconnectCmd(row.Name), m.connectCmd(row.Name))
 		case " ":
-			if row := m.current(); row != nil {
+			if !m.toggling {
+				m.toggling = true
 				return m, m.toggleEnabledCmd(row.Name, !row.Enabled)
 			}
 		}
@@ -260,95 +264,199 @@ func (m MCPPanelModel) Update(msg tea.Msg) (MCPPanelModel, tea.Cmd) {
 	return m, nil
 }
 
-// View renders the MCP panel.
+// Both server and collection pickers reserve two heading rows, a column
+// header, four context rows, and two footer rows. Never act on a name
+// that cannot be shown in full in the context area.
+const pickerReserved = 9
+
+func pickerFits(w, h int, name string) bool {
+	return w >= 32 && h > pickerReserved && name != "" && lipgloss.Width(name) <= w-4
+}
+
+func pickerMove(k string, pos, count, page int) int {
+	switch k {
+	case "up", "k":
+		pos--
+	case "down", "j":
+		pos++
+	case "pgup":
+		pos -= page
+	case "pgdown":
+		pos += page
+	case "home":
+		pos = 0
+	case "end":
+		pos = count - 1
+	}
+	return max(0, min(count-1, pos))
+}
+
+func pickerWindow(pos, count, h int) (int, int) {
+	n := min(count, max(0, h-pickerReserved))
+	start := min(max(0, pos-n/2), count-n)
+	return start, start + n
+}
+
+// The heading contains its own second line. Allocate the remaining
+// six lines to the selected target, status and shortcuts.
+func pickerBody(lines []string, h, w int, name, detail, notice, hints string) string {
+	for len(lines) < h-7 {
+		lines = append(lines, "")
+	}
+	if name != "" && !pickerFits(w, h, name) {
+		notice = "Widen to see the full name"
+		hints = "↑↓ move|Esc back"
+	}
+	lines = append(lines, "", "  "+panelKey.Render(name), "  "+panelMuted.Render(detail), "  "+panelMuted.Render(notice), panelRule(w), panelKeys(hints, w))
+	return fitWidth(strings.Join(lines, "\n"), w)
+}
+
+func (m MCPPanelModel) dimensions() (int, int) {
+	if m.width == 0 && m.height == 0 {
+		return 80, 24
+	}
+	return m.width, m.height
+}
+
+// Review the full command before enabling approval. A resize restarts
+// the review so previously unseen lines cannot scroll out of sight.
+func (m MCPPanelModel) approvalLines(w int) []string {
+	text := termsafe.Text(m.confirmText) + "\n\nStarting it runs this command with your permissions or connects to this URL."
+	return strings.Split(ansi.Hardwrap(text, w-4, true), "\n")
+}
+
+func (m MCPPanelModel) confirmKey(k string, w, h int) (MCPPanelModel, tea.Cmd) {
+	if pickerFits(w, h, termsafe.Line(m.confirm)) {
+		page := h - 6
+		last := max(0, len(m.approvalLines(w))-page)
+		switch k {
+		case "up", "down", "pgup", "pgdown":
+			m.confirmOffset = pickerMove(k, m.confirmOffset, last+1, page)
+			return m, nil
+		case "y", "Y":
+			if m.confirmOffset < last {
+				return m, nil
+			}
+			name := m.confirm
+			m.confirm, m.confirmText = "", ""
+			return m, m.approveCmd(name)
+		}
+	}
+	m.confirm, m.confirmText = "", ""
+	return m, nil
+}
+
+func (m MCPPanelModel) approvalView(w, h int) string {
+	name := termsafe.Line(m.confirm)
+	if !pickerFits(w, h, name) {
+		return fitWidth(chrome("Esc cancel · widen to review"), w)
+	}
+	lines := m.approvalLines(w)
+	end := min(m.confirmOffset+h-6, len(lines))
+	rows := []string{panelHeading("Approve MCP server", fmt.Sprintf(chrome("%d–%d / %d"), m.confirmOffset+1, end, len(lines)), w), "  " + panelKey.Render(name), ""}
+	for _, s := range lines[m.confirmOffset:end] {
+		rows = append(rows, "  "+s)
+	}
+	for len(rows) < h-3 {
+		rows = append(rows, "")
+	}
+	hints := "y approve and connect|Esc cancel"
+	if end < len(lines) {
+		hints = "PgDn more|Esc cancel"
+	} else if w < 40 {
+		hints = "y approve|Esc cancel"
+	}
+	rows = append(rows, panelRule(w), panelKeys(hints, w))
+	return fitWidth(strings.Join(rows, "\n"), w)
+}
+
 func (m MCPPanelModel) View() string {
 	if !m.active {
 		return ""
 	}
-
-	// The box spans the panel width: a 1-cell border each side around
-	// rows padded (or cut) to the inner width, so every row keeps its
-	// right edge.
-	w := m.width
-	if w < 44 {
-		w = 44
+	w, h := m.dimensions()
+	if w < 32 || h <= pickerReserved {
+		return fitWidth(chrome("Esc back · resize to 32×10"), w)
 	}
-	// Never wider than the terminal, however narrow.
-	if m.width > 0 && w > m.width {
-		w = m.width
-	}
-	innerW := w - 2
-
-	borderStyle := lipgloss.NewStyle().Foreground(ColorBorderPurple)
-	titleStyle := lipgloss.NewStyle().Foreground(ColorPurpleNeon).Bold(true)
-	connectedStyle := lipgloss.NewStyle().Foreground(ColorSuccess)
-	disconnectedStyle := lipgloss.NewStyle().Foreground(ColorError)
-	nameStyle := lipgloss.NewStyle().Foreground(ColorText)
-	infoStyle := lipgloss.NewStyle().Foreground(ColorTextSecondary)
-	cursorStyle := lipgloss.NewStyle().Foreground(ColorAccentGlow).Bold(true)
-
-	edge := borderStyle.Render("│")
-	row := func(content string) string { return edge + padRight(content, innerW) + edge }
-
-	title := " MCP Servers "
-	topFill := w - 3 - lipgloss.Width(title)
-	if topFill < 0 {
-		topFill = 0
-	}
-	lines := []string{borderStyle.Render("╭─") + titleStyle.Render(title) + borderStyle.Render(strings.Repeat("─", topFill)+"╮")}
-
-	totalTools := 0
-	for i, srv := range m.servers {
-		var dot string
-		var detail string
-		if srv.Connected {
-			dot = connectedStyle.Render("●")
-			detail = fmt.Sprintf("%d tools    %s", srv.ToolCount, termsafe.Line(srv.Transport))
-			totalTools += srv.ToolCount
-		} else {
-			dot = disconnectedStyle.Render("○")
-			if srv.Enabled {
-				detail = "enabled · disconnected"
-			} else {
-				detail = "disabled"
-			}
-			switch srv.Approval {
-			case "declined":
-				detail += " · declined (a approves)"
-			case "pending":
-				detail += " · not approved (a approves)"
-			}
-		}
-
-		prefix := "  "
-		srvName := nameStyle.Render(termsafe.Line(srv.Name)) // workspace file content: escaped
-		if i == m.cursor {
-			prefix = cursorStyle.Render("> ")
-			srvName = cursorStyle.Render(termsafe.Line(srv.Name))
-		}
-		lines = append(lines, row(fmt.Sprintf("%s %s  %s  %s", prefix, dot, srvName, infoStyle.Render(detail))))
-	}
-
-	if len(m.servers) == 0 {
-		lines = append(lines, row("  "+infoStyle.Render("No MCP servers configured")))
-	}
-
 	if m.confirm != "" {
-		warnStyle := lipgloss.NewStyle().Foreground(ColorAccentGlow).Bold(true)
-		lines = append(lines, row(""))
-		lines = append(lines, row(warnStyle.Render(fmt.Sprintf("  Approve MCP server %q?", m.confirm))))
-		for _, l := range strings.Split(m.confirmText, "\n") {
-			lines = append(lines, row("    "+infoStyle.Render(l)))
-		}
-		lines = append(lines, row(infoStyle.Render("  Starting it runs this command with your permissions (or connects to this URL).")))
-		lines = append(lines, row(warnStyle.Render("  y approve and connect · any other key cancels")))
+		return m.approvalView(w, h)
 	}
-
-	lines = append(lines, row(""))
-	lines = append(lines, row(infoStyle.Render(fmt.Sprintf("  Total: %d external tools available", totalTools))))
-	// The keys are on the app's hint row (hintsFor): the panel repeats no
-	// footer of its own (#398 C4).
-	lines = append(lines, borderStyle.Render("╰"+strings.Repeat("─", innerW)+"╯"))
-
-	return strings.Join(lines, "\n")
+	count := len(m.servers)
+	rows := []string{panelHeading("MCP Servers", fmt.Sprintf("%d / %d", min(m.cursor+1, count), count), w)}
+	total := 0
+	for _, s := range m.servers {
+		if s.Connected {
+			total += s.ToolCount
+		}
+	}
+	columns := func(name, connection, startup string) string {
+		if w < 44 {
+			return padRight(name, w-14) + " " + startup
+		}
+		return padRight(name, w-29) + " " + padRight(connection, 15) + startup
+	}
+	rows = append(rows, panelMuted.Render("   "+columns("Server", "Connection", "Startup")))
+	start, end := pickerWindow(m.cursor, count, h)
+	name, detail := "", ""
+	for i := start; i < end; i++ {
+		srv := m.servers[i]
+		n := termsafe.Line(srv.Name)
+		startup := "disabled"
+		if srv.Enabled {
+			startup = "enabled"
+		}
+		state := "disconnected"
+		if srv.Connected {
+			state = fmt.Sprintf("%d tools", srv.ToolCount)
+			if srv.ToolCount == 1 {
+				state = "1 tool"
+			}
+		} else if m.needsApproval(&srv) {
+			state = srv.Approval
+		}
+		if i == m.cursor {
+			rows = append(rows, panelFocus(columns(n, state, startup), w))
+			name = n
+			detail = state
+			if srv.Transport != "" {
+				detail += chrome(" · ") + termsafe.Line(srv.Transport)
+			}
+			detail += chrome(" · startup ") + startup
+			if m.needsApproval(&srv) {
+				detail = chrome("A approve · ") + detail
+			}
+		} else {
+			if srv.Connected {
+				state = panelKey.Render(state)
+			}
+			rows = append(rows, "   "+columns(panelLabel.Render(n), state, startup))
+		}
+	}
+	if count == 0 {
+		rows = append(rows, "   No MCP servers configured")
+	}
+	hints := "Esc back"
+	if row := m.current(); row != nil {
+		action := "C connect"
+		if m.needsApproval(row) {
+			action = "A approve"
+		} else if row.Connected {
+			action = "D disconnect"
+		}
+		hints = "↑↓ move|Space toggle|" + action + "|R reconnect|Esc back"
+		if w < 38 {
+			hints = "Space toggle|Esc back"
+		}
+	}
+	notice := m.notice
+	if m.toggling {
+		notice = chrome("Saving startup setting…")
+	}
+	if notice == "" {
+		notice = fmt.Sprintf("%d external tools available", total)
+		if total == 1 {
+			notice = "1 external tool available"
+		}
+	}
+	return pickerBody(rows, h, w, name, detail, notice, hints)
 }

@@ -72,7 +72,7 @@ func (s SkillsModel) SetCompleted(name string) SkillsModel {
 	return s
 }
 
-// ResetStatus drops the last call's ⚙ row: a new session starts without
+// ResetStatus drops the last call's tool row: a new session starts without
 // the old one's tool status (#398 C1).
 func (s SkillsModel) ResetStatus() SkillsModel {
 	s.executingSkill = ""
@@ -103,24 +103,24 @@ func (s SkillsModel) collapsedView() string {
 	}
 	switch {
 	case s.executingSkill != "":
-		return SkillExecutingStyle.Render(" " + fitRow("⚙ "+s.executingSkill+"…", w-1))
+		return SkillExecutingStyle.Render(" " + fitRow("tool "+s.executingSkill+"…", w-1))
 	case s.lastError != "":
 		// ✗ marks a failed call the way ✓ marks a completed one (#398 T3).
 		return SkillErrorStyle.Render(" " + skillStatusRow(safeLabel(s.lastErrorSkill), "✗", s.lastError, w-1))
 	case s.lastCompleted != "":
 		return SkillCompletedStyle.Render(" " + skillStatusRow(s.lastCompleted, "✓", "", w-1))
 	case !s.skillsEnabled && s.disabledReason != "":
-		return SkillErrorStyle.Render(" " + fitRow("⚙ skills off: "+s.disabledReason, w-1))
+		return SkillErrorStyle.Render(" " + fitRow("Tools off: "+s.disabledReason, w-1))
 	default:
 		return ""
 	}
 }
 
-// skillStatusRow is "⚙ name glyph detail" fitted to w cells. The glyph says
+// skillStatusRow is "tool name glyph detail" fitted to w cells. The glyph says
 // whether the call worked, so a name that fills the row is cut to leave room
 // for it; the detail gets what is left.
 func skillStatusRow(name, glyph, detail string, w int) string {
-	head := fitRow("⚙ "+name, w-1-lipgloss.Width(glyph))
+	head := fitRow("tool "+name, w-1-lipgloss.Width(glyph))
 	row := head + " " + glyph
 	room := w - lipgloss.Width(row) - 1
 	if detail == "" || room <= 0 {

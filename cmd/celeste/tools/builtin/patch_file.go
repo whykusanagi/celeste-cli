@@ -18,9 +18,10 @@ const maxPatchLiteralBytes = 16 * 1024
 // PatchFileTool performs surgical string replacements in workspace files.
 type PatchFileTool struct {
 	BaseTool
-	workspace string
-	tracker   *checkpoints.FileTracker
-	snapMgr   *checkpoints.SnapshotManager
+	workspace   string
+	diagnostics *diagnostics
+	tracker     *checkpoints.FileTracker
+	snapMgr     *checkpoints.SnapshotManager
 }
 
 // NewPatchFileTool creates a PatchFileTool bound to the given workspace directory.
@@ -172,6 +173,7 @@ func (t *PatchFileTool) Execute(ctx context.Context, input map[string]any, progr
 		outcomeResult(result, edits[0], outcomes[0])
 	}
 
+	t.diagnostics.after(ctx, result, realPath)
 	return tools.ToolResult{
 		Content:  formatResult(result),
 		Metadata: result,

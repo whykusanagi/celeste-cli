@@ -1,20 +1,38 @@
 # Celeste CLI Roadmap
 
-*Last updated: October 2026, for 2.0.*
+## 2.1.0 release candidate
 
-2.0 is the release that brings celeste level with the agentic coding CLIs it is
-compared against in [COMPARISON.md](COMPARISON.md) ([#176](https://github.com/whykusanagi/celeste-cli/issues/176)),
-while keeping what none of them ship: the code graph with structural review, and
-MCP-server mode. What changed for existing users is in
-[MIGRATING-2.0.md](../MIGRATING-2.0.md); the details of each item are in
-[CHANGELOG.md](../CHANGELOG.md).
+See [what changed](WHATS-NEW-2.1.md), [upgrade instructions](MIGRATING-2.1.md)
+and [test coverage](TEST-BUILDS.md). The following is an implementation
+assessment as of December 23, 2026. GitHub issue state is tracked separately.
 
-This page promises no dates. "Next" lists what 2.0 deferred and where each item
-came from; an item moves when someone picks it up.
+### Implemented on the candidate branch
+
+| Issues | How to verify |
+| --- | --- |
+| [#302](https://github.com/whykusanagi/celeste-cli/issues/302), [#303](https://github.com/whykusanagi/celeste-cli/issues/303) | [Discover Agent Skills, load a body on demand and check JSON command precedence](COMMANDS.md). |
+| [#304](https://github.com/whykusanagi/celeste-cli/issues/304) | [Enable Go or TypeScript diagnostics](DIAGNOSTICS.md). A slow server leaves a successful edit intact. |
+| [#305](https://github.com/whykusanagi/celeste-cli/issues/305) | [Review the three-model edit trial](EDIT-EVALUATION.md). Keep `patch_file`. Both formats passed all six examples on each model. |
+| [#306](https://github.com/whykusanagi/celeste-cli/issues/306) | [Import old notes](MEMORY.md) and recall them from another directory in the same worktree. |
+| [#307](https://github.com/whykusanagi/celeste-cli/issues/307), [#308](https://github.com/whykusanagi/celeste-cli/issues/308) | Run the shared token-policy and Bubble Tea handler tests. Check the [runtime architecture](ARCHITECTURE.md#21-runtime). |
+| [#311](https://github.com/whykusanagi/celeste-cli/issues/311) | [Open an editor session](ACP.md) and connect an MCP server on demand. Permissions remain scoped to the session. |
+| [#435](https://github.com/whykusanagi/celeste-cli/issues/435) | Check graph exclusion rules, spill cleanup, reserved session names and preservation of a resumed session on failed model changes. |
+| [#445](https://github.com/whykusanagi/celeste-cli/issues/445) | Check smoothed BM25 ranking and [impact traversal](CODEGRAPH.md) through a three-hop caller chain. |
+| [#448](https://github.com/whykusanagi/celeste-cli/issues/448) | [Set a one-request budget](WHATS-NEW-2.1.md#review-a-change-in-chat), exceed 25 turns and continue after a limit stop. |
+| [#173](https://github.com/whykusanagi/celeste-cli/issues/173) | Rebuild the sealed profiles with `make persona-check` and run the [private retrieval check](LORE.md#private-corpus-check). The pinned 59-document corpus passed 27 evidence and 20 no-answer cases. |
+
+### Remaining acceptance work
+
+| Issues | Evidence still needed |
+| --- | --- |
+| [#174](https://github.com/whykusanagi/celeste-cli/issues/174) | The [cache regression](TEST-BUILDS.md#compaction-and-session-checks) exercises pruning and summaries across a 64k window. Both runs finish with simulated cache reads after compaction. Verify hosted cache reads after compaction before closing the epic. |
+| [#198](https://github.com/whykusanagi/celeste-cli/issues/198) | [Terminal checks](TEST-BUILDS.md#compaction-and-session-checks) passed for automatic pruning, recall, overflow, merge, resume and handoff. Hosted cache reads remain unverified. |
+| [#199](https://github.com/whykusanagi/celeste-cli/issues/199) | The Anthropic simulation covers signed replay across a disk restart, fallback and single compaction. Real hosted beta behavior remains unverified. |
+| [#437](https://github.com/whykusanagi/celeste-cli/issues/437) | Confirm the [Windows release check](WINDOWS-2.1-TEST.md#windows-release-check) passed for the candidate. Keep installer rollback and SSE client cutover separate from the profile test. |
 
 ## 2.0 (shipped)
 
-On `main`, to be tagged v2.0.0. One line per workstream.
+The following features shipped in 2.0.
 
 - **One loop.** The chat, `celeste agent`, MCP chat and subagents run on the same
   tool loop, with the same caps, permissions, hooks, MCP servers and memories in
@@ -34,7 +52,7 @@ On `main`, to be tagged v2.0.0. One line per workstream.
   voice rule) ([#174](https://github.com/whykusanagi/celeste-cli/issues/174),
   [#234](https://github.com/whykusanagi/celeste-cli/issues/234),
   [#200](https://github.com/whykusanagi/celeste-cli/issues/200)). The OpenAI
-  backend probes for server compaction; using it is in "Next".
+  backend probes for server compaction. See the [2.1 replay checks](TEST-BUILDS.md#optional-previews).
 - **Thinking replay.** Anthropic thinking blocks and OpenAI reasoning items are
   sent back on later turns, also after `celeste resume`
   ([#192](https://github.com/whykusanagi/celeste-cli/issues/192)).
@@ -88,41 +106,42 @@ On `main`, to be tagged v2.0.0. One line per workstream.
 
 ## Next
 
+Checked items include candidate work. Unchecked items remain open.
+
 Each item names where it was deferred from. "The 2.0 design" means the 2.0
 release design's out-of-scope list; "the 2.0 plans" means the "Not in" section
 of the workstream plan named.
 
 ### Compaction
 
-- [ ] Provider server compaction: Anthropic server compaction and OpenAI
-      `/responses/compact` as a ladder rung ([#199](https://github.com/whykusanagi/celeste-cli/issues/199),
+- [x] Add opt-in chat server compaction for Anthropic and OpenAI Responses
+      with local replay and fallback tests ([#199](https://github.com/whykusanagi/celeste-cli/issues/199),
       rung 2 of [#174](https://github.com/whykusanagi/celeste-cli/issues/174)).
-- [ ] Threshold and background compaction (the 2.0 plans: compaction).
+- [ ] Verify both native compaction paths with live providers, including
+      restart, cache accounting and rejected replay.
+- [x] Run threshold-based pruning and background summaries in chat.
+      [Replay and recovery checks](TEST-BUILDS.md#compaction-and-session-checks) cover local behavior.
 - [x] Tool definitions that fit small context windows: a core set with short
       descriptions when the full set would crowd out the history, and a local
       server's reported window instead of the 8,192 guess ([#310](https://github.com/whykusanagi/celeste-cli/issues/310)).
 
 ### Context, skills and commands
 
-- [ ] Agent Skills: `SKILL.md` directories in `~/.celeste/skills/*/` and
-      `.celeste/skills/`, name and description in the prompt, body on demand; the
-      JSON shell "skills" become commands (Agent Skills [#302](https://github.com/whykusanagi/celeste-cli/issues/302); JSON skills to
-      `~/.celeste/commands/` [#303](https://github.com/whykusanagi/celeste-cli/issues/303)).
-      `~/.celeste/skills/*.json` keeps loading until the move is done.
+- [x] Agent Skills discovery with on-demand `load_skill` ([#302](https://github.com/whykusanagi/celeste-cli/issues/302)).
+- [x] [Custom command migration](COMMANDS.md) with legacy loading ([#303](https://github.com/whykusanagi/celeste-cli/issues/303)).
 - [ ] Repository-local commands (the 2.0 plans: context and skills).
 
 ### Edits and diagnostics
 
-- [ ] LSP diagnostics after writes, starting with gopls and the TypeScript
-      server ([#304](https://github.com/whykusanagi/celeste-cli/issues/304)); more
-      language servers after that (the 2.0 plans: edits and LSP).
-- [ ] Evaluate hash-anchored (hashline) edits for weaker and local models
+- [x] [LSP diagnostics](DIAGNOSTICS.md) after Go and TypeScript edits
+      ([#304](https://github.com/whykusanagi/celeste-cli/issues/304)).
+- [x] [Evaluate hashline edits](EDIT-EVALUATION.md) and retain `patch_file`
       ([#305](https://github.com/whykusanagi/celeste-cli/issues/305)).
 
 ### Sandbox
 
-- [ ] Windows sandbox (the 2.0 plans: sandbox). Windows runs `bash` with the
-      denylist only.
+- [ ] Windows sandbox (the 2.0 plans: sandbox). Windows supports PowerShell and optional Bash.
+      Managed edits require a working sandbox and remain disabled on Windows.
 - [ ] Sandbox on by default. Turning it on is a breaking change, so it waits for
       a major version.
 - [ ] Per-command network allowlists; sandboxing hooks and MCP servers (the 2.0
@@ -130,20 +149,18 @@ of the workstream plan named.
 
 ### Sessions and memory
 
-- [ ] A `recall_memory` tool, so the model can read a memory's body (today it
-      sees the memory index), and a memory store keyed on the git root rather
-      than the workspace ([#306](https://github.com/whykusanagi/celeste-cli/issues/306)).
+- [x] Worktree-scoped memory, legacy import and bounded `recall_memory`
+      ([#306](https://github.com/whykusanagi/celeste-cli/issues/306)).
 
 ### ACP
 
 - [ ] The editor's `fs/*` and `terminal/*` methods, session modes, and `http`/`sse`
       MCP servers passed by the editor (the 2.0 plans: ACP).
-- [ ] Share or lazily start MCP servers across editor sessions ([#311](https://github.com/whykusanagi/celeste-cli/issues/311)).
+- [x] [Start MCP servers on demand per editor session](ACP.md) ([#311](https://github.com/whykusanagi/celeste-cli/issues/311)).
 
 ### Persona
 
-- [ ] `persona_lore(query)`: a chat-only lore lookup, BM25 first, semantic
-      retrieval later. 2.0 does not ship it
+- [x] [Optional chat-only `persona_lore(query)`](LORE.md) with BM25 and local hit metrics
       ([#173](https://github.com/whykusanagi/celeste-cli/issues/173)).
 
 ### Providers
@@ -155,14 +172,13 @@ of the workstream plan named.
 
 ### Cleanup
 
-- [ ] One token estimator and one set of context thresholds
+- [x] One token estimator and one set of context thresholds
       ([#307](https://github.com/whykusanagi/celeste-cli/issues/307)).
-- [ ] Split `tui/app.go`'s `update()` into one file per message type, with slash
-      commands in their own files ([#308](https://github.com/whykusanagi/celeste-cli/issues/308)).
+- [x] Extract message and slash command handlers from `tui/app.go` ([#308](https://github.com/whykusanagi/celeste-cli/issues/308)).
 
 ### Code graph
 
-- [ ] Automatic stale-index detection with a rebuild prompt.
+- [ ] Offer a rebuild for stale graph data. Workspace status already reports source changes.
 - [ ] A pluggable local reranker (llama.cpp bridge or ONNX) behind the existing
       `Reranker` interface, with no cloud dependency.
 

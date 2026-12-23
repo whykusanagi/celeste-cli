@@ -1,12 +1,16 @@
 package tui
 
 import (
+	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/codegraph"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 )
 
 // RenderCodeGraphConstellation produces a structured dependency tree visualization
@@ -48,14 +52,14 @@ func RenderCodeGraphConstellation(indexer *codegraph.Indexer, width int) string 
 	} else {
 		fileEdges, _ := indexer.Store().GetFileGraph()
 		if len(fileEdges) == 0 {
-			return renderTextStats(stats, indexer)
+			return renderTextStats(stats, indexer, width)
 		}
 
 		fileWeight := make(map[string]int)
 		for _, e := range fileEdges {
 			fileWeight[e.Source] += e.Count
 			fileWeight[e.Target] += e.Count
-			graphEdges = append(graphEdges, edgeInfo{Source: shortName(e.Source), Target: shortName(e.Target)})
+			graphEdges = append(graphEdges, edgeInfo{Source: e.Source, Target: e.Target})
 		}
 
 		type fw struct {
@@ -66,29 +70,26 @@ func RenderCodeGraphConstellation(indexer *codegraph.Indexer, width int) string 
 		for f, w := range fileWeight {
 			sorted = append(sorted, fw{f, w})
 		}
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].weight > sorted[j].weight })
+		sort.Slice(sorted, func(i, j int) bool {
+			if sorted[i].weight == sorted[j].weight {
+				return sorted[i].file < sorted[j].file
+			}
+			return sorted[i].weight > sorted[j].weight
+		})
 
 		for _, s := range sorted {
-			nodes = append(nodes, nodeInfo{Name: shortName(s.file), Size: s.weight})
+			nodes = append(nodes, nodeInfo{Name: s.file, Size: s.weight})
 		}
 	}
 
 	if len(nodes) == 0 {
-		return renderTextStats(stats, indexer)
+		return renderTextStats(stats, indexer, width)
 	}
 
-	maxNodes := 16
-	if len(nodes) < maxNodes {
-		maxNodes = len(nodes)
-	}
-	nodes = nodes[:maxNodes]
+	nodes = nodes[:min(16, len(nodes))]
 
-	// Build adjacency
-	nodeSet := make(map[string]bool)
-	for _, n := range nodes {
-		nodeSet[n.Name] = true
-	}
-	nameToIdx := make(map[string]int)
+	// Resolve edges only between the displayed nodes.
+	nameToIdx := make(map[string]int, len(nodes))
 	for i, n := range nodes {
 		nameToIdx[n.Name] = i
 	}
@@ -96,11 +97,11 @@ func RenderCodeGraphConstellation(indexer *codegraph.Indexer, width int) string 
 	connections := make(map[int][]int)
 	visibleCount := 0
 	for _, e := range graphEdges {
-		if !nodeSet[e.Source] || !nodeSet[e.Target] {
+		si, sourceShown := nameToIdx[e.Source]
+		ti, targetShown := nameToIdx[e.Target]
+		if !sourceShown || !targetShown {
 			continue
 		}
-		si := nameToIdx[e.Source]
-		ti := nameToIdx[e.Target]
 		connections[si] = append(connections[si], ti)
 		visibleCount++
 	}
@@ -108,13 +109,17 @@ func RenderCodeGraphConstellation(indexer *codegraph.Indexer, width int) string 
 	// Render as dependency tree with size bars
 	var sb strings.Builder
 
-	topBar := "  " + strings.Repeat("▀", width-4)
-	sb.WriteString(constBarStyle.Render(topBar))
+	rule := constBarStyle.Render("  " + strings.Repeat(chrome("─"), width-4))
+	sb.WriteString(rule)
 	sb.WriteString("\n")
 
-	title := fmt.Sprintf("  ░▒▓ CODE GRAPH ▓▒░  %d nodes · %d symbols · %d connections",
-		len(nodes), stats.TotalSymbols, visibleCount)
+	title := "  CODE GRAPH"
+	counts := graphCount(len(nodes), "node") + chrome(" · ") + graphCount(visibleCount, "connection")
+	if len(title)+2+lipgloss.Width(counts) > width {
+		title += "\n"
+	}
 	sb.WriteString(constTitleStyle.Render(title))
+	sb.WriteString(constStatsStyle.Render(fitWidth("  "+counts, width)))
 	sb.WriteString("\n\n")
 
 	// Find max size for scaling bars
@@ -125,18 +130,20 @@ func RenderCodeGraphConstellation(indexer *codegraph.Indexer, width int) string 
 		}
 	}
 
+	// Reserve a gutter and the widest value before allocating any bar
+	// cells. A field width in fmt is a minimum and counts runes, so it
+	// cannot contain a long or double-width path.
+	valueWidth := len(fmt.Sprint(maxSize))
+	available := max(0, width-2-valueWidth-2)
+	bars := min(20, available/2)
+	labels := min(available-bars, 40)
 	for i, n := range nodes {
-		// Size bar — scaled to max
-		barLen := n.Size * 20 / maxSize
-		if barLen < 1 {
-			barLen = 1
-		}
-		sizeBar := strings.Repeat("█", barLen)
-
-		// Node line
-		sb.WriteString(constNodeStyle.Render(fmt.Sprintf("  ◈ %-18s", n.Name)))
-		sb.WriteString(constEdgeStyle.Render(sizeBar))
-		sb.WriteString(constGlitchStyle.Render(fmt.Sprintf(" %d", n.Size)))
+		name := elideLeft(termsafe.Line(shortName(n.Name)), labels)
+		barLen := min(bars, max(1, n.Size*bars/maxSize))
+		sizeBar := strings.Repeat(chrome("█"), barLen)
+		sb.WriteString(constNodeStyle.Render("  " + padRight(name, labels) + " "))
+		sb.WriteString(constEdgeStyle.Render(padRight(sizeBar, bars)))
+		sb.WriteString(constGlitchStyle.Render(fmt.Sprintf(" %*d", valueWidth, n.Size)))
 		sb.WriteString("\n")
 
 		// Connections
@@ -147,27 +154,33 @@ func RenderCodeGraphConstellation(indexer *codegraph.Indexer, width int) string 
 				if ci == len(conns)-1 {
 					connector = "  ╰─▸ "
 				}
-				sb.WriteString(constEdgeStyle.Render(connector))
-				sb.WriteString(constLabelStyle.Render(nodes[targetIdx].Name))
+				sb.WriteString(constEdgeStyle.Render(chrome(connector)))
+				sb.WriteString(constLabelStyle.Render(elideLeft(termsafe.Line(shortName(nodes[targetIdx].Name)), width-lipgloss.Width(connector))))
 				sb.WriteString("\n")
 			}
 		}
 	}
 
 	sb.WriteString("\n")
-	botBar := "  " + strings.Repeat("▄", width-4)
-	sb.WriteString(constBarStyle.Render(botBar))
+	sb.WriteString(rule)
 	sb.WriteString("\n")
 
-	statsLine := fmt.Sprintf("  Files: %d │ Symbols: %d │ Edges: %d",
-		stats.TotalFiles, stats.TotalSymbols, stats.TotalEdges)
-	sb.WriteString(constStatsStyle.Render(statsLine))
+	sb.WriteString(graphTreeTotals(stats, width))
 	sb.WriteString("\n\n")
 
 	sb.WriteString(constCTAStyle.Render("  /graph"))
-	sb.WriteString(constCTADimStyle.Render(" to explore interactively"))
+	sb.WriteString(constCTADimStyle.Render(fitWidth(" to explore interactively", width-8)))
 
 	return sb.String()
+}
+
+func graphTreeTotals(stats *codegraph.StoreStats, width int) string {
+	values := []string{graphCount(stats.TotalFiles, "file"), graphCount(stats.TotalSymbols, "symbol"), graphCount(stats.TotalEdges, "edge")}
+	line := "  " + strings.Join(values, chrome(" · "))
+	if lipgloss.Width(line) > width {
+		line = "  " + strings.Join(values, "\n  ")
+	}
+	return constStatsStyle.Render(fitWidth(line, width))
 }
 
 // shortName extracts a short display name from a file path.
@@ -180,56 +193,42 @@ func shortName(path string) string {
 }
 
 // renderTextStats shows a styled text summary when there are no edges.
-func renderTextStats(stats *codegraph.StoreStats, indexer *codegraph.Indexer) string {
+func renderTextStats(stats *codegraph.StoreStats, indexer *codegraph.Indexer, width int) string {
 	var sb strings.Builder
 
-	sb.WriteString(constTitleStyle.Render("  ░▒▓ CODE GRAPH ▓▒░"))
+	sb.WriteString(constTitleStyle.Render("  CODE GRAPH"))
 	sb.WriteString("\n\n")
 
-	sb.WriteString(constStatsStyle.Render(fmt.Sprintf("  Files: %d │ Symbols: %d │ Edges: %d",
-		stats.TotalFiles, stats.TotalSymbols, stats.TotalEdges)))
+	sb.WriteString(graphTreeTotals(stats, width))
 	sb.WriteString("\n\n")
 
 	if len(stats.SymbolsByKind) > 0 {
 		sb.WriteString(constLabelStyle.Render("  Symbols by kind:"))
 		sb.WriteString("\n")
-		for kind, count := range stats.SymbolsByKind {
-			sb.WriteString(constStatsStyle.Render(fmt.Sprintf("    %s %s: %d", symbolIcon(string(kind)), kind, count)))
+		for _, kind := range slices.Sorted(maps.Keys(stats.SymbolsByKind)) {
+			row := fmt.Sprintf("    %s: %d", termsafe.Line(string(kind)), stats.SymbolsByKind[kind])
+			sb.WriteString(constStatsStyle.Render(fitWidth(row, width)))
 			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
 	}
 
-	files, _ := indexer.Store().GetAllFiles()
-	type fileInfo struct {
-		path  string
-		count int
-	}
-	var topFiles []fileInfo
-	for _, f := range files {
-		syms, _ := indexer.Store().GetSymbolsByFile(f.Path)
-		if len(syms) > 0 {
-			topFiles = append(topFiles, fileInfo{f.Path, len(syms)})
-		}
-	}
-	sort.Slice(topFiles, func(i, j int) bool { return topFiles[i].count > topFiles[j].count })
-
+	topFiles, _ := indexer.Store().FileSummaries(context.Background())
+	sort.SliceStable(topFiles, func(i, j int) bool { return topFiles[i].Count > topFiles[j].Count })
 	if len(topFiles) > 0 {
 		sb.WriteString(constLabelStyle.Render("  Top files:"))
 		sb.WriteString("\n")
-		limit := 10
-		if len(topFiles) < limit {
-			limit = len(topFiles)
-		}
-		for _, f := range topFiles[:limit] {
-			sb.WriteString(constStatsStyle.Render(fmt.Sprintf("    ◈ %-45s %d syms", f.path, f.count)))
+		for _, f := range topFiles[:min(len(topFiles), 10)] {
+			count := " " + graphCount(f.Count, "symbol")
+			col := min(45, max(1, width-4-len(count)))
+			sb.WriteString(constStatsStyle.Render("    " + padRight(elideLeft(termsafe.Line(f.File), col), col) + count))
 			sb.WriteString("\n")
 		}
 	}
 
 	sb.WriteString("\n")
 	sb.WriteString(constCTAStyle.Render("  /graph"))
-	sb.WriteString(constCTADimStyle.Render(" to explore interactively"))
+	sb.WriteString(constCTADimStyle.Render(fitWidth(" to explore interactively", width-8)))
 
 	return sb.String()
 }
@@ -238,31 +237,31 @@ func renderTextStats(stats *codegraph.StoreStats, indexer *codegraph.Indexer) st
 var (
 	constTitleStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("#ff4da6"))
+			Foreground(ColorAccentLight)
 
 	constBarStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#3a2555"))
+			Foreground(ColorBorder)
 
 	constNodeStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#ff4da6")).
+			Foreground(ColorAccentLight).
 			Bold(true)
 
 	constEdgeStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#5a4575"))
+			Foreground(ColorPurple)
 
 	constLabelStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#c084fc"))
+			Foreground(ColorPurpleNeon)
 
 	constGlitchStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#2a1545"))
+				Foreground(ColorText)
 
 	constStatsStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#8b5cf6"))
+			Foreground(ColorPurpleNeon)
 
 	constCTAStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#ff4da6")).
+			Foreground(ColorAccentLight).
 			Bold(true)
 
 	constCTADimStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#7a7085"))
+				Foreground(ColorTextSecondary)
 )

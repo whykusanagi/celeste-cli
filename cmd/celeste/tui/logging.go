@@ -90,15 +90,25 @@ func LogInfo(msg string) {
 	logf("[%s] INFO: %s\n", timestamp, msg)
 }
 
+func privateTool(name string) bool {
+	return name == "persona_lore" || name == "recall_memory" || name == "load_skill" || name == "save_memory"
+}
+
 // LogSkillCall logs when a skill/function is called by the LLM.
 func LogSkillCall(name string, args map[string]any) {
 	timestamp := time.Now().Format("2006-01-02 15:04:05")
 	logf("[%s] SKILL_CALL: %s\n", timestamp, name)
-	logf("  Arguments: %v\n", args)
+	if !privateTool(name) {
+		logf("  Arguments: %v\n", args)
+	}
 }
 
 // LogSkillResult logs the result of a skill execution.
 func LogSkillResult(name string, result string, err error) {
+	if privateTool(name) {
+		logf("  %s completed (error=%t, private content omitted)\n", name, err != nil)
+		return
+	}
 	timestamp := time.Now().Format("2006-01-02 15:04:05")
 	if err != nil {
 		logf("[%s] SKILL_ERROR: %s - %v\n", timestamp, name, err)

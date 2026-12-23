@@ -20,14 +20,14 @@ func TestHeaderShowsUnverifiedAndNoSkillsMarks(t *testing.T) {
 	h = h.SetEndpoint("sakana").SetModel("x").SetModelUnverified(true)
 
 	view := stripANSI(h.SetSkillsEnabled(false).View())
-	assert.Contains(t, view, "x ? ⚠")
+	assert.Contains(t, view, "x ? !")
 
 	view = stripANSI(h.SetSkillsEnabled(true).View())
 	assert.Contains(t, view, "x ?")
 	assert.NotContains(t, view, "✓")
 
 	view = stripANSI(h.SetModelUnverified(false).SetSkillsEnabled(false).View())
-	assert.Contains(t, view, "x ⚠")
+	assert.Contains(t, view, "x !")
 	assert.NotContains(t, view, "?")
 }
 
@@ -74,7 +74,7 @@ func TestEndpointVeniceInNSFWModeKeepsTheSafeSnapshot(t *testing.T) {
 	m.provider = "sakana"
 	m = auditSend(t, m, "/nsfw")
 	require.NotNil(t, m.safe)
-	m, _ = m.switchEndpoint("venice")
+	m, _, _ = m.switchEndpoint("venice")
 	require.True(t, m.nsfwMode)
 	assert.NotNil(t, m.safe)
 	m = auditSend(t, m, "/safe")

@@ -203,3 +203,37 @@ func TestDisconnectDuringTransportCreationWins(t *testing.T) {
 		t.Fatal("the reconnect installed no client")
 	}
 }
+
+// Stopping the agent must let a revoked stdio child finish Close before
+// the process exits, including when its prompt already returned cancelled.
+func TestStopDrainsRevokedConnect(t *testing.T) {
+	m := NewManager("", tools.NewRegistry())
+	attempt, ctx, err := m.reserveConnect(t.Context(), "partial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.Stop() }()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending connect not revoked")
+	}
+	select {
+	case <-done:
+		t.Fatal("stop returned before pending child cleanup")
+	case <-time.After(40 * time.Millisecond):
+	}
+	go m.endConnect("partial", attempt)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop blocked endConnect")
+	}
+	if _, _, err := m.reserveConnect(ctx, "partial"); err == nil {
+		t.Fatal("cancelled connect acquired a slot")
+	}
+}

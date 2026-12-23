@@ -13,26 +13,56 @@ import (
 // the Update goroutine (the loop's Gate). The request names the run that
 // asked and carries that run's Done (req.Context), so the chat answers a
 // request whose run has ended instead of showing it (2.0 F2e).
+//
+// The modal shows one request: a second sent while it is open replaced the
+// first, whose run then waited forever, or got the answer meant for the
+// other. Concurrent runs (subagents, /orch lanes) take turns, and a run that
+// ends while waiting is denied rather than left blocked.
 func permissionPrompt(send func(tea.Msg)) tools.PromptFunc {
+	turn := make(chan struct{}, 1)
+	deny := tools.PermissionResponse{Decision: "deny"}
 	return func(req tools.PermissionRequest) tools.PermissionResponse {
+		var done <-chan struct{}
+		if req.Context != nil {
+			done = req.Context.Done()
+		}
+		select {
+		case turn <- struct{}{}:
+		case <-done:
+			return deny
+		}
+		defer func() { <-turn }()
 		ch := make(chan tui.PermissionResponse, 1)
 		msg := tui.PermissionRequestMsg{ToolName: req.ToolName, InputSummary: req.InputSummary, RiskLevel: req.RiskLevel, Response: ch}
+		msg.Digest, msg.Arguments, msg.Workspace, msg.Files, msg.Forced = req.Review.Digest, req.Review.Arguments, req.Review.Workspace, req.Review.Files, req.Forced
 		if req.Context != nil {
-			msg.Owner, msg.Done = tui.RunOwnerFrom(req.Context), req.Context.Done()
+			msg.Owner, msg.Done = tui.RunOwnerFrom(req.Context), done
 		}
 		send(msg)
-		r, ok := <-ch
-		if !ok {
-			return tools.PermissionResponse{Decision: "deny"}
+		select {
+		case r, ok := <-ch:
+			if !ok {
+				return deny
+			}
+			return tools.PermissionResponse{Decision: r.Decision, Pattern: r.Pattern}
+		case <-done:
+			return deny
 		}
-		return tools.PermissionResponse{Decision: r.Decision, Pattern: r.Pattern}
 	}
 }
 
 // askPrompt is the chat's tools.AskFunc: the ask modal, the same way. It
-// also gives up when ctx ends.
+// also gives up when ctx ends. Like permissionPrompt, concurrent asks take
+// turns: the modal shows one, and a second replaced it.
 func askPrompt(send func(tea.Msg)) tools.AskFunc {
+	turn := make(chan struct{}, 1)
 	return func(ctx context.Context, req tools.AskRequest) (tools.AskResponse, error) {
+		select {
+		case turn <- struct{}{}:
+		case <-ctx.Done():
+			return tools.AskResponse{Cancelled: true}, ctx.Err()
+		}
+		defer func() { <-turn }()
 		ch := make(chan tui.AskResponseMsg, 1)
 		opts := make([]tui.AskOption, 0, len(req.Options))
 		for _, o := range req.Options {

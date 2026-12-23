@@ -4,13 +4,16 @@ package tui
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 )
 
 // ChatMessage represents a message in the conversation.
 type ChatMessage struct {
+	Images     []UserImage    `json:"-"`
 	Role       string         // "user", "assistant", "system", "tool"
 	Content    string         // Message content
 	ToolCallID string         // For tool messages, the tool call ID
@@ -283,11 +286,13 @@ type ToolProgressMsg struct {
 
 // PermissionRequestMsg asks the user for permission to run a tool.
 type PermissionRequestMsg struct {
-	ToolCallID   string
-	ToolName     string
-	InputSummary string // short description of what the tool wants to do
-	RiskLevel    string // "read", "write", "destructive"
-	Response     chan PermissionResponse
+	Digest, Arguments, Workspace, Files string
+	Forced                              bool
+	ToolCallID                          string
+	ToolName                            string
+	InputSummary                        string // short description of what the tool wants to do
+	RiskLevel                           string // "read", "write", "destructive"
+	Response                            chan PermissionResponse
 	// Owner is the run that asked and Done its context's Done (2.0 F2e):
 	// a request whose run has ended is answered (deny) and never shown.
 	// Zero: the run active when the request arrives; nil Done: never ends.
@@ -353,8 +358,9 @@ type MCPServerInfo struct {
 
 // MCPConnectResultMsg reports the outcome of an async connect/disconnect/toggle.
 type MCPConnectResultMsg struct {
-	Name string
-	Err  error
+	Name           string
+	Err            error
+	StartupEnabled *bool // set only for a Space toggle, including failed writes
 }
 
 // EstimateMessageTokens approximates the tokens a message costs in a
@@ -366,9 +372,18 @@ func EstimateMessageTokens(msg ChatMessage) int {
 	for _, tc := range msg.ToolCalls {
 		n += len(tc.Name) + len(tc.Arguments)
 	}
-	return n/4 + MessageOverheadTokens
+	// A compacted window can contain both ciphertext and retained messages.
+	// Charge its wire size conservatively even when the local excerpt is short.
+	if pb := msg.ProviderBlocks; pb != nil && strings.HasPrefix(pb.Provider, ResponsesCompactPrefix) && CurrentBlocks(msg) != nil {
+		window := 2
+		for _, raw := range pb.Blocks {
+			window += len(raw) + 1
+		}
+		n = max(n, window)
+	}
+	return ctxmgr.MessageTokens(n)
 }
 
 // MessageOverheadTokens approximates the role and framing tokens of one
 // message.
-const MessageOverheadTokens = 4
+const MessageOverheadTokens = ctxmgr.MessageOverhead

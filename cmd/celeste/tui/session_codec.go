@@ -26,6 +26,11 @@ func SessionMessagesFromChat(msgs []ChatMessage) []config.SessionMessage {
 
 			ProviderBlocks: CurrentBlocks(msg), // only blocks that still match (2.0 F3)
 		}
+		// Keep the call/result pairing on resume without persisting local lore.
+		if msg.Role == "tool" && msg.Name == "persona_lore" {
+			sm.Content = "[Local lore omitted. Run persona_lore again if needed.]"
+			sm.ProviderBlocks = nil
+		}
 		for _, tc := range msg.ToolCalls {
 			sm.ToolCalls = append(sm.ToolCalls, config.SessionToolCall{
 				ID:               tc.ID,
@@ -44,21 +49,24 @@ func SessionMessagesFromChat(msgs []ChatMessage) []config.SessionMessage {
 // or written by an older build) are dropped: every provider rejects a
 // history with an unanswered call or an unrequested result.
 func ChatMessagesFromSession(msgs []config.SessionMessage) []ChatMessage {
-	answered := make(map[string]bool)
-	requested := make(map[string]bool)
-	for _, sm := range msgs {
-		if sm.Role == "tool" && sm.ToolCallID != "" {
-			answered[sm.ToolCallID] = true
-		}
-		for _, tc := range sm.ToolCalls {
-			requested[tc.ID] = true
-		}
-	}
-
+	// Providers can reuse call IDs on later turns. Pair only adjacent
+	// results in the same exchange and on the same side of compaction.
+	// Each ID owns at most one result, even after an interrupted save.
+	answers := make(map[string]int)
+	paired := make([]bool, len(msgs))
 	out := make([]ChatMessage, 0, len(msgs))
-	for _, sm := range msgs {
-		if sm.Role == "tool" && !requested[sm.ToolCallID] {
+	for i, sm := range msgs {
+		if sm.Role == "tool" && !paired[i] {
 			continue
+		}
+		if sm.Role == "assistant" && len(sm.ToolCalls) > 0 {
+			clear(answers)
+			for j := i + 1; j < len(msgs) && msgs[j].Role == "tool"; j++ {
+				r := msgs[j]
+				if r.ToolCallID != "" && r.Compacted == sm.Compacted && answers[r.ToolCallID] == 0 {
+					answers[r.ToolCallID] = j // j is always at least 1
+				}
+			}
 		}
 		msg := ChatMessage{
 			Role:       sm.Role,
@@ -70,10 +78,12 @@ func ChatMessagesFromSession(msgs []config.SessionMessage) []ChatMessage {
 			ProviderBlocks: sm.ProviderBlocks,
 		}
 		for _, tc := range sm.ToolCalls {
-			if !answered[tc.ID] {
+			idx, ok := answers[tc.ID]
+			if !ok || sm.Role != "assistant" || paired[idx] {
 				msg.ProviderBlocks = nil // dropping a call edits the message (2.0 F3)
 				continue
 			}
+			paired[idx] = true
 			msg.ToolCalls = append(msg.ToolCalls, ToolCallInfo{
 				ID:               tc.ID,
 				Name:             tc.Name,

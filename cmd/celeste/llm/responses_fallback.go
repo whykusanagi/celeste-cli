@@ -34,13 +34,16 @@ func apiStatus(err error) (status int, code, msg string, ok bool) {
 // parameter, or that the model does not support encrypted content, is not
 // one: the same request without the items would fail the same way.
 func isBlocksRejection(err error) bool {
-	status, _, msg, ok := apiStatus(err)
+	status, code, msg, ok := apiStatus(err)
 	if !ok || (status != http.StatusBadRequest && status != http.StatusNotFound) {
 		return false
 	}
 	var apiErr *openai.APIError
 	if errors.As(err, &apiErr) && apiErr.Param != nil && strings.EqualFold(*apiErr.Param, "include") {
 		return false
+	}
+	if code == "invalid_encrypted_content" || code == "invalid_compaction" {
+		return true
 	}
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "not supported with this model") {

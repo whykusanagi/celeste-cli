@@ -22,7 +22,7 @@ const (
 	ContainerCommit = "2222222222222222222222222222222222222222"
 )
 
-// sizes approximate the real builds in bytes: full ~10.5k tokens, spine
+// sizes retain the original larger profiles for stress tests: full ~10.5k tokens, spine
 // ~6k, lite ~3k. off is the voice boundary rule alone, as in the real build.
 var sizes = map[string]int{"full": 42000, "spine": 24000, "lite": 12000}
 

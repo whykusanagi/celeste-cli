@@ -85,6 +85,8 @@ func (l *Loop) runCalls(ctx context.Context, calls []llm.ToolCallResult, lim Lim
 				p.settle(errorEnvelope(c.Name, why))
 			} else if l.offered != nil && !l.offered[c.Name] {
 				p.settle(errorEnvelope(c.Name, fmt.Sprintf("tool '%s' is not available in this context: it was not offered this turn", c.Name)))
+			} else if why := l.listChecks[c.Name].refusal(input, len(calls) == 1); why != "" {
+				p.settle(errorEnvelope(c.Name, why))
 			}
 		}
 		l.emit(Event{Kind: EventToolStart, Call: p.call, At: clock.Now()})

@@ -134,7 +134,7 @@ func TestChatPersonaNoticeIsInfo(t *testing.T) {
 	if countSystem(m, prompts.NoticePrefix+"Persona: using the lite profile") != 1 {
 		t.Fatal("the turn's persona notice is not one info line")
 	}
-	if countSystem(m, "⚠ Persona:") != 0 {
+	if countSystem(m, "Warning: Persona:") != 0 {
 		t.Fatal("the persona notice shows as a warning")
 	}
 }
@@ -157,7 +157,19 @@ func requestPrefix(t *testing.T, srv *fakeprovider.Server, i int) (tokens, tools
 func TestChatFirstRequestFitsAt8192(t *testing.T) {
 	promptstest.Install(t)
 	srv := fakeprovider.NewOpenAI(t, fakeprovider.Turn{Text: "hello there"})
-	m, _, _ := chatAppWithContextLimit(t, srv, 8192)
+	m, deps, _ := chatAppWithContextLimit(t, srv, 8192)
+	// Windows defers discovery to Bubble Tea's Init. The test driver normally
+	// starts at Update, which would send this request before the shell tool
+	// is installed and never exercise its share of the small-window budget.
+	if deps.env.Shell.State == "checking" {
+		start := m.Init()
+		if start == nil {
+			t.Fatal("missing startup shell probe")
+		}
+		m = drive(t, m, []tea.Msg{start()}, func(tea.Model) bool {
+			return deps.env.Shell.Ready()
+		}, 30*time.Second)
+	}
 	drive(t, m, []tea.Msg{tui.SendMessageMsg{Content: "hi"}},
 		func(m tea.Model) bool { return lastAssistant(m) == "hello there" && turnIdle(m) }, 30*time.Second)
 	prefix, n := requestPrefix(t, srv, 0)

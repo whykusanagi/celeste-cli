@@ -19,6 +19,7 @@ import (
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/grimoire"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/hooks"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/sandbox"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/memories"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/permissions"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts"
@@ -54,6 +55,7 @@ const ToolDiscoveryThreshold = 40
 
 // Env is everything a mode needs around the loop.
 type Env struct {
+	skills         *builtin.LoadSkillTool
 	Mode           Mode
 	Workspace      string
 	Registry       *tools.Registry
@@ -80,21 +82,24 @@ type Env struct {
 	// trusted). A nested Env in the same workspace inherits it; one in
 	// another workspace resolves its own.
 	SandboxPolicy sandbox.Policy
+	Shell         shellrun.Selection
 
 	opts        SetupOptions
 	userSandbox *config.Sandbox // the user's "sandbox" settings, for nested Envs
 	// sandboxTrust is the workspace "sandbox" object whose loosening this
 	// Env trusted (its own approval, or its parent's for a lane under the
 	// parent's workspace); a nested Env under this workspace with the same
-	// object reuses it. "" when none.
-	sandboxTrust string
-	window       int               // cfg's model's resolved context window (W5 guard); 0 = unknown
-	approve      hooks.ApproveFunc // resolved once by approver
-	approveSet   bool
-	permConfig   permissions.PermissionConfig
-	indexing     sync.WaitGroup     // a code-graph update that outlived its timeout
-	indexCancel  context.CancelFunc // stops that update; nil until setupCodeGraph runs
-	closeOnce    sync.Once
+	// object read from the same file (sandboxTrustFile) reuses it. "" when
+	// none.
+	sandboxTrust     string
+	sandboxTrustFile os.FileInfo
+	window           int               // cfg's model's resolved context window (W5 guard); 0 = unknown
+	approve          hooks.ApproveFunc // resolved once by approver
+	approveSet       bool
+	permConfig       permissions.PermissionConfig
+	indexing         sync.WaitGroup     // a code-graph update that outlived its timeout
+	indexCancel      context.CancelFunc // stops that update; nil until setupCodeGraph runs
+	closeOnce        sync.Once
 
 	home string // the user's home: children load skills, permissions and hooks from it
 	// shared counts the Envs (a Setup Env and its Nested children) using one
@@ -131,6 +136,9 @@ type SetupOptions struct {
 	// every other mode does: a chat whose user cannot be asked before a
 	// repo's server starts (ACP, where the editor passes its own servers).
 	GlobalMCPOnly bool
+	DeferShell    bool // interactive TUI completes discovery between turns
+	DeferMCP      bool // ACP discovers each server on demand
+	IndexPrompt   bool // interactive chat renders the deferral and actions itself
 }
 
 // Setup builds the registry, MCP clients, custom skills, permission checker,
@@ -174,7 +182,16 @@ func Setup(mode Mode, cfg *config.Config, workspace string, opts SetupOptions) (
 	env.userSandbox = cfg.Sandbox
 	env.SandboxPolicy = env.resolveSandbox(env.userSandbox)
 	policy := env.SandboxPolicy
-	builtin.RegisterAll(env.Registry, ws, nil, env.Files, env.Snapshots, &policy)
+	if opts.DeferShell && mode == ModeChat && cfg.ShellOverride != "none" && (cfg.ShellOverride != "" || cfg.Shell != "none") {
+		env.Shell = shellrun.Selection{State: "checking"}
+	} else {
+		env.Shell = shellrun.Discover(ws, cfg.Shell, cfg.ShellOverride)
+	}
+	if warning := env.Shell.Warning(); warning != "" {
+		opts.Warn(warning)
+	}
+	builtin.RegisterWithShell(env.Registry, ws, nil, env.Files, env.Snapshots, &policy, env.Shell)
+	env.skills = builtin.DiscoverSkills(home, ws, opts.Warn)
 	env.loadCustomTools()
 	env.setupPermissions(home)
 	env.setupHooks(home)
@@ -206,10 +223,13 @@ func userHome() string {
 // loadCustomTools loads the user's custom skills from the home directory,
 // none without one.
 func (e *Env) loadCustomTools() {
+	if e.skills != nil {
+		e.Registry.RegisterWithModes(e.skills, tools.ModeChat, tools.ModeAgent)
+	}
 	if e.home == "" {
 		return
 	}
-	if err := e.Registry.LoadCustomTools(filepath.Join(e.home, ".celeste", "skills")); err != nil {
+	if err := e.Registry.LoadCommandsWithPolicy(e.home, e.Shell, &e.SandboxPolicy, e.opts.Warn); err != nil {
 		e.warn("custom skills: %v", err)
 	}
 }
@@ -381,6 +401,9 @@ func (e *Env) setupMCP(ws, home string) {
 	}
 	e.MCP = mcp.NewManagerMulti(paths, e.Registry)
 	e.MCP.SetAdmit(e.admitMCP(paths, home))
+	if e.opts.DeferMCP {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := e.MCP.Start(ctx)
@@ -512,12 +535,21 @@ func (e *Env) setupContext(ws string) {
 		}
 		text += section
 	}
+	if e.skills != nil {
+		if text != "" {
+			text += "\n\n"
+		}
+		text += e.skills.Catalog()
+	}
 	warn := func(s string) { e.warn("%s", s) }
 	e.Rules = rules.Load(e.home, rules.Trusted(e.home, ruleSections, e.approver(), warn), warn)
 	// Memories live under the home directory: without one there are none,
 	// never a current-directory .celeste a repository could plant.
 	if e.home != "" {
 		store := memories.NewStore(ws)
+		if err := store.Migrate(); err != nil {
+			e.warn("memory migration incomplete: %v", err)
+		}
 		if idx, err := memories.LoadIndex(filepath.Join(store.BaseDir(), "MEMORY.md")); err == nil && len(idx.Entries()) > 0 {
 			e.Memories = "# Project Memories\n\n" + idx.Render()
 		}
@@ -545,7 +577,7 @@ func (e *Env) setupContext(ws string) {
 var (
 	gitSnapshotTimeout = 5 * time.Second
 	codeGraphTimeout   = 10 * time.Second
-	updateCodeGraph    = func(ctx context.Context, idx *codegraph.Indexer) error { return idx.UpdateWithContext(ctx) }
+	updateCodeGraph    = func(ctx context.Context, idx *codegraph.Indexer) error { return idx.UpdateAutomatic(ctx) }
 )
 
 func (e *Env) captureGit(ws string) string {
@@ -566,7 +598,12 @@ func (e *Env) captureGit(ws string) string {
 // another celeste process (or the MCP server) is writing is not a failure:
 // the update skipped, and that run brings the index up to date (#392).
 func (e *Env) reportIndexUpdate(err error) {
+	var deferred codegraph.IndexDeferral
 	switch {
+	case errors.As(err, &deferred):
+		if !e.opts.IndexPrompt {
+			e.opts.Notice(deferred.Error())
+		}
 	case errors.Is(err, codegraph.ErrIndexBusy):
 		e.opts.Notice("code graph is being indexed by another celeste process, continuing with the index as it is")
 	case err != nil:
@@ -574,39 +611,116 @@ func (e *Env) reportIndexUpdate(err error) {
 	}
 }
 
+// A terminal opened by double-clicking a binary can start in $HOME. Never
+// open or migrate a graph covering the user's home or a whole filesystem.
+// Compare directory identities to cover aliases and case-insensitive paths.
+func broadGraphRoot(ws, home string) bool {
+	root, err := filepath.EvalSymlinks(ws)
+	if err != nil || filepath.Dir(root) == root {
+		return true
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return true
+	}
+	if !filepath.IsAbs(home) || coversHome(info, home, true) {
+		return true
+	}
+	for _, account := range accountHomes(info) {
+		if account != home && filepath.IsAbs(account) && coversHome(info, account, false) {
+			return true
+		}
+	}
+	return false
+}
+
+// The configured home must exist. A secondary account record may refer
+// to an unavailable directory (common for service accounts).
+func coversHome(info os.FileInfo, home string, required bool) bool {
+	h, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return required
+	}
+	for {
+		parent, err := os.Stat(h)
+		if err != nil || !parent.IsDir() {
+			return required
+		}
+		if os.SameFile(info, parent) {
+			return true
+		}
+		if filepath.Dir(h) == h {
+			return false
+		}
+		h = filepath.Dir(h)
+	}
+}
+
 func (e *Env) setupCodeGraph(ws string) string {
 	if e.home == "" {
 		// The index lives under the home directory: without one, no code
 		// graph rather than a database in the current directory.
+		e.opts.Notice("Automatic code graph disabled. No absolute home directory is configured.")
 		return ""
 	}
-	idx, err := codegraph.NewIndexer(ws, codegraph.DefaultIndexPath(ws))
+	if broadGraphRoot(ws, e.home) {
+		e.opts.Notice("Automatic code graph disabled here. Start Celeste in a specific project directory.")
+		return ""
+	}
+	idx, err := codegraph.NewSessionIndexer(context.Background(), ws)
 	if err != nil {
 		e.warn("code graph init failed: %v", err)
 		return ""
 	}
-	// Cancellable so a Close that arrives after this update outlives its 10s
-	// wait can stop it instead of blocking indexing.Wait() unbounded.
+	// Keep the session context live for later child refreshes. Each
+	// automatic update gets its own cancellation scope.
 	ctx, cancel := context.WithCancel(context.Background())
 	e.indexCtx, e.indexCancel, e.indexOwner = ctx, cancel, e
+	e.indexSem = make(chan struct{}, 1)
+	var summary string
+	if idx.Pending() {
+		reason := idx.IndexDeferral()
+		e.reportIndexUpdate(reason)
+		summary = string(reason) + ". Index deferred. Ask before indexing, or inspect source directly.\n"
+	} else {
+		summary = e.updateGraphOnStartup(ctx, idx)
+	}
+	if summary == "" {
+		summary = "Graph freshness unverified. Check source before relying on graph results.\n"
+	}
+	builtin.RegisterLiveCodeGraphTools(e.Registry, idx)
+	e.Indexer = idx
+	return summary + fmt.Sprintf("Graph workspace %q is fixed for this session. Shell cd does not retarget graph tools. If the requested project differs, report the mismatch before tracing it. Counts above are a startup snapshot.\n", idx.WorkspaceName())
+}
+
+func (e *Env) updateGraphOnStartup(ctx context.Context, idx *codegraph.Indexer) string {
+	updateCtx, stop := context.WithCancel(ctx)
+	defer stop()
 	done := make(chan error, 1)
 	e.indexing.Add(1)
-	e.indexSem = make(chan struct{}, 1)
+
 	e.indexSem <- struct{}{} // the update releases it: a child's refresh never overlaps it
 	go func() {
 		defer e.indexing.Done()
 		defer func() { <-e.indexSem }()
-		done <- updateCodeGraph(ctx, idx)
+		done <- updateCodeGraph(updateCtx, idx)
 	}()
+	var summary string
 	select {
 	case err := <-done:
 		e.reportIndexUpdate(err)
+		if err == nil {
+			summary = idx.ProjectSummary()
+		}
 	case <-time.After(codeGraphTimeout):
-		e.opts.Notice(fmt.Sprintf("code graph update timed out (%s), skipping", codeGraphTimeout))
+		stop()
+		if e.opts.IndexPrompt {
+			idx.DeferAutomatic(codegraph.IndexTimedOut)
+		} else {
+			e.opts.Notice(fmt.Sprintf("code graph update timed out (%s), cancelling. Run celeste index in the project to finish.", codeGraphTimeout))
+		}
 	}
-	builtin.RegisterCodeGraphTools(e.Registry, idx)
-	e.Indexer = idx
-	return idx.ProjectSummary()
+	return summary
 }
 
 // PromptOptions is what one system prompt adds to the Env's own inputs.

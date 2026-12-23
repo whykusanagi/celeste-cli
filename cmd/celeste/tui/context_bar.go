@@ -94,12 +94,12 @@ func (m ContextBarModel) View() string {
 	// never sees a negative count.
 	filled := int(min(label, 100) / 10)
 	empty := 10 - filled
-	bar := barStyle.Render(strings.Repeat("▓", filled)) + emptyStyle.Render(strings.Repeat("░", empty))
+	bar := barStyle.Render(strings.Repeat(chrome("▓"), filled)) + emptyStyle.Render(strings.Repeat(chrome("░"), empty))
 
 	// Narrow terminal: minimal display
 	if m.width > 0 && m.width < 80 {
 		return fmt.Sprintf(" %s %s/%s %s %s",
-			diamondStyle.Render("◆"),
+			diamondStyle.Render(chrome("◆")),
 			labelStyle.Render(usedStr),
 			labelStyle.Render(maxStr),
 			bar,
@@ -109,13 +109,13 @@ func (m ContextBarModel) View() string {
 
 	// Full display
 	return fmt.Sprintf(" %s %s %s / %s %s %s  %s  %s",
-		diamondStyle.Render("◆"),
+		diamondStyle.Render(chrome("◆")),
 		labelStyle.Render("tokens:"),
 		labelStyle.Render(usedStr),
 		labelStyle.Render(maxStr),
 		bar,
 		labelStyle.Render(pctStr),
-		labelStyle.Render("│"),
+		labelStyle.Render(chrome("│")),
 		labelStyle.Render(fmt.Sprintf("turn: %d", m.turnCount)),
 	)
 }

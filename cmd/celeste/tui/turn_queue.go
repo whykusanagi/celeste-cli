@@ -42,8 +42,8 @@ func (m AppModel) enqueue(content string, followUp bool) AppModel {
 	default:
 		m.steerQueue = append(m.steerQueue, content) // sent after the turn
 	}
-	m.chat = m.chat.AddSystemMessage(fmt.Sprintf("⏳ Queued %s: %s", kind, truncateQueued(content)))
-	m.status = m.status.SetText(fmt.Sprintf("%d queued · Enter steers · Tab follows up · Esc interrupts",
+	m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Queued %s: %s", kind, truncateQueued(content)))
+	m.status = m.status.SetText(fmt.Sprintf("%d queued · F9 review · Enter steers · Tab follows up · Esc interrupts",
 		len(m.steerQueue)+len(m.followUpQueue)+m.loopSteers))
 	return m
 }
@@ -52,7 +52,10 @@ func (m AppModel) enqueue(content string, followUp bool) AppModel {
 // leftover steers first (joined into one message), then follow-ups one at a
 // time. It returns a nil command when there is nothing to send yet.
 func (m AppModel) dispatchQueued() (AppModel, tea.Cmd) {
-	if m.dispatchPending || m.handingOff || m.viewMode != "chat" || m.turnActive() ||
+	if len(m.steerQueue)+len(m.followUpQueue) == 0 {
+		m.endpointQueuePaused = false
+	}
+	if m.endpointQueuePaused || m.pending != nil || m.dispatchPending || m.handingOff || m.viewMode != "chat" || m.turnActive() ||
 		m.permissionPrompt.Active() || m.askPrompt.Active() {
 		return m, nil
 	}
@@ -76,6 +79,8 @@ func (m AppModel) dispatchQueued() (AppModel, tea.Cmd) {
 // (every call still gets a result). The reply so far is kept. The turn ends
 // when the loop reports it (TurnDoneMsg); steers it never joined come back.
 func (m AppModel) interrupt() AppModel {
+	indexing := m.indexJob != nil
+	m.indexJob = nil
 	if m.turn != nil {
 		m.turn.Cancel()
 	}
@@ -101,6 +106,8 @@ func (m AppModel) interrupt() AppModel {
 	m.status = m.status.SetStreaming(false)
 	if m.turn != nil {
 		m.status = m.status.SetText("Interrupting…")
+	} else if indexing {
+		m.status = m.status.SetText("Stopping index · /index update to resume")
 	} else {
 		m.status = m.status.SetText("Interrupted")
 	}
@@ -123,5 +130,5 @@ func (m *AppModel) recordSessionMessage(role, content string) {
 }
 
 func truncateQueued(s string) string {
-	return fitRow(s, 80)
+	return fitRow(config.RedactSecretCommand(s), 80)
 }

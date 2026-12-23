@@ -19,6 +19,8 @@ const DefaultEnabled = false
 
 // Policy is what one shell command may do.
 type Policy struct {
+	Required  bool        // never fall back to an unwrapped interpreter
+	Root      os.FileInfo `json:"-"` // resolved workspace at policy selection
 	Enabled   bool
 	Workspace string   // resolved
 	Writable  []string // resolved, de-duplicated, sorted; includes the defaults

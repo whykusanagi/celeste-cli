@@ -5,6 +5,106 @@ All notable changes to Celeste CLI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### 2.1.0
+
+Read [what changed](docs/WHATS-NEW-2.1.md) and the
+[upgrade and rollback guide](docs/MIGRATING-2.1.md) before opening a 2.0 profile.
+Back up the profile first. Even `celeste config --show` can migrate stored
+credentials. To return to 2.0, restore the original backup.
+
+#### Security and upgrades
+
+- Ordinary builds migrate recognized credentials on first configuration use.
+  Use `--set-key-stdin` for provider keys and `--set-management-key` for xAI.
+  File storage remains available. Private test builds require opt-in.
+  SSE bearer storage and the maintainer persona build key have separate
+  migration steps.
+- The Windows release build now checks Credential Manager with generated
+  credentials and restores a synthetic backup with the 2.0.0 CLI before
+  upload. Recovery tests cover rejected requests and interrupted sessions.
+- Tool approvals display the action, workspace and file fingerprints.
+  Persistent rules require confirmation. File tools reject hard links,
+  uploads stay in the workspace and checkpoint backups are capped at 16 MiB.
+- Bounded streamed tool arguments and tightened hook expansion, workspace
+  selection, subagent permissions and shell credential handling.
+  Shell tools, custom commands and verification share the
+  [sandbox policy](docs/SANDBOX.md). Required isolation fails closed.
+  Shell sandboxing remains opt-in. Windows has no OS sandbox backend.
+- Updated Go to 1.26.12, x/net to 0.64.0 and OpenTelemetry to 1.47.0.
+  Refreshed SQLite, tree-sitter and PHP parsing, Bubbles, ANSI, go-ethereum,
+  provider clients and pinned CI and release actions.
+
+#### Chat and shell
+
+- Adopted Corrupted Theme 0.4.0 while retaining reply animations. Filter
+  `/menu`, pin a session with `/split`, inspect `/links` and manage the queue
+  with F9. F2, F3 and F4 open checks, tracked diffs and caller impact.
+  Wide terminals can show the inspector beside chat.
+- Capture multiline pastes with F6 and review with Ctrl+R. Attach PNG or
+  JPEG screenshots by clipboard, path or file picker. F7 previews staged
+  copies. Esc or F8 in the composer removes one and preserves the draft.
+  Fixed held Fugu images, cancellation in empty pickers and accidental quits.
+  Windows reads PNG and bitmap images directly from the clipboard without
+  launching PowerShell. If the image takes longer than 20 seconds, chat
+  keeps the draft and offers a retry or a file attachment.
+- If a profile fails to load, chat keeps the active endpoint, holds the
+  routed prompt and pauses remaining queued work. Switching endpoints
+  no longer logs API key fragments.
+- `/budget` changes the next request or session limit. `/continue` resumes
+  work after a cap. Chat defaults to 25 model turns.
+- Added shell discovery and session selection. Windows checks PowerShell 7,
+  Windows PowerShell and Bash in the background, caches validated probes for
+  five minutes and allows 20 seconds by default per probe. Fixed PowerShell
+  error output and Bash and zsh pipeline failures, including short reads.
+- Added offline `celeste tui selfcheck --json` and
+  [Windows smoke automation](docs/WINDOWS-2.1-TEST.md). Reduced repeated
+  layout calculations and state copying while typing.
+
+#### Code and automation
+
+- [Automatic indexing](docs/CODEGRAPH.md#automatic-indexing) skips homes
+  and roots and defers costly scans. Ctrl+G accepts the offer. Esc defers it.
+  If the project directory is replaced while indexing is deferred, Celeste
+  asks you to restart before opening the index, including on Windows.
+  Workspace status includes source changes. Index updates commit per file.
+  Improved search ranking, caller traversal, Python method resolution,
+  graph navigation and spill cleanup.
+- [Managed JSONL reviews](docs/MANAGED-RUNS.md) expose status, evidence and
+  budget resume. Checked single-file macOS edits support bounded repairs,
+  reconciliation, reverification and assembly checks. Review workers
+  respect dependencies. Inspect their results with `/agents check`.
+- [Optional diagnostics](docs/DIAGNOSTICS.md) report Go and TypeScript
+  issues after edits without invalidating a successful write. Retained
+  `patch_file` after the [hashline evaluation](docs/EDIT-EVALUATION.md).
+- [ACP](docs/ACP.md) starts MCP servers on demand, drops obsolete permissions
+  and waits for cancelled connections. Fixed `/mcp` toggles and preserved
+  other clients’ shared settings.
+
+#### Models and context
+
+- `/limits` and `config --limits` report model capabilities and their sources.
+  Refresh with `/limits refresh`. Model changes stay in the active profile.
+  Failed changes preserve the previous session state.
+- Unified token estimates and thresholds. Added opt-in Anthropic and OpenAI
+  Responses compaction with scoped replay. Fixed lost replies after repeated
+  compaction and handoff. Session merges keep parallel tool results beside
+  their calls. Interrupted turns cannot borrow results from a reused call ID.
+  Disabling native Anthropic compaction now drops signed replay on resume.
+  Invalid signatures retry once without those blocks.
+- If the provider rejects a long conversation and no tool result can be
+  pruned, chat can summarize older messages and retry once. The latest
+  request stays in the conversation even if the provider rejects it again.
+- [Project memory](docs/MEMORY.md) follows worktrees and imports legacy notes.
+  `recall_memory` searches note contents. [Agent Skills](docs/COMMANDS.md)
+  load bodies on demand. Custom JSON commands move to `~/.celeste/commands/`.
+  Legacy `~/.celeste/skills/*.json` files still load with a notice.
+- Refreshed the sealed persona from the December 9 profiles. Chat selects
+  spine at 16,384 tokens and full at 32,768. [Local lore](docs/LORE.md)
+  is optional. Search now favors passages where matching terms occur close
+  together and includes supporting text after a short section opener.
+
 ## [2.0.0](https://github.com/whykusanagi/celeste-cli/compare/v1.16.0...v2.0.0) (2026-10-09)
 
 ### Breaking Changes

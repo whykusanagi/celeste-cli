@@ -57,18 +57,25 @@ off level is the same in official and source builds.
 The persona is always on in chat and agent runs: 2.0 removed `skip_persona_prompt` (see
 [MIGRATING-2.0.md](../MIGRATING-2.0.md)).
 
+Celeste 2.1 uses the December 9 merged core persona, revision
+`52d9933`, and the CLI target of container `27d88d0`. Its estimated profile
+sizes are 4,371 tokens for full, 2,671 for spine, 1,152 for lite and 95
+for the off profile. At a 16,384-token window chat selects spine. At
+32,768 tokens it selects full. These sizes exclude tools and dynamic context.
+The update leaves provider selection, slider preferences and local lore intact.
+
 **Small windows.** A profile may take at most a quarter of the model's context window. When it
 would take more, celeste steps down one level at a time (`full` → `spine` → `lite`). `lite` stays
 while it fits in half the window; below that only the off level's identity, honesty rule and
 voice boundary are kept, never nothing. The chat, `celeste agent` and `celeste message` say once
-which profile they use; MCP responses only log it. A local model with no `context_limit` is
-assumed to have 8,192 tokens, so chat runs on `lite` there. Set `context_limit` in your config to
-the server's real window to get `full`.
+which profile they use; MCP responses only log it. Celeste uses a configured `context_limit` or a window
+reported by a supported local server. The fallback is 8,192 tokens.
+Check `/limits` before overriding the window.
 
-Stepping down sizes the persona, not the whole request. The tool definitions need room too
-(several thousand tokens in the chat), so on a very small window, the 8,192-token default
-included, a request can still exceed the window and compaction starts. A fuller fix is planned
-for 2.1 ([#310](https://github.com/whykusanagi/celeste-cli/issues/310)); until then, set `context_limit` to the server's real window.
+On smaller windows Celeste fits a core set of tools and short descriptions.
+`find_tools` can bring more tools into context. Tool results and conversation
+history still compete for space. See [model limits](LLM_PROVIDERS.md) and
+[optional local lore](LORE.md).
 
 Every profile ends with the **voice boundary**: her voice applies only to prose addressed to you.
 Code, comments, commit messages, file contents and tool arguments are plain and professional.
@@ -97,6 +104,9 @@ no longer read.
 
 ## For the maintainer
 
+- `make persona-keychain` optionally moves the local build key into the OS
+  credential store. See [backup and recovery](MIGRATING-2.1.md#optional-build-key-migration)
+  first. Both the original file and a verified reference work for keyed builds.
 - `make sync-persona` rebuilds the persona at the commits pinned in
   `cmd/celeste/prompts/persona/SOURCE.json` (in a temporary directory outside the repository) and
   writes only the ciphertext and `SOURCE.json`. Move a pin with `PERSONA_CORE_COMMIT=<sha>`. It

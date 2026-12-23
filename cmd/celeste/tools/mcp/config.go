@@ -143,21 +143,39 @@ func SetServerEnabled(path, name string, enabled bool) error {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		path = resolved
 	}
-	cfg, err := LoadConfig(path)
+	raw, err := readConfigFile(path)
 	if err != nil {
 		return err
 	}
-	sc, ok := cfg.Servers[name]
-	if !ok {
+	// Validate known fields but round-trip editor-specific options and
+	// unrelated servers without applying Celeste's defaults to them.
+	var cfg MCPConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return err
+	}
+	var root, servers, entry map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(root["mcpServers"], &servers); err != nil {
+		return fmt.Errorf("invalid mcpServers in %s: %w", path, err)
+	}
+	if err := json.Unmarshal(servers[name], &entry); err != nil || entry == nil {
 		return fmt.Errorf("server %q not found in %s", name, path)
 	}
-	sc.Enabled = enabled
-	sc.Origin = "" // never serialize
-	cfg.Servers[name] = sc
-
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	entry["enabled"], _ = json.Marshal(enabled)
+	if servers[name], err = json.Marshal(entry); err != nil {
+		return err
+	}
+	if root["mcpServers"], err = json.Marshal(servers); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal MCP config: %w", err)
+	}
+	if len(data) > maxConfigBytes {
+		return fmt.Errorf("updated MCP config exceeds %d bytes", maxConfigBytes)
 	}
 	if testHookConfigLoaded != nil {
 		testHookConfigLoaded()

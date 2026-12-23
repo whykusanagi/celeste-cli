@@ -51,7 +51,7 @@ func HandleCollectionsCommand(cmd *Command, cfg *config.Config) *CommandResult {
 	default:
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Unknown collections subcommand: %s\n\n%s", subcommand, getCollectionsHelp()),
+			Message:      fmt.Sprintf("Unknown collections subcommand: %s\n\n%s", subcommand, getCollectionsHelp()),
 			ShouldRender: true,
 		}
 	}
@@ -88,7 +88,7 @@ func getManagementAPIKey(cfg *config.Config) (string, error) {
 		key = os.Getenv("XAI_MANAGEMENT_API_KEY")
 	}
 	if key == "" {
-		return "", fmt.Errorf("xAI Management API key not configured.\nSet it with: celeste config --set-management-key <key>\nOr: export XAI_MANAGEMENT_API_KEY=<key>")
+		return "", fmt.Errorf("xAI Management API key not configured.\nSet it with: celeste config --set-management-key (then paste the key)\nOr: export XAI_MANAGEMENT_API_KEY=<key>")
 	}
 	return key, nil
 }
@@ -107,7 +107,7 @@ func handleCollectionsCreate(args []string, cfg *config.Config) *CommandResult {
 	if len(args) < 1 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ Usage: celeste collections create <name> [--description \"desc\"]",
+			Message:      "Usage: celeste collections create <name> [--description \"desc\"]",
 			ShouldRender: true,
 		}
 	}
@@ -130,7 +130,7 @@ func handleCollectionsCreate(args []string, cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ %v", err),
+			Message:      fmt.Sprintf("Error: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -140,12 +140,12 @@ func handleCollectionsCreate(args []string, cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to create collection: %v", err),
+			Message:      fmt.Sprintf("Failed to create collection: %v", err),
 			ShouldRender: true,
 		}
 	}
 
-	msg := fmt.Sprintf(`✅ Collection created successfully!
+	msg := fmt.Sprintf(`Collection created successfully!
 
    Collection ID: %s
    Name: %s`, collectionID, name)
@@ -173,7 +173,7 @@ func handleCollectionsList(cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ %v", err),
+			Message:      fmt.Sprintf("Error: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -183,7 +183,7 @@ func handleCollectionsList(cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to list collections: %v", err),
+			Message:      fmt.Sprintf("Failed to list collections: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -239,7 +239,7 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 	if len(args) < 2 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ Usage: celeste collections upload <collection-id> <files...> [--recursive]",
+			Message:      "Usage: celeste collections upload <collection-id> <files...> [--recursive]",
 			ShouldRender: true,
 		}
 	}
@@ -260,7 +260,7 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 	if len(paths) == 0 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ No files specified",
+			Message:      "No files specified",
 			ShouldRender: true,
 		}
 	}
@@ -270,7 +270,7 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ %v", err),
+			Message:      fmt.Sprintf("Error: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -280,13 +280,13 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 	for _, path := range paths {
 		info, err := os.Stat(path)
 		if err != nil {
-			fmt.Printf("⚠️  Skipping %s: %v\n", path, err)
+			fmt.Printf("Warning: Skipping %s: %v\n", path, err)
 			continue
 		}
 
 		if info.IsDir() {
 			if !recursive {
-				fmt.Printf("⚠️  Skipping directory %s (use --recursive to upload directories)\n", path)
+				fmt.Printf("Warning: Skipping directory %s (use --recursive to upload directories)\n", path)
 				continue
 			}
 
@@ -301,7 +301,7 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 				return nil
 			})
 			if err != nil {
-				fmt.Printf("⚠️  Error walking directory %s: %v\n", path, err)
+				fmt.Printf("Warning: Error walking directory %s: %v\n", path, err)
 			}
 		} else {
 			filesToUpload = append(filesToUpload, path)
@@ -311,7 +311,7 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 	if len(filesToUpload) == 0 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ No files to upload",
+			Message:      "No files to upload",
 			ShouldRender: true,
 		}
 	}
@@ -325,7 +325,7 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 	for i, path := range filesToUpload {
 		// Validate
 		if err := collections.ValidateDocument(path); err != nil {
-			msg += fmt.Sprintf("[%d/%d] ⚠️  Skipped %s: %v\n", i+1, len(filesToUpload), filepath.Base(path), err)
+			msg += fmt.Sprintf("[%d/%d] Warning: Skipped %s: %v\n", i+1, len(filesToUpload), filepath.Base(path), err)
 			skipped++
 			continue
 		}
@@ -333,7 +333,7 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 		// Read file
 		data, err := os.ReadFile(path)
 		if err != nil {
-			msg += fmt.Sprintf("[%d/%d] ⚠️  Failed to read %s: %v\n", i+1, len(filesToUpload), filepath.Base(path), err)
+			msg += fmt.Sprintf("[%d/%d] Warning: Failed to read %s: %v\n", i+1, len(filesToUpload), filepath.Base(path), err)
 			skipped++
 			continue
 		}
@@ -354,17 +354,17 @@ func handleCollectionsUpload(args []string, cfg *config.Config) *CommandResult {
 		name := filepath.Base(path)
 		_, err = client.UploadDocument(collectionID, name, data, contentType)
 		if err != nil {
-			msg += fmt.Sprintf("[%d/%d] ❌ Failed %s: %v\n", i+1, len(filesToUpload), name, err)
+			msg += fmt.Sprintf("[%d/%d] Failed %s: %v\n", i+1, len(filesToUpload), name, err)
 			skipped++
 			continue
 		}
 
-		msg += fmt.Sprintf("[%d/%d] ✅ Uploaded %s (%d bytes)\n", i+1, len(filesToUpload), name, len(data))
+		msg += fmt.Sprintf("[%d/%d] Uploaded %s (%d bytes)\n", i+1, len(filesToUpload), name, len(data))
 		uploaded++
 	}
 
 	// Summary
-	msg += fmt.Sprintf("\n📊 Upload complete: %d uploaded, %d skipped\n", uploaded, skipped)
+	msg += fmt.Sprintf("\nUpload complete: %d uploaded, %d skipped\n", uploaded, skipped)
 
 	if uploaded > 0 {
 		msg += "\nNext step: Enable collection for chat\n"
@@ -382,7 +382,7 @@ func handleCollectionsDelete(args []string, cfg *config.Config) *CommandResult {
 	if len(args) < 1 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ Usage: celeste collections delete <collection-id> [--force]",
+			Message:      "Usage: celeste collections delete <collection-id> [--force]",
 			ShouldRender: true,
 		}
 	}
@@ -400,7 +400,7 @@ func handleCollectionsDelete(args []string, cfg *config.Config) *CommandResult {
 
 	// Confirm unless --force
 	if !force {
-		fmt.Printf("⚠️  This will permanently delete collection %s and all its documents.\n", collectionID)
+		fmt.Printf("Warning: This will permanently delete collection %s and all its documents.\n", collectionID)
 		fmt.Print("Continue? (y/N): ")
 
 		var response string
@@ -419,7 +419,7 @@ func handleCollectionsDelete(args []string, cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ %v", err),
+			Message:      fmt.Sprintf("Error: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -428,7 +428,7 @@ func handleCollectionsDelete(args []string, cfg *config.Config) *CommandResult {
 	if err := client.DeleteCollection(collectionID); err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to delete collection: %v", err),
+			Message:      fmt.Sprintf("Failed to delete collection: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -444,7 +444,7 @@ func handleCollectionsDelete(args []string, cfg *config.Config) *CommandResult {
 
 	return &CommandResult{
 		Success:      true,
-		Message:      "✅ Collection deleted successfully.",
+		Message:      "Collection deleted successfully.",
 		ShouldRender: true,
 	}
 }
@@ -453,7 +453,7 @@ func handleCollectionsEnable(args []string, cfg *config.Config) *CommandResult {
 	if len(args) < 1 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ Usage: celeste collections enable <collection-id>",
+			Message:      "Usage: celeste collections enable <collection-id>",
 			ShouldRender: true,
 		}
 	}
@@ -467,7 +467,7 @@ func handleCollectionsEnable(args []string, cfg *config.Config) *CommandResult {
 	if err := manager.EnableCollection(collectionID); err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to enable collection: %v", err),
+			Message:      fmt.Sprintf("Failed to enable collection: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -476,12 +476,12 @@ func handleCollectionsEnable(args []string, cfg *config.Config) *CommandResult {
 	if err := config.SaveCollections(cfg); err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to save config: %v", err),
+			Message:      fmt.Sprintf("Failed to save config: %v", err),
 			ShouldRender: true,
 		}
 	}
 
-	msg := fmt.Sprintf("✅ Collection enabled: %s\n\n", collectionID)
+	msg := fmt.Sprintf("Collection enabled: %s\n\n", collectionID)
 	msg += fmt.Sprintf("Active collections: %d\n", len(cfg.Collections.ActiveCollections))
 	for _, id := range cfg.Collections.ActiveCollections {
 		msg += fmt.Sprintf("  - %s\n", id)
@@ -499,7 +499,7 @@ func handleCollectionsDisable(args []string, cfg *config.Config) *CommandResult 
 	if len(args) < 1 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ Usage: celeste collections disable <collection-id>",
+			Message:      "Usage: celeste collections disable <collection-id>",
 			ShouldRender: true,
 		}
 	}
@@ -513,7 +513,7 @@ func handleCollectionsDisable(args []string, cfg *config.Config) *CommandResult 
 	if err := manager.DisableCollection(collectionID); err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to disable collection: %v", err),
+			Message:      fmt.Sprintf("Failed to disable collection: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -522,12 +522,12 @@ func handleCollectionsDisable(args []string, cfg *config.Config) *CommandResult 
 	if err := config.SaveCollections(cfg); err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to save config: %v", err),
+			Message:      fmt.Sprintf("Failed to save config: %v", err),
 			ShouldRender: true,
 		}
 	}
 
-	msg := fmt.Sprintf("✅ Collection disabled: %s\n", collectionID)
+	msg := fmt.Sprintf("Collection disabled: %s\n", collectionID)
 
 	if len(cfg.Collections.ActiveCollections) > 0 {
 		msg += fmt.Sprintf("\nRemaining active collections: %d\n", len(cfg.Collections.ActiveCollections))
@@ -549,7 +549,7 @@ func handleCollectionsShow(args []string, cfg *config.Config) *CommandResult {
 	if len(args) < 1 {
 		return &CommandResult{
 			Success:      false,
-			Message:      "❌ Usage: celeste collections show <collection-id>",
+			Message:      "Usage: celeste collections show <collection-id>",
 			ShouldRender: true,
 		}
 	}
@@ -561,7 +561,7 @@ func handleCollectionsShow(args []string, cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ %v", err),
+			Message:      fmt.Sprintf("Error: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -571,7 +571,7 @@ func handleCollectionsShow(args []string, cfg *config.Config) *CommandResult {
 	if err != nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to fetch collections: %v", err),
+			Message:      fmt.Sprintf("Failed to fetch collections: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -588,7 +588,7 @@ func handleCollectionsShow(args []string, cfg *config.Config) *CommandResult {
 	if col == nil {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Collection not found: %s", collectionID),
+			Message:      fmt.Sprintf("Collection not found: %s", collectionID),
 			ShouldRender: true,
 		}
 	}

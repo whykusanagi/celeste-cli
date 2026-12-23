@@ -2,13 +2,14 @@ package tui
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/memories"
 )
 
@@ -23,12 +24,19 @@ type MemoryManagerModel struct {
 	confirmed int // index pending delete confirmation (-1 = none)
 	expanded  int // index of fully expanded memory (-1 = none)
 	message   string
+	purge     map[*memories.Memory]bool // exact entries shown in the purge count
+	pickAt    time.Time
+	offset    int // expanded content, in terminal rows
 }
 
 // NewMemoryManagerModel creates a memory manager for the current project.
 func NewMemoryManagerModel(workspace string) MemoryManagerModel {
 	store := memories.NewStore(workspace)
-	mems, _ := store.List()
+	mems, err := store.List()
+	var message string
+	if err != nil {
+		message = "Cannot load memories · " + termsafe.Line(err.Error())
+	}
 
 	// Sort: stale first, then by type, then by name
 	sort.Slice(mems, func(i, j int) bool {
@@ -45,6 +53,7 @@ func NewMemoryManagerModel(workspace string) MemoryManagerModel {
 
 	return MemoryManagerModel{
 		store:     store,
+		message:   message,
 		memories:  mems,
 		confirmed: -1,
 		expanded:  -1,
@@ -55,318 +64,200 @@ func (m MemoryManagerModel) Init() tea.Cmd {
 	return nil
 }
 
+func (m MemoryManagerModel) confirming() bool {
+	return m.confirmed >= 0 || len(m.purge) > 0
+}
+
+func (m *MemoryManagerModel) cancelConfirmation() {
+	m.confirmed = -1
+	m.purge = nil
+	m.message = ""
+}
+
+// Keep the selection on screen after resize, deletion and partial purge.
+func (m *MemoryManagerModel) clamp() {
+	last := len(m.memories) - 1
+	m.cursor = max(0, min(m.cursor, last))
+	visible := m.maxVisible()
+	m.scroll = max(0, m.cursor-visible+1, min(m.scroll, m.cursor, last-visible+1))
+}
+
+func (m *MemoryManagerModel) remove() {
+	kept := make([]*memories.Memory, 0, len(m.memories))
+	removed, failed := 0, 0
+	for i, mem := range m.memories {
+		if i == m.confirmed || m.purge[mem] {
+			if err := m.store.Delete(mem.Name); err == nil {
+				removed++
+				continue
+			}
+			failed++
+		}
+		kept = append(kept, mem)
+	}
+	m.memories = kept
+	m.cancelConfirmation()
+	m.expanded, m.offset = -1, 0
+	m.clamp()
+	m.message = fmt.Sprintf("Deleted %d", removed)
+	if failed > 0 {
+		m.message += fmt.Sprintf(" · Could not delete %d", failed)
+	}
+}
+
 func (m MemoryManagerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		m.clamp()
 	case tea.KeyMsg:
-		switch msg.String() {
-		case "q", "Q", "esc":
-			if m.confirmed >= 0 {
-				m.confirmed = -1 // cancel delete
-				m.message = ""
+		m.clamp()
+		key := keyName(msg)
+		if m.confirming() {
+			deleteOne := (key == "d" || key == "D") && m.confirmed == m.cursor && m.cursor < len(m.memories)
+			purge := (key == "p" || key == "P") && len(m.purge) > 0
+			if (deleteOne || purge) && !inBurst(m.pickAt) && pickerCanConfirm(m.width, m.height) {
+				m.remove()
 				return m, nil
 			}
-			return m, nil // parent handles exit
-
-		case "up", "k":
-			m.confirmed = -1
-			m.message = ""
-			if m.cursor > 0 {
-				m.cursor--
-				if m.cursor < m.scroll {
-					m.scroll = m.cursor
-				}
-			}
-
-		case "down", "j":
-			m.confirmed = -1
-			m.message = ""
-			if m.cursor < len(m.memories)-1 {
-				m.cursor++
-				maxVis := m.maxVisible()
-				if m.cursor >= m.scroll+maxVis {
-					m.scroll++
-				}
-			}
-
-		case "enter", " ":
-			if len(m.memories) > 0 {
-				if m.expanded == m.cursor {
-					m.expanded = -1
-				} else {
-					m.expanded = m.cursor
-				}
-				m.confirmed = -1
-			}
-
-		case "d", "D":
-			if len(m.memories) == 0 {
+			m.cancelConfirmation()
+			if key != "up" && key != "down" && key != "j" && key != "k" {
 				return m, nil
-			}
-			if m.confirmed == m.cursor {
-				// Second press = confirmed delete
-				mem := m.memories[m.cursor]
-				_ = m.store.Delete(mem.Name)
-				// Remove from index
-				indexPath := filepath.Join(m.store.BaseDir(), "MEMORY.md")
-				if idx, err := memories.LoadIndex(indexPath); err == nil {
-					_ = idx.Remove(mem.Name)
-					_ = idx.Save()
-				}
-				// Remove from list
-				m.memories = append(m.memories[:m.cursor], m.memories[m.cursor+1:]...)
-				if m.cursor >= len(m.memories) && m.cursor > 0 {
-					m.cursor--
-				}
-				m.confirmed = -1
-				m.message = fmt.Sprintf("Deleted: %s", mem.Name)
-			} else {
-				m.confirmed = m.cursor
-				m.message = "Press D again to confirm delete"
-			}
-
-		case "p":
-			// Purge all stale memories (> 30 days)
-			m.confirmed = -1
-			purged := 0
-			var kept []*memories.Memory
-			for _, mem := range m.memories {
-				days, _ := memories.CheckStaleness(mem)
-				if days > 30 {
-					_ = m.store.Delete(mem.Name)
-					indexPath := filepath.Join(m.store.BaseDir(), "MEMORY.md")
-					if idx, err := memories.LoadIndex(indexPath); err == nil {
-						_ = idx.Remove(mem.Name)
-						_ = idx.Save()
-					}
-					purged++
-				} else {
-					kept = append(kept, mem)
-				}
-			}
-			m.memories = kept
-			if purged > 0 {
-				m.message = fmt.Sprintf("Purged %d stale memories (>30 days)", purged)
-			} else {
-				m.message = "No stale memories to purge"
 			}
 		}
-
-	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
+		if len(m.memories) == 0 {
+			return m, nil
+		}
+		m.message = ""
+		switch key {
+		case "up", "k", "down", "j":
+			if key == "up" || key == "k" {
+				m.cursor--
+			} else {
+				m.cursor++
+			}
+			m.expanded, m.offset = -1, 0
+			m.clamp()
+		case "enter", " ":
+			m.offset = 0
+			if m.expanded == m.cursor {
+				m.expanded = -1
+			} else {
+				m.expanded = m.cursor
+			}
+		case "pgup", "pgdown":
+			if m.expanded == m.cursor {
+				lines, rows := m.content()
+				if key == "pgup" {
+					m.offset -= rows
+				} else {
+					m.offset += rows
+				}
+				m.offset = max(0, min(m.offset, len(lines)-rows))
+			}
+		case "d", "D", "p", "P":
+			if !pickerCanConfirm(m.width, m.height) {
+				m.message = "Enlarge terminal to delete."
+				break
+			}
+			m.pickAt = keyClock()
+			if key == "d" || key == "D" {
+				m.confirmed = m.cursor
+			} else {
+				m.purge = make(map[*memories.Memory]bool)
+				for _, mem := range m.memories {
+					if days, _ := memories.CheckStaleness(mem); days > 30 {
+						m.purge[mem] = true
+					}
+				}
+				if len(m.purge) == 0 {
+					m.message = "No memories older than 30 days."
+				}
+			}
+		}
 	}
-
 	return m, nil
 }
 
 func (m MemoryManagerModel) maxVisible() int {
-	v := m.height - 10
-	if v < 5 {
-		v = 15
+	_, h := pickerSize(m.width, m.height)
+	// Heading, selected item's details, decision slot and footer.
+	return max(1, h-9)
+}
+
+func (m MemoryManagerModel) content() ([]string, int) {
+	w, h := pickerSize(m.width, m.height)
+	text := strings.ReplaceAll(termsafe.Text(m.memories[m.cursor].Content), "\t", "    ")
+	return strings.Split(ansi.Wrap(text, max(1, w-4), ""), "\n"), max(1, h-9)
+}
+
+func memoryDetail(mem *memories.Memory, w int) string {
+	kind := map[string]string{"project": "Project", "feedback": "Feedback", "reference": "Reference", "user": "User"}[mem.Type]
+	if kind == "" {
+		kind = "Memory"
 	}
-	return v
+	age := ""
+	if days, warning := memories.CheckStaleness(mem); days > 0 {
+		age = fmt.Sprintf(" · %dd", days)
+		if warning != "" {
+			age += " stale"
+		}
+	}
+	label := lipgloss.NewStyle().Foreground(ColorPurpleNeon).Render(kind + age)
+	return fitWidth("  "+label+"   "+panelMuted.Render(termsafe.Line(collapseSpace(mem.Description))), w)
 }
 
 func (m MemoryManagerModel) View() string {
-	var sb strings.Builder
-	width := m.width
-	if width < 40 {
-		width = 80
+	w, h := pickerSize(m.width, m.height)
+	m.clamp()
+	lines := []string{}
+	detail := ""
+	keys := "Esc back|↑↓ move|Enter view|D delete|P purge"
+	if w < 55 {
+		keys = "Esc back|Enter view|D delete|P purge"
 	}
-
-	// Header
-	sb.WriteString(memHeaderStyle.Render(
-		fmt.Sprintf(" 🧠 MEMORIES (%d)", len(m.memories))))
-	sb.WriteString("\n")
-
-	// Stats line
-	totalSize := 0
-	typeCount := make(map[string]int)
-	staleCount := 0
-	for _, mem := range m.memories {
-		totalSize += len(mem.Content)
-		typeCount[mem.Type]++
-		days, _ := memories.CheckStaleness(mem)
-		if days > 7 {
-			staleCount++
-		}
-	}
-
-	stats := fmt.Sprintf(" project:%d  user:%d  feedback:%d  reference:%d",
-		typeCount["project"], typeCount["user"], typeCount["feedback"], typeCount["reference"])
-	if staleCount > 0 {
-		stats += fmt.Sprintf("  ⚠ %d stale", staleCount)
-	}
-	sb.WriteString(memStatsStyle.Render(stats))
-	sb.WriteString("\n\n")
-
-	if len(m.memories) == 0 {
-		// One Render per line: a newline inside Render pads the next line
-		// to the first one's width, and each line then starts further right.
-		for _, ln := range []string{
-			"  No memories saved for this project.",
-			"  Celeste will save memories automatically during conversation.",
-			"  Or use: celeste remember \"<text>\"",
-		} {
-			sb.WriteString(memMutedStyle.Render(ln) + "\n")
-		}
-	}
-
-	// Memory list
-	maxVis := m.maxVisible()
-	endIdx := m.scroll + maxVis
-	if endIdx > len(m.memories) {
-		endIdx = len(m.memories)
-	}
-
-	for i := m.scroll; i < endIdx; i++ {
-		mem := m.memories[i]
-		isCursor := i == m.cursor
-		days, warning := memories.CheckStaleness(mem)
-
-		// Type badge
-		badge := memTypeBadge(mem.Type)
-
-		// Age indicator
-		age := ""
-		if days > 0 {
-			age = fmt.Sprintf(" %dd", days)
-		}
-
-		// Staleness marker
-		staleMarker := ""
-		if warning != "" {
-			staleMarker = " ⚠"
-		}
-
-		line := fmt.Sprintf(" %s %-30s  %s%s%s",
-			badge, fitRow(mem.Name, 30), fitRow(mem.Description, 40), age, staleMarker)
-
-		if isCursor {
-			if m.confirmed == i {
-				sb.WriteString(memDeleteStyle.Render(line))
-			} else {
-				sb.WriteString(memCursorStyle.Width(width - 2).Render(line))
+	switch {
+	case len(m.memories) == 0:
+		keys = "Esc back"
+		if m.message == "" {
+			lines = []string{"  No memories saved for this project."}
+			if w >= 62 {
+				lines = append(lines, "  Celeste will save memories automatically during conversation.")
 			}
-		} else if warning != "" {
-			sb.WriteString(memStaleStyle.Render(line))
-		} else {
-			sb.WriteString(memItemStyle.Render(line))
+			lines = append(lines, `  Or use: celeste remember "<text>"`)
 		}
-		sb.WriteString("\n")
-
-		// Show content: full if expanded, one-line preview if just cursor
-		if i == m.expanded && mem.Content != "" {
-			// Full content view
-			sb.WriteString(memPreviewStyle.Render("    ┌─────────────────────────────────────"))
-			sb.WriteString("\n")
-			for _, line := range strings.Split(mem.Content, "\n") {
-				sb.WriteString(memPreviewStyle.Render("    │ " + line))
-				sb.WriteString("\n")
-			}
-			sb.WriteString(memPreviewStyle.Render("    └─────────────────────────────────────"))
-			sb.WriteString("\n")
-		} else if isCursor && mem.Content != "" && m.expanded != m.cursor {
-			preview := mem.Content
-			if len(preview) > 100 {
-				preview = preview[:97] + "..."
-			}
-			// Single line, replace newlines
-			preview = strings.ReplaceAll(preview, "\n", " ")
-			sb.WriteString(memPreviewStyle.Render("    " + preview))
-			sb.WriteString("\n")
-		}
-	}
-
-	// Message line
-	if m.message != "" {
-		sb.WriteString("\n")
-		sb.WriteString(memMessageStyle.Render("  " + m.message))
-	}
-
-	// Footer
-	sb.WriteString("\n\n")
-	footer := " [↑/↓] Navigate  [Enter] View  [D] Delete  [P] Purge stale (>30d)  [Q/Esc] Back"
-	sb.WriteString(memFooterStyle.Render(footer))
-
-	// No row may run past the terminal: it would wrap and push the list.
-	if m.width <= 0 {
-		return sb.String()
-	}
-	lines := strings.Split(sb.String(), "\n")
-	for i, ln := range lines {
-		lines[i] = fitWidth(ln, m.width)
-	}
-	return strings.Join(lines, "\n")
-}
-
-func memTypeBadge(t string) string {
-	switch t {
-	case "project":
-		return memBadgeProjectStyle.Render("PRJ")
-	case "user":
-		return memBadgeUserStyle.Render("USR")
-	case "feedback":
-		return memBadgeFeedbackStyle.Render("FBK")
-	case "reference":
-		return memBadgeRefStyle.Render("REF")
 	default:
-		return memMutedStyle.Render("???")
+		detail = fmt.Sprintf("%d / %d", m.cursor+1, len(m.memories))
+		mem := m.memories[m.cursor]
+		if m.expanded == m.cursor || m.confirmed == m.cursor {
+			lines = append(lines, panelFocus(mem.Name, w), "", memoryDetail(mem, w), "")
+			content, rows := m.content()
+			start := max(0, min(m.offset, len(content)-rows))
+			for _, line := range content[start:min(len(content), start+rows)] {
+				lines = append(lines, "  "+panelLabel.Render(line))
+			}
+			keys = "Esc back|Enter list|PgUp/Dn read|D delete"
+		} else {
+			end := min(m.scroll+m.maxVisible(), len(m.memories))
+			for i := m.scroll; i < end; i++ {
+				item := m.memories[i]
+				if i == m.cursor {
+					lines = append(lines, panelFocus(item.Name, w))
+					continue
+				}
+				name := fitRow(termsafe.Line(item.Name), max(1, w/2))
+				desc := fitRow(termsafe.Line(collapseSpace(item.Description)), w-lipgloss.Width(name)-7)
+				lines = append(lines, "   "+panelLabel.Render(name)+"  "+panelMuted.Render(desc))
+			}
+			lines = append(lines, "", memoryDetail(mem, w), "", "  "+panelLabel.Render(fitRow(termsafe.Text(mem.Content), w-4)))
+		}
+		if m.confirmed == m.cursor {
+			m.message = "Delete " + fitWidth(termsafe.Line(mem.Name), w-12) + "?"
+			keys = "Esc cancel|D confirm deletion"
+		} else if len(m.purge) > 0 {
+			m.message = fmt.Sprintf("Purge %d older than 30 days?", len(m.purge))
+			keys = "Esc cancel|P confirm purge"
+		}
 	}
-}
-
-// Corrupted-theme memory manager styles
-var (
-	memHeaderStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color("#ff4da6")).
-			Background(lipgloss.Color("#1a1a2e"))
-
-	memStatsStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#8b5cf6"))
-
-	memItemStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#b8afc8"))
-
-	memCursorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#ff4da6")).
-			Bold(true).
-			Background(lipgloss.Color("#1a1a2e"))
-
-	memDeleteStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#ef4444")).
-			Bold(true).
-			Strikethrough(true)
-
-	memStaleStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#7a7085"))
-
-	memPreviewStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#5a4575")).
-			Italic(true)
-
-	memMutedStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#7a7085"))
-
-	memMessageStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#eab308")).
-			Bold(true)
-
-	memFooterStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#5a4575"))
-
-	memBadgeProjectStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#8b5cf6")).Bold(true)
-	memBadgeUserStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#00d4ff")).Bold(true)
-	memBadgeFeedbackStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#22c55e")).Bold(true)
-	memBadgeRefStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#eab308")).Bold(true)
-)
-
-// memoryManagerExitMsg signals the manager should close (used for checking os import)
-func init() {
-	// Ensure os import is used (for filepath operations in Update)
-	_ = os.PathSeparator
+	return pickerView("Memories", detail, lines, m.message, keys, w, h)
 }

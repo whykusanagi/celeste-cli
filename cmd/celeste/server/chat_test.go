@@ -139,7 +139,9 @@ func TestMCPChatToolErrorsUseTheLoopEnvelope(t *testing.T) {
 func TestMCPChatSetupCoverage(t *testing.T) {
 	fp := fakeprovider.NewOpenAI(t, fakeprovider.Turn{Text: "ok"})
 	cfg, ws := contractCfg(t, fp)
-	writeFile(t, filepath.Join(testHome(t), ".celeste", "skills", "hello.json"),
+	// Inspect all registrations. Small windows intentionally defer some tools.
+	cfg.CelesteConfig.ContextLimit = 65536
+	writeFile(t, filepath.Join(testHome(t), ".celeste", "commands", "hello.json"),
 		`{"name":"hello_skill","description":"x","parameters":{"type":"object"},"command":"echo hi"}`)
 	store := memories.NewStore(ws)
 	idx, _ := memories.LoadIndex(filepath.Join(store.BaseDir(), "MEMORY.md"))
@@ -161,6 +163,22 @@ func TestMCPChatSetupCoverage(t *testing.T) {
 	} {
 		if !ok {
 			t.Errorf("%s not wired", row)
+		}
+	}
+}
+
+func TestMCPChatLegacyCommandsWarnOnce(t *testing.T) {
+	fp := fakeprovider.NewOpenAI(t, fakeprovider.Turn{Text: "one"}, fakeprovider.Turn{Text: "two"})
+	cfg, ws := contractCfg(t, fp)
+	// Inspect all registrations. Small windows intentionally defer some tools.
+	cfg.CelesteConfig.ContextLimit = 65536
+	writeFile(t, filepath.Join(testHome(t), ".celeste", "skills", "hello.json"),
+		`{"name":"hello_skill","description":"x","parameters":{"type":"object"},"command":"echo hi"}`)
+	srv := chatServer(t, cfg)
+	for i, want := range []string{"one\n\n## Warnings\n\n- Move custom command JSON from ~/.celeste/skills/ to ~/.celeste/commands/. Both locations still load.", "two"} {
+		result, err := srv.runChatMode(context.Background(), cfg.CelesteConfig, "hi", ws)
+		if err != nil || len(result) != 1 || result[0].Text != want || !hasName(toolNames(fp.Requests()[i]), "hello_skill") {
+			t.Fatalf("legacy command on call %d: %v %+v", i+1, err, result)
 		}
 	}
 }

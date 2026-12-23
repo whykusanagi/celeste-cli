@@ -12,13 +12,107 @@ The code graph provides structural understanding of codebases through three sear
 | **Semantic (MinHash)** | "code related to authentication" | Conceptually related symbols | You have a concept, not a name |
 | **Keyword** | "validateSession" | Exact name matches | You know the exact name |
 
+## Explore a project
+
+Run `celeste index` in the project root. Use `celeste index status --json` for
+scripts. An absent database returns `{"state":"missing"}` without building an
+index. A populated index reports file, symbol and edge counts, languages,
+symbol kinds and Go analysis coverage. During an update the counts may change.
+`built` describes the stored index. Check `freshness.state` separately. Status
+compares the workspace's source paths and content hashes against the stored
+snapshot and returns `current`, `stale` (with added, changed and removed counts)
+or `unknown` if the scan cannot establish freshness. Status never reindexes.
+When the scan succeeds, `freshness.needs_update` is true for either source
+changes or pending graph maintenance. Treat an unknown scan as unverified.
+
+### Automatic indexing
+
+Launch chat in a project directory. Celeste automatically indexes small projects.
+Celeste skips the configured home, its ancestors and filesystem roots,
+including aliases. Chat cannot override this guard. Go uses `HOME` on
+macOS and Linux and `USERPROFILE` on Windows. A missing, relative or
+unusable home disables the session graph. Celeste also checks the OS
+account profile when available. On Unix this includes the effective and
+real users and the workspace owner, which helps after switching accounts.
+
+Every other project gets a bounded directory scan before Celeste opens or
+creates a graph database. This applies even to root and accounts without
+a user record. The scanner reads up to 128 entries at a time, skips ignored
+subtrees and uses file metadata for source sizes. It reads only the root
+`.gitignore` for exclusion rules. Automatic indexing waits for a decision
+if any of the following applies.
+
+- Over 32,768 entries visited, including non-source entries, or over 64 directory levels
+- Over 8,192 eligible source files or 64 MiB of eligible source in total
+- Directory scan exceeds one second, metadata is unavailable or the ignore file exceeds 1 MiB
+- First build estimated above ten seconds for a missing or empty database
+
+The first-build estimate uses 0.1 ms per eligible file plus 1.2 seconds
+per MiB of source. It is a heuristic based on local samples. Language,
+disk speed and symbol density can change the actual cost. A nonempty cache
+skips this estimate. The other limits still apply. Automatic writers check
+the tree limits again under the writer lock before applying changes.
+
+The warning gives a lower bound when the scan stops early. A deferred
+preflight leaves even an existing database unopened. If an update starts
+and runs past ten seconds, Celeste requests cancellation and offers a
+manual retry. Cancellation is cooperative and may leave a partial graph.
+Nested refreshes have a two-second budget including time spent waiting.
+
+In chat, **Ctrl+G** starts an update when the offer is visible. **Esc** defers
+it. You can also type your message and keep chatting. **Enter** never accepts
+the offer. Use `/index` for status. Graph tools skip automatic refreshes and
+source hash scans while deferred. If the graph was already open when the
+update paused, they can show cached results with a warning.
+
+Run `/index update` to start later. The progress line shows the phase and
+elapsed time. Press **Esc** with an empty composer to stop, then run
+`/index update` again to resume. A successful manual update or rebuild
+clears the deferral. The choice applies to the current session. From a shell,
+run `celeste index` in the intended project. Explicit commands can scan
+the entire selected tree.
+
+Graph tools stay bound to the launch workspace even after a shell command
+changes directory. To trace another project, start Celeste in its root. Outside a deferral, root
+chat and agent graph queries refresh stale source data in the private index
+cache before searching. Direct MCP queries and shared child queries warn about
+stale results. For MCP use `celeste_index` with `operation=update` to refresh.
+These checks describe the instant of the scan, not a lock against later edits.
+
+In chat, `/index` shows a compact summary. Go files marked approximate have
+less precise call resolution. `/index tree` opens the longer package summary.
+Use `/index update` to refresh or resume, and Esc to cancel. Use `/index rebuild`
+for a fresh build. Version 5 resolves tied identifier frequencies in lexical
+order, so the first update of an older index reprocesses the project.
+The next update also refreshes older Python call edges. A direct call like
+`Circle(2).area()` prefers the indexed override on `Circle` before inherited
+methods. Python dispatch is approximate, especially for aliases and factories.
+
+| In `/graph` | Keys |
+| --- | --- |
+| Find a file | Press `/`, type a path fragment, then Enter. Tab cycles symbol kinds. |
+| Inspect a file | ↑/↓ moves between files. Enter focuses the symbols. Select a symbol and press Enter for calls, or use `d` on the preview. |
+| Trace connections | `m` opens a file map. `t` includes test callers in the map or isolates them in the call view. Page Up and Page Down scroll. |
+| Follow a link | Tab or Shift+Tab selects a caller or target. Enter follows it. Esc retraces up to 12 jumps. |
+| Read source | `s` in the call view opens the current definition. The preview rejects files over 4 MiB, paths outside the workspace and content that changed since indexing. |
+| Return | Esc steps back or clears the filter. `r` reloads the graph. `q` returns to the chat draft. |
+
+The terminal renders the [Corrupted Theme 0.4.0 palette](https://github.com/whykusanagi/corrupted-theme/blob/v0.4.0/src/css/variables.css)
+through Lip Gloss. The selected row uses the theme's selection fill.
+Keyboard focus, direction and counts remain visible without color.
+
+The file list counts edges on functions and methods, including references.
+The map shows cross-file calls. A symbol's call view includes same-file calls.
+Each count describes indexed relationships. Runtime execution frequency
+cannot be inferred from the graph.
+
 ## Storage
 
 SQLite (WAL mode, `synchronous=NORMAL` and `foreign_keys` on every connection) via
-`modernc.org/sqlite` (pure Go, no CGo). Index writes are autocommitted, about
-a hundred per symbol; with `synchronous=NORMAL` a commit appends to the WAL
-and the fsync waits for the next checkpoint, so a build does not pay a disk
-flush per write (each one costs tens of milliseconds on Windows). The index is
+`modernc.org/sqlite` (pure Go, no CGo). Each symbol's BM25 token replacement
+and LSH band replacement use separate short transactions. Term statistics
+and their metadata are committed together. With `synchronous=NORMAL` a
+commit appends to the WAL and the fsync waits for the next checkpoint. The index is
 derived data: a power loss can drop the last commits but cannot corrupt the
 database, and commits are lost newest first. A full build sets
 `meta.build_in_progress` before it empties the graph and clears it only after

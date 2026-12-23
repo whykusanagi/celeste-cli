@@ -23,7 +23,7 @@ const selfupdatedEnv = "CELESTE_SELFUPDATED"
 var noUpgradeCommands = map[string]bool{
 	"help": true, "-h": true, "--help": true,
 	"version": true, "-v": true, "--version": true,
-	"update": true, "persona": true,
+	"update": true, "persona": true, "tui": true,
 }
 
 // stdioCommands own stdout for a protocol, so they upgrade in the

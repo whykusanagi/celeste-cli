@@ -27,13 +27,14 @@ type Config struct {
 	Transport string
 
 	// SSE-specific settings
-	Port      int
-	BindAddr  string // default "127.0.0.1"
-	Remote    bool   // if true, bind to BindAddr (possibly 0.0.0.0)
-	CertFile  string // TLS certificate (required with Remote)
-	KeyFile   string // TLS private key (required with Remote)
-	TokenFile string // path to bearer token file (default ~/.celeste/server.token)
-	RateLimit int    // requests per minute (default 60)
+	Port          int
+	BindAddr      string // default "127.0.0.1"
+	Remote        bool   // if true, bind to BindAddr (possibly 0.0.0.0)
+	CertFile      string // TLS certificate (required with Remote)
+	KeyFile       string // TLS private key (required with Remote)
+	TokenKeychain bool   // use a new or explicitly imported OS keychain bearer
+	TokenFile     string // path to bearer token file (default ~/.celeste/server.token)
+	RateLimit     int    // requests per minute (default 60)
 
 	// Celeste config for creating LLM clients
 	CelesteConfig *config.Config

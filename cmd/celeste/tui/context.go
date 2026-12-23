@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
 )
 
 // ContextIndicator displays token usage with visual progress bar and color coding
@@ -72,8 +73,10 @@ func (ci ContextIndicator) ViewCompact() string {
 	percentage := ci.getUsagePercentage()
 	percentText := fmt.Sprintf("(%.1f%%)", percentage*100)
 
-	emoji := ci.getStatusEmoji()
-	combined := fmt.Sprintf("%s %s %s", emoji, tokenText, percentText)
+	combined := tokenText + " " + percentText
+	if ci.warningLevel != "" && ci.warningLevel != "ok" {
+		combined = ci.warningLevel + " " + combined
+	}
 
 	return ci.getColorStyle().Render(combined)
 }
@@ -135,30 +138,7 @@ func (ci ContextIndicator) getUsagePercentage() float64 {
 
 // calculateWarningLevel determines the warning level based on usage
 func (ci ContextIndicator) calculateWarningLevel() string {
-	usage := ci.getUsagePercentage()
-
-	if usage >= 0.95 {
-		return "critical"
-	} else if usage >= 0.85 {
-		return "caution"
-	} else if usage >= 0.75 {
-		return "warn"
-	}
-	return "ok"
-}
-
-// getStatusEmoji returns an emoji for the current warning level
-func (ci ContextIndicator) getStatusEmoji() string {
-	switch ci.warningLevel {
-	case "critical":
-		return "🔴"
-	case "caution":
-		return "🟠"
-	case "warn":
-		return "🟡"
-	default:
-		return "🟢"
-	}
+	return ctxmgr.WarningLevel(ci.getUsagePercentage())
 }
 
 // getColorStyle returns the appropriate color style for current warning level

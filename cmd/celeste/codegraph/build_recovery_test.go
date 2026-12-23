@@ -40,12 +40,12 @@ func TestBuild_InterruptedBetweenPassesIsRepairedByUpdate(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = idx.Close() })
 
-	// Two checks pass (BuildWithContext's entry and pass 1's first file);
-	// the next one, between the passes, reports cancellation. Pass 1 checks
-	// ctx every 64 files, so this holds only while the fixture fits in one
-	// stride; a larger fixture would cancel inside pass 1 instead.
-	require.LessOrEqual(t, len(files), 64, "the fixture must fit in one pass-1 ctx stride")
-	err = idx.BuildWithContext(&failAfterCtx{Context: context.Background(), n: 2})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	testHookAfterPass1 = cancel
+	t.Cleanup(func() { testHookAfterPass1 = nil })
+	err = idx.BuildWithContext(ctx)
+	testHookAfterPass1 = nil
 	require.ErrorIs(t, err, context.Canceled)
 	got := edgeKeys(t, idx)
 	require.False(t, got["caller -calls-> helper"], "the build must stop before pass 2")
@@ -128,6 +128,30 @@ func graphCounts(t *testing.T, idx *Indexer) (files, symbols int) {
 	return st.TotalFiles, st.TotalSymbols
 }
 
+// Cancel by committed file count so additional cancellation checks in the
+// directory walk cannot make these tests stop before the first file.
+type fileLimitContext struct {
+	context.Context
+	reached func() bool
+	cancel  context.CancelFunc
+}
+
+func (c fileLimitContext) Err() error {
+	if c.reached() {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+func stopAfterFiles(t *testing.T, idx *Indexer, limit int) context.Context {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	return fileLimitContext{ctx, func() bool {
+		var n int
+		require.NoError(t, idx.store.db.QueryRow("SELECT COUNT(*) FROM files").Scan(&n))
+		return n >= limit
+	}, cancel}
+}
+
 // #391: an Update that finds an unfinished build must not empty the graph
 // and start over. Repeated short runs, each cancelled part-way (a user who
 // keeps opening and closing celeste chat), keep the files the earlier runs
@@ -146,16 +170,13 @@ func TestUpdate_RepeatedCancellationMakesProgressAndKeepsGraph(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = idx.Close() })
 
-	// The build stops inside pass 1, after its first stride of 64 files.
-	err = idx.BuildWithContext(&failAfterCtx{Context: context.Background(), n: 2})
+	err = idx.BuildWithContext(stopAfterFiles(t, idx, 64))
 	require.ErrorIs(t, err, context.Canceled)
 	prevFiles, prevSyms := graphCounts(t, idx)
 	require.Positive(t, prevFiles)
 
 	for run := 0; run < 10 && prevFiles < len(files); run++ {
-		// Three checks pass: the entry, the scan's first file and the
-		// first re-indexed file; the next one cancels the run.
-		err := idx.UpdateWithContext(&failAfterCtx{Context: context.Background(), n: 3})
+		err := idx.UpdateWithContext(stopAfterFiles(t, idx, min(prevFiles+32, len(files))))
 		require.ErrorIs(t, err, context.Canceled)
 		nFiles, nSyms := graphCounts(t, idx)
 		require.GreaterOrEqual(t, nFiles, prevFiles, "run %d dropped indexed files", run)
@@ -225,8 +246,7 @@ func TestUpdate_RecoveryReusesEdgesOfFilesItIndexed(t *testing.T) {
 	idx, err := NewIndexer(ws, filepath.Join(t.TempDir(), "cg.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = idx.Close() })
-	// The build stops inside pass 1, after its first stride of 64 files.
-	err = idx.BuildWithContext(&failAfterCtx{Context: context.Background(), n: 2})
+	err = idx.BuildWithContext(stopAfterFiles(t, idx, 64))
 	require.ErrorIs(t, err, context.Canceled)
 	indexed, _ := graphCounts(t, idx)
 	require.Less(t, indexed, len(files))

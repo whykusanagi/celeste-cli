@@ -165,10 +165,15 @@ func (m AppModel) rewind(args []string) AppModel {
 	switch {
 	case checkpointsOff:
 		line += "file checkpoints are off; files were not restored."
-	case len(restored) == 0:
-		line += "no checkpointed file changes found for those turns."
-	default:
+	case len(restored) > 0:
 		line += fmt.Sprintf("restored %d file change(s): %s.", len(restored), strings.Join(restored, ", "))
+	case len(res.NotBackedUp) > 0:
+		line += "no file was restored."
+	default:
+		line += "no checkpointed file changes found for those turns."
+	}
+	if len(res.NotBackedUp) > 0 {
+		line += fmt.Sprintf(" Too large to back up, left as they are: %s.", strings.Join(res.NotBackedUp, ", "))
 	}
 	if res.Partial {
 		line += " Some changes were too old to restore; check /diff."

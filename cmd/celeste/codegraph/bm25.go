@@ -15,6 +15,8 @@
 package codegraph
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"sort"
@@ -47,15 +49,10 @@ type BM25CorpusStats struct {
 // desirable because negative contributions from common terms would
 // create ranking anomalies.
 func bm25Idf(df, numDocs int) float64 {
-	if df <= 0 || numDocs <= 0 {
+	if df <= 0 || numDocs <= 0 || df > numDocs {
 		return 0
 	}
-	return math.Log(float64(numDocs-df)/float64(df)+1) + math.Log(2) // = log((N-df+0.5)/(df+0.5) + 1)
-	// Implementation note: the standard form uses +0.5 smoothing in both numerator and
-	// denominator. Using log(a/b) + log(2) is equivalent when we want the "+1"
-	// variant to dampen the floor. Keeping the simpler expression here since
-	// exact calibration doesn't matter for rank-fusion (relative order is
-	// preserved under monotonic transforms).
+	return math.Log((float64(numDocs-df)+0.5)/(float64(df)+0.5) + 1)
 }
 
 // ComputeBM25Score computes the BM25 score for a single symbol against
@@ -140,8 +137,13 @@ func (s *Store) createBM25Schema() error {
 // practice, but we preserve the more general API for future extractor
 // improvements that might count frequency more accurately.
 func (s *Store) UpsertSymbolTokens(symbolID int64, tokens []string) error {
+	return s.inTx(func(tx *sql.Tx) error { return upsertSymbolTokens(tx, symbolID, tokens) })
+}
+
+func upsertSymbolTokens(tx *sql.Tx, symbolID int64, tokens []string) error {
 	if len(tokens) == 0 {
-		return nil
+		_, err := tx.Exec("DELETE FROM symbol_tokens WHERE symbol_id = ?", symbolID)
+		return err
 	}
 	// Collapse to TF counts first.
 	tf := make(map[string]int, len(tokens))
@@ -149,11 +151,11 @@ func (s *Store) UpsertSymbolTokens(symbolID int64, tokens []string) error {
 		tf[t]++
 	}
 	// Wipe any existing rows for this symbol (re-index case).
-	if _, err := s.db.Exec("DELETE FROM symbol_tokens WHERE symbol_id = ?", symbolID); err != nil {
+	if _, err := tx.Exec("DELETE FROM symbol_tokens WHERE symbol_id = ?", symbolID); err != nil {
 		return fmt.Errorf("delete symbol_tokens: %w", err)
 	}
 	// Insert fresh.
-	stmt, err := s.db.Prepare("INSERT INTO symbol_tokens(symbol_id, token, tf) VALUES(?, ?, ?)")
+	stmt, err := tx.Prepare("INSERT INTO symbol_tokens(symbol_id, token, tf) VALUES(?, ?, ?)")
 	if err != nil {
 		return fmt.Errorf("prepare insert: %w", err)
 	}
@@ -201,22 +203,39 @@ func (s *Store) GetSymbolTokens(symbolID int64) (map[string]int, int, error) {
 // persists them to the meta table so query time can read them in a
 // single lookup instead of COUNT(DISTINCT symbol_id) and AVG() scans.
 func (s *Store) RebuildTokenStats() (*BM25CorpusStats, error) {
+	return s.rebuildTokenStats(context.Background())
+}
+
+func (s *Store) rebuildTokenStats(ctx context.Context) (*BM25CorpusStats, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	finish := func(st *BM25CorpusStats) (*BM25CorpusStats, error) {
+		txt := fmt.Sprintf("%d:%g", st.NumDocs, st.AvgDocLength)
+		if err := setMetaTx(tx, "bm25_stats", []byte(txt)); err != nil {
+			return nil, err
+		}
+		return st, tx.Commit()
+	}
 	// Count distinct symbols that have at least one token row.
 	var numDocs int
-	if err := s.db.QueryRow("SELECT COUNT(DISTINCT symbol_id) FROM symbol_tokens").Scan(&numDocs); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(DISTINCT symbol_id) FROM symbol_tokens").Scan(&numDocs); err != nil {
 		return nil, fmt.Errorf("count numDocs: %w", err)
 	}
 	if numDocs == 0 {
 		// Nothing indexed yet — clear the stats tables and return zero.
-		_, _ = s.db.Exec("DELETE FROM token_stats")
+		if _, err := tx.ExecContext(ctx, "DELETE FROM token_stats"); err != nil {
+			return nil, err
+		}
 		stats := &BM25CorpusStats{}
-		_ = s.writeBM25Stats(stats)
-		return stats, nil
+		return finish(stats)
 	}
 
 	// Compute average doc length across all symbols.
 	var totalTokens int
-	if err := s.db.QueryRow("SELECT COALESCE(SUM(tf), 0) FROM symbol_tokens").Scan(&totalTokens); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(tf), 0) FROM symbol_tokens").Scan(&totalTokens); err != nil {
 		return nil, fmt.Errorf("sum tf: %w", err)
 	}
 	avgDocLen := float64(totalTokens) / float64(numDocs)
@@ -224,14 +243,14 @@ func (s *Store) RebuildTokenStats() (*BM25CorpusStats, error) {
 	// Rebuild token_stats from scratch. A bulk DELETE + INSERT SELECT
 	// GROUP BY is simpler than upsert and guarantees the final state
 	// reflects only the current symbol_tokens contents.
-	if _, err := s.db.Exec("DELETE FROM token_stats"); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM token_stats"); err != nil {
 		return nil, fmt.Errorf("delete token_stats: %w", err)
 	}
 
 	// SELECT each token with its DF (count of distinct symbols it
 	// appears in). Compute IDF in Go rather than SQLite (log isn't
 	// portable in SQL across SQLite versions).
-	rows, err := s.db.Query(`
+	rows, err := tx.QueryContext(ctx, `
 		SELECT token, COUNT(DISTINCT symbol_id) AS df
 		FROM symbol_tokens
 		GROUP BY token
@@ -241,7 +260,7 @@ func (s *Store) RebuildTokenStats() (*BM25CorpusStats, error) {
 	}
 	defer rows.Close()
 
-	insert, err := s.db.Prepare("INSERT INTO token_stats(token, df, idf) VALUES(?, ?, ?)")
+	insert, err := tx.PrepareContext(ctx, "INSERT INTO token_stats(token, df, idf) VALUES(?, ?, ?)")
 	if err != nil {
 		return nil, err
 	}
@@ -254,24 +273,16 @@ func (s *Store) RebuildTokenStats() (*BM25CorpusStats, error) {
 			return nil, err
 		}
 		idf := bm25Idf(df, numDocs)
-		if _, err := insert.Exec(token, df, idf); err != nil {
+		if _, err := insert.ExecContext(ctx, token, df, idf); err != nil {
 			return nil, fmt.Errorf("insert token_stats: %w", err)
 		}
 	}
 
 	stats := &BM25CorpusStats{NumDocs: numDocs, AvgDocLength: avgDocLen}
-	if err := s.writeBM25Stats(stats); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return stats, nil
-}
-
-// writeBM25Stats persists the corpus-wide BM25 stats to the meta table.
-// Stored as "num_docs:avg_doc_length" to avoid adding a separate
-// table for two scalars.
-func (s *Store) writeBM25Stats(stats *BM25CorpusStats) error {
-	value := fmt.Sprintf("%d:%g", stats.NumDocs, stats.AvgDocLength)
-	return s.SetMeta("bm25_stats", []byte(value))
+	return finish(stats)
 }
 
 // ReadBM25Stats reads the cached corpus-wide BM25 stats. Returns

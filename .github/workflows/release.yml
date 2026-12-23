@@ -150,15 +150,10 @@ jobs:
         persist-credentials: false  # no git writes here
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        # 1.26.9 fixes GO-2026-6617 (net/http); 1.26.6 fixed 7 stdlib vulns reported as CALLED on
-        # 1.26.5: crypto/tls, net/http (x2), net/url, html/template,
-        # encoding/xml, encoding/asn1. Release binaries are the reason this
-        # matters — v1.15.0 shipped built on 1.26.5 and carries them. Keep this
-        # in lockstep with the CI Security Scan toolchain, or the scan passes
-        # while the artifacts users download stay vulnerable.
-        go-version: '1.26.9'
+        # Keep the release toolchain in lockstep with the CI security scan.
+        go-version: '1.26.12'
         # A release compiles every C object from scratch: no build cache
         # shared with CI runs, whose objects carry other flags.
         cache: false
@@ -320,6 +315,13 @@ jobs:
             ;;
         esac
 
+    # Use the exact candidate on both pre-tag dry runs and tag builds.
+    # The rollback executable and temporary test profiles stay on the VM.
+    - name: Windows credentials, rollback and recovery
+      if: matrix.target == 'windows-amd64'
+      timeout-minutes: 30
+      run: bash scripts/ci-windows.sh dist/celeste-windows-amd64.exe
+
     # Tag builds only: a dry-run binary carries the persona key but no
     # signature, so it stays on its runner.
     - name: Upload binary
@@ -350,10 +352,10 @@ jobs:
         persist-credentials: false  # publishing goes through the API token
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         # Lockstep with the build job (see the comment there).
-        go-version: '1.26.9'
+        go-version: '1.26.12'
 
     - name: Get version from tag
       id: get_version
@@ -416,6 +418,11 @@ jobs:
     - name: Generate checksums
       run: |
         cd dist
+        for archive in *.tar.gz *.zip; do
+          [[ "$archive" == celeste-* ]] || { echo "Unexpected release archive" >&2; exit 1; }
+        done
+        # The updater expects bare names. The check above enforces the prefix.
+        # shellcheck disable=SC2035
         sha256sum *.tar.gz *.zip > checksums.txt
 
     - name: Generate manifest
@@ -425,13 +432,15 @@ jobs:
           --version "${{ steps.get_version.outputs.VERSION }}" \
           --commit "${{ github.sha }}" \
           --tag "v${{ steps.get_version.outputs.VERSION }}" \
-          --go-version "1.26.9" \
+          --go-version "1.26.12" \
           --dist-dir dist \
           --output dist/manifest.json
 
     - name: Import GPG key
+      env:
+        GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
       run: |
-        echo "${{ secrets.GPG_PRIVATE_KEY }}" | base64 -d | gpg --import --batch
+        printf '%s' "$GPG_PRIVATE_KEY" | base64 -d | gpg --import --batch
         echo "GPG key imported successfully"
 
     - name: Sign manifest and checksums
@@ -440,8 +449,7 @@ jobs:
       run: |
         cd dist
 
-        # Configure GPG for non-interactive use
-        export GPG_TTY=$(tty)
+        # The runner has no TTY. Signing uses batch mode and loopback pinentry.
         echo "allow-loopback-pinentry" > ~/.gnupg/gpg-agent.conf
         gpg-connect-agent reloadagent /bye
 
@@ -480,7 +488,7 @@ jobs:
         gpg --verify dist/manifest.json.asc dist/manifest.json
 
     - name: Create Release
-      uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+      uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
       with:
         files: |
           dist/*.tar.gz

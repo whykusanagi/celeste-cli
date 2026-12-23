@@ -3,10 +3,9 @@ package tui
 import (
 	"fmt"
 
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/collections"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 )
 
 // CollectionsModel is the TUI model for collections management
@@ -14,7 +13,9 @@ type CollectionsModel struct {
 	collections   []collections.Collection
 	activeIDs     map[string]bool
 	cursor        int
-	viewport      viewport.Model
+	loading       bool
+	request       uint64
+	notice        string
 	manager       *collections.Manager
 	width, height int
 	err           error
@@ -25,7 +26,8 @@ func NewCollectionsModel(manager *collections.Manager) CollectionsModel {
 	return CollectionsModel{
 		manager:   manager,
 		activeIDs: make(map[string]bool),
-		viewport:  viewport.New(80, 20),
+		width:     80,
+		height:    24,
 	}
 }
 
@@ -34,183 +36,129 @@ func (m CollectionsModel) Init() tea.Cmd {
 	return m.loadCollections
 }
 
-// loadCollections fetches collections from API asynchronously
-func (m CollectionsModel) loadCollections() tea.Msg {
-	// Fetch collections from API
-	cols, err := m.manager.ListCollections()
-	if err != nil {
-		return collectionsLoadedMsg{
-			collections: nil,
-			err:         err,
-		}
-	}
+// A slow result from a previous visit must not replace a newer list or
+// prune active IDs using an obsolete response.
+func (m *CollectionsModel) reload() tea.Cmd {
+	m.loading = true
+	m.request++
+	return m.Init()
+}
 
-	return collectionsLoadedMsg{
-		collections: cols,
-		err:         nil,
-	}
+func (m CollectionsModel) loadCollections() tea.Msg {
+	cols, err := m.manager.ListCollections()
+	return collectionsLoadedMsg{collections: cols, err: err, request: m.request}
 }
 
 type collectionsLoadedMsg struct {
 	collections []collections.Collection
 	err         error
+	request     uint64
 }
 
-// Update handles messages
+// persist leaves the displayed selection unchanged on failure.
+func (m *CollectionsModel) persist(ids []string, enabled bool) {
+	if err := m.manager.SaveEnabled(ids, enabled); err != nil {
+		m.notice = "Could not save collections"
+		LogInfo("Error saving collections: " + termsafe.Line(err.Error()))
+		return
+	}
+	m.notice = ""
+	m.activeIDs = m.manager.GetActiveCollectionIDs()
+}
+
 func (m CollectionsModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		switch msg.String() {
-		case "q", "Q", "esc":
-			// Return to chat
+		if msg.Paste || isTextBurst(msg) || m.loading || m.err != nil || len(m.collections) == 0 {
 			return m, nil
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-		case "down", "j":
-			if m.cursor < len(m.collections)-1 {
-				m.cursor++
-			}
-		case " ": // Toggle active/inactive
-			if m.cursor < len(m.collections) {
-				collectionID := m.collections[m.cursor].ID
-				if m.activeIDs[collectionID] {
-					if err := m.manager.DisableCollection(collectionID); err != nil {
-						LogInfo(fmt.Sprintf("Error disabling collection: %v", err))
-					}
-					delete(m.activeIDs, collectionID)
-				} else {
-					if err := m.manager.EnableCollection(collectionID); err != nil {
-						LogInfo(fmt.Sprintf("Error enabling collection: %v", err))
-					}
-					m.activeIDs[collectionID] = true
-				}
-				// Save config to persist changes
-				if err := m.manager.SaveConfig(); err != nil {
-					LogInfo(fmt.Sprintf("Error saving config: %v", err))
-				}
-			}
 		}
-
+		switch msg.String() {
+		case " ":
+			col := m.collections[m.cursor]
+			if pickerFits(m.width, m.height, termsafe.Line(col.Name)) && col.ID != "" {
+				m.persist([]string{col.ID}, !m.activeIDs[col.ID])
+			}
+		default:
+			m.cursor = pickerMove(msg.String(), m.cursor, len(m.collections), max(1, m.height-pickerReserved))
+		}
 	case collectionsLoadedMsg:
-		m.collections = msg.collections
-		m.err = msg.err
-
-		// Load active collections and reconcile against API
+		if msg.request != m.request {
+			return m, nil
+		}
+		m.loading = false
+		m.err, m.collections = msg.err, msg.collections
+		m.cursor, m.notice = 0, ""
+		if m.err != nil {
+			return m, nil
+		}
 		m.activeIDs = m.manager.GetActiveCollectionIDs()
-
-		// Prune stale IDs that no longer exist in the API
+		// Reconcile only a successful nonempty response, in one profile write.
 		if len(m.collections) > 0 {
-			validIDs := make(map[string]bool)
+			valid := make(map[string]bool, len(m.collections))
 			for _, col := range m.collections {
-				validIDs[col.ID] = true
+				valid[col.ID] = true
 			}
-			pruned := false
+			var stale []string
 			for id := range m.activeIDs {
-				if !validIDs[id] {
-					delete(m.activeIDs, id)
-					_ = m.manager.DisableCollection(id)
-					pruned = true
-					LogInfo(fmt.Sprintf("Pruned stale collection: %s", id))
+				if !valid[id] {
+					stale = append(stale, id)
 				}
 			}
-			if pruned {
-				_ = m.manager.SaveConfig()
+			if len(stale) > 0 {
+				m.persist(stale, false)
 			}
 		}
-
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-		m.viewport.Width = msg.Width
-		m.viewport.Height = msg.Height - 4 // Reserve space for header/footer
+		m.width, m.height = msg.Width, msg.Height
 	}
-
 	return m, nil
 }
 
-// View renders the model
+// Preserve the provider's order across a toggle. Render and navigate
+// the same slice, so the row under the cursor never changes groups.
 func (m CollectionsModel) View() string {
-	if m.err != nil {
-		return fmt.Sprintf("Error: %v\n\nPress 'q' to return to chat.", m.err)
+	w, h := m.width, m.height
+	if w < 32 || h <= pickerReserved {
+		return fitWidth(chrome("Esc back · resize to 32×10"), w)
 	}
-
-	if len(m.collections) == 0 {
-		return "No collections found.\n\nPress 'q' to return to chat."
+	count := len(m.collections)
+	if m.loading || m.err != nil || count == 0 {
+		message := "No collections found"
+		if m.loading {
+			message = chrome("Loading collections…")
+		} else if m.err != nil {
+			message = chrome("Error loading collections · ") + termsafe.Line(m.err.Error())
+		}
+		rows := []string{panelHeading("Collections", "", w), "", "  " + panelMuted.Render(message)}
+		return pickerBody(rows, h, w, "", "", "", "Esc back")
 	}
-
-	// Render collections list
-	var content string
-
-	// Active collections
-	activeCount := 0
-	for _, col := range m.collections {
+	rows := []string{panelHeading("Collections", fmt.Sprintf("%d / %d", m.cursor+1, count), w)}
+	columns := func(name, docs, state string) string { return padRight(name, w-24) + " " + padRight(docs, 10) + state }
+	rows = append(rows, panelMuted.Render("   "+columns("Name", "Docs", "Status")))
+	start, end := pickerWindow(m.cursor, count, h)
+	name, detail := "", ""
+	for i := start; i < end; i++ {
+		col := m.collections[i]
+		n := termsafe.Line(col.Name)
+		docs := fmt.Sprint(col.DocumentCount)
+		state := "inactive"
 		if m.activeIDs[col.ID] {
-			activeCount++
+			state = "active"
 		}
-	}
-
-	content += lipgloss.NewStyle().
-		Bold(true).
-		Foreground(lipgloss.Color("#8b5cf6")). // Purple (corrupted theme)
-		Render(fmt.Sprintf("Active Collections (%d):", activeCount)) + "\n\n"
-
-	for i, col := range m.collections {
-		if !m.activeIDs[col.ID] {
-			continue
-		}
-
-		cursor := "  "
 		if i == m.cursor {
-			cursor = "> "
-		}
-
-		line := fmt.Sprintf("%s✓ %-30s (%d docs)", cursor, col.Name, col.DocumentCount)
-		if i == m.cursor {
-			line = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#d946ef")). // Bright pink (corrupted theme - cursor)
-				Bold(true).
-				Render(line)
-		}
-		content += line + "\n"
-	}
-
-	content += "\n"
-
-	// Available collections
-	inactiveCount := len(m.collections) - activeCount
-	if inactiveCount > 0 {
-		content += lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color("#7c3aed")). // Dark purple (corrupted theme)
-			Render(fmt.Sprintf("Available Collections (%d):", inactiveCount)) + "\n\n"
-
-		for i, col := range m.collections {
+			rows = append(rows, panelFocus(columns(n, docs, state), w))
+			name = n
+			detail = state + chrome(" · ") + termsafe.Line(col.ID)
+		} else {
 			if m.activeIDs[col.ID] {
-				continue
+				state = panelKey.Render(state)
 			}
-
-			cursor := "  "
-			if i == m.cursor {
-				cursor = "> "
-			}
-
-			line := fmt.Sprintf("%s○ %-30s (%d docs)", cursor, col.Name, col.DocumentCount)
-			if i == m.cursor {
-				line = lipgloss.NewStyle().
-					Foreground(lipgloss.Color("#d946ef")). // Bright pink (corrupted theme - cursor)
-					Bold(true).
-					Render(line)
-			}
-			content += line + "\n"
+			rows = append(rows, "   "+columns(panelMuted.Render(n), docs, state))
 		}
 	}
-
-	// Footer with keybindings
-	footer := "\n" + lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#6d28d9")). // Dark purple (corrupted theme - muted)
-		Render("[↑/↓] Navigate  [Space] Toggle  [Q] Back to Chat")
-
-	return content + footer
+	hints := "↑↓ move|Space toggle|Esc back"
+	if w < 40 {
+		hints = "Space toggle|Esc back"
+	}
+	return pickerBody(rows, h, w, name, detail, m.notice, hints)
 }

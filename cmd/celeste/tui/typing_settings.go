@@ -43,6 +43,9 @@ func charsPerTickFor(speed int) int {
 // and the corruption animation code are otherwise unchanged). Without a
 // config (tests) typing is on at the default speed.
 func (m AppModel) typingStep() int {
+	if reducedMotion() {
+		return len(m.typingContent)
+	}
 	if m.config == nil {
 		return charsPerTickFor(DefaultTypingSpeed)
 	}

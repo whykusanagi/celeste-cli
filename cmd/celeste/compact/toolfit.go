@@ -68,8 +68,8 @@ func ToolBudget(window, systemTokens int) int {
 // whatever they cost, then the tools the model activated this session
 // (pinned, oldest activation first): the newest always, older ones newest
 // first while they fit, so repeated find_tools calls cannot push the
-// prefix past the window. Then the other tools in order while they fit,
-// builtins before MCP tools. The order of defs is kept, so the definitions
+// prefix past the window. Then project memory, the other builtins and
+// MCP tools while they fit. The order of defs is kept, so the definitions
 // a provider caches do not move. defs is never modified.
 func FitTools(defs []tui.SkillDefinition, window, systemTokens int, pinned []string) ToolFit {
 	fit := ToolFit{Defs: defs, Total: len(defs)}
@@ -116,6 +116,13 @@ func FitTools(defs []tui.SkillDefinition, window, systemTokens int, pinned []str
 			dropped++
 		}
 		newest = false
+	}
+	// Keep the MCP chat write, patch and remember workflow available on
+	// small windows. Only consider tools already offered by this mode.
+	for _, name := range []string{"save_memory", "recall_memory"} {
+		if i, ok := index[name]; ok && !keep[i] && fits(i) {
+			add(i)
+		}
 	}
 	for _, mcp := range []bool{false, true} {
 		for i, d := range defs {

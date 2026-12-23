@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
 )
@@ -86,6 +87,16 @@ func (a *Agent) replayOpen(ctx context.Context, s *session, cwd string, p LoadSe
 			s.mu.Unlock()
 			return rerr
 		}
+		// A new server configuration can bind the same tool names to
+		// different executables. A moved workspace also changes the scope
+		// of file and shell grants. Retire these only after a successful rebuild.
+		s.mu.Lock()
+		for name := range s.allow {
+			if moved || name == "open_mcp" || strings.HasPrefix(name, "mcp__") {
+				delete(s.allow, name)
+			}
+		}
+		s.mu.Unlock()
 		s.store.SetWorkspace(cwd)
 		if err := a.saveStore(s.store); err != nil {
 			a.logf("acp: session %s: saving the loaded session: %v", s.id, err)

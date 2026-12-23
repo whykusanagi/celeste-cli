@@ -84,7 +84,8 @@ func TestInitJevReplacesAReadOnlyKeyFile(t *testing.T) {
 	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
 		t.Errorf("key file mode = %v, want 0600", fi.Mode().Perm())
 	}
-	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
+	// The permanent sidecar serializes rotation with other credential writers.
+	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 2 || entries[0].Name() != ".credentials.lock" || entries[1].Name() != "typesafe.key" {
 		t.Errorf("leftover files next to the key: %v", entries)
 	}
 }

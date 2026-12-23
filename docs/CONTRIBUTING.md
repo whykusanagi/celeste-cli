@@ -7,7 +7,7 @@ go build ./cmd/celeste
 go test ./...
 ```
 
-## Key Rules (v1.16.0)
+## Key Rules
 - **Tests first:** `go test ./... -count=1`, `golangci-lint run`
 - **Tools in `cmd/celeste/tools/builtin/`** — each file one tool + handler.
 - **Register in `register.go`**.

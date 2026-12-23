@@ -77,7 +77,12 @@ func SetAvailableForTest(kind string, ok bool) func() {
 // disabled or no sandbox is available: the caller runs sh -c command
 // itself.
 func Wrap(p Policy, command string) (argv []string, kind string) {
-	if !p.Enabled {
+	return WrapArgv(p, []string{"sh", "-c", command})
+}
+
+// WrapArgv preserves the caller’s selected interpreter and invocation flags.
+func WrapArgv(p Policy, argv []string) ([]string, string) {
+	if !p.Enabled || p.Required && p.Workspace == "" {
 		return nil, ""
 	}
 	kind, ok := Available()
@@ -89,9 +94,9 @@ func Wrap(p Policy, command string) (argv []string, kind string) {
 	avail.mu.Unlock()
 	switch kind {
 	case KindSeatbelt:
-		return []string{path, "-p", Profile(p), "sh", "-c", command}, kind
+		return append([]string{path, "-p", Profile(p)}, argv...), kind
 	case KindBubblewrap:
-		return append([]string{path}, BwrapArgs(p, command)...), kind
+		return append([]string{path}, bwrapArgv(p, argv)...), kind
 	}
 	return nil, ""
 }

@@ -41,7 +41,7 @@ func HandleStatsCommand(args []string, contextTracker *config.ContextTracker) Co
 	if err != nil {
 		return CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Failed to load analytics: %v", err),
+			Message:      fmt.Sprintf("Failed to load analytics: %v", err),
 			ShouldRender: true,
 		}
 	}
@@ -154,7 +154,7 @@ func HandleStatsCommand(args []string, contextTracker *config.ContextTracker) Co
 
 		// Progress bar for current session
 		progressBar := renderProgressBar(tokens, maxTokens, 20)
-		statusEmoji := getStatusEmoji(contextTracker.GetWarningLevel())
+		status := contextTracker.GetWarningLevel()
 
 		output.WriteString(fmt.Sprintf("  Messages: %d\n", msgCount))
 		output.WriteString(fmt.Sprintf("  Tokens:   %s / %s [%s] %.1f%% %s\n",
@@ -162,7 +162,7 @@ func HandleStatsCommand(args []string, contextTracker *config.ContextTracker) Co
 			config.FormatTokenCount(maxTokens),
 			progressBar,
 			percentage,
-			statusEmoji,
+			status,
 		))
 
 		if session.UsageMetrics != nil {
@@ -196,7 +196,7 @@ func renderCorruptedHeader(frame int) string {
 	phraseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(colorPurpleNeon))
 
 	// Flicker the eyes based on frame
-	eyes := "👁️"
+	eyes := "○"
 	if frame%3 == 0 {
 		eyes = "◉"
 	} else if frame%3 == 1 {
@@ -216,7 +216,7 @@ func renderCorruptedFooter() string {
 	footerPhrases := []string{
 		"終わり...また深淵へ...",             // "The end... back to the abyss..."
 		"Owari... mata shin'en e...", // "End... to the abyss again..."
-		"All data consumed... ♥",
+		"All data consumed...",
 		"もう逃げられない...", // "Can't escape anymore..."
 		"The numbers don't lie...",
 	}
@@ -296,20 +296,6 @@ func renderLine(style lipgloss.Style, text string) string {
 		return style.Render(body) + "\n"
 	}
 	return style.Render(text)
-}
-
-// getStatusEmoji returns the appropriate emoji for a warning level
-func getStatusEmoji(level string) string {
-	switch level {
-	case "critical":
-		return "🔴"
-	case "caution":
-		return "🟠"
-	case "warn":
-		return "🟡"
-	default:
-		return "🟢"
-	}
 }
 
 // truncateString truncates a string to a maximum length

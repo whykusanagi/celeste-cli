@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 )
@@ -238,6 +239,10 @@ func (m *Manager) connectClient(ctx context.Context, name string, client *Client
 func (m *Manager) reserveConnect(ctx context.Context, name string) (*connectAttempt, context.Context, error) {
 	m.mu.Lock()
 	for {
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return nil, nil, err
+		}
 		_, live := m.clients[name]
 		prev := m.connecting[name]
 		if live || (prev != nil && !prev.revoked) {
@@ -477,10 +482,11 @@ func (m *Manager) createTransport(cfg ServerConfig) (Transport, error) {
 // Stop gracefully disconnects from all MCP servers.
 func (m *Manager) Stop() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	// Connects still in flight install nothing (Aikido 806869778).
-	for name := range m.connecting {
+	pending := make([]<-chan struct{}, 0, len(m.connecting))
+	for name, attempt := range m.connecting {
+		pending = append(pending, attempt.done)
 		m.revokeLocked(name)
 	}
 
@@ -496,7 +502,23 @@ func (m *Manager) Stop() error {
 	// Closed servers' tools are no longer mirrored into nested runs.
 	m.toolNames = make(map[string][]string)
 	m.origins = make(map[string]string)
+	m.mu.Unlock()
 
+	// Cancellation may return to the editor before a partially initialized
+	// stdio child finishes its close grace. Wait for the revoked transports
+	// before exiting. endConnect needs the manager lock to signal completion.
+	// One deadline covers all connects, including a stalled transport.
+	if len(pending) > 0 {
+		deadline := time.NewTimer(2*stdioCloseGrace + time.Second)
+		defer deadline.Stop()
+		for _, done := range pending {
+			select {
+			case <-done:
+			case <-deadline.C:
+				return errors.New("timed out closing pending MCP connections")
+			}
+		}
+	}
 	return nil
 }
 
@@ -516,4 +538,27 @@ func (m *Manager) ServerStatus() []ServerInfo {
 		})
 	}
 	return infos
+}
+
+// ApprovedServers freezes the same enabled, admitted config Start uses,
+// without opening any transports. The session keeps this map private.
+func (m *Manager) ApprovedServers() (map[string]ServerConfig, error) {
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	servers := make(map[string]ServerConfig)
+	for _, name := range startOrder(cfg.Servers) {
+		sc := cfg.Servers[name]
+		if m.admit == nil || m.admit(name, sc) {
+			servers[name] = sc
+		}
+	}
+	return servers, nil
+}
+
+func (m *Manager) ConnectedTools(name string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.toolNames[name]...)
 }

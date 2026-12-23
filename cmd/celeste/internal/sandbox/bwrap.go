@@ -21,6 +21,9 @@ import (
 // off the terminal. bwrap itself leads the runner's new session and
 // process group, so a timeout kills it whole.
 func BwrapArgs(p Policy, command string) []string {
+	return bwrapArgv(p, []string{"sh", "-c", command})
+}
+func bwrapArgv(p Policy, argv []string) []string {
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
@@ -53,7 +56,7 @@ func BwrapArgs(p Policy, command string) []string {
 	if p.Workspace != "" {
 		args = append(args, "--chdir", p.Workspace)
 	}
-	return append(args, "--", "sh", "-c", command)
+	return append(append(args, "--"), argv...)
 }
 
 // resolvConf is the resolver file DNS reads. A var so tests can move it.

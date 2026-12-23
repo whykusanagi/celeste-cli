@@ -29,7 +29,7 @@ func HandleProvidersCommand(cmd *Command, ctx *CommandContext) *CommandResult {
 		if len(cmd.Args) < 2 {
 			return &CommandResult{
 				Success:      false,
-				Message:      "❌ Usage: /providers info <provider_name>",
+				Message:      "Usage: /providers info <provider_name>",
 				ShouldRender: true,
 			}
 		}
@@ -43,7 +43,7 @@ func HandleProvidersCommand(cmd *Command, ctx *CommandContext) *CommandResult {
 		}
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Unknown /providers subcommand: %s\n\nAvailable: --tools, info <name>, current", subcommand),
+			Message:      fmt.Sprintf("Unknown /providers subcommand: %s\n\nAvailable: --tools, info <name>, current", subcommand),
 			ShouldRender: true,
 		}
 	}
@@ -194,7 +194,7 @@ func showProviderInfo(name string, ctx *CommandContext) *CommandResult {
 	if !ok {
 		return &CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Provider '%s' not found.\n\nAvailable providers:\n%s", name, strings.Join(providers.ListProviders(), ", ")),
+			Message:      fmt.Sprintf("Provider '%s' not found.\n\nAvailable providers:\n%s", name, strings.Join(providers.ListProviders(), ", ")),
 			ShouldRender: true,
 		}
 	}
@@ -290,31 +290,31 @@ func showProviderInfo(name string, ctx *CommandContext) *CommandResult {
 	output.WriteString("\nTEST STATUS:\n")
 	switch name {
 	case "openai":
-		output.WriteString("  Unit Tests: ✅ PASS\n")
-		output.WriteString("  Integration: 🔜 Ready\n")
+		output.WriteString("  Unit Tests: PASS\n")
+		output.WriteString("  Integration: Ready\n")
 		output.WriteString("  Status: Gold standard, fully validated\n")
 	case "grok":
-		output.WriteString("  Unit Tests: ✅ PASS\n")
-		output.WriteString("  Integration: 🔜 Ready\n")
+		output.WriteString("  Unit Tests: PASS\n")
+		output.WriteString("  Integration: Ready\n")
 		output.WriteString("  Status: Fully tested, production ready\n")
 	case "venice":
-		output.WriteString("  Unit Tests: ✅ PASS\n")
-		output.WriteString("  Integration: 🔜 Ready\n")
+		output.WriteString("  Unit Tests: PASS\n")
+		output.WriteString("  Integration: Ready\n")
 		output.WriteString("  Status: Model-dependent tool support\n")
 	case "anthropic":
-		output.WriteString("  Unit Tests: ✅ PASS\n")
-		output.WriteString("  Integration: 🔜 Ready\n")
+		output.WriteString("  Unit Tests: PASS\n")
+		output.WriteString("  Integration: Ready\n")
 		output.WriteString("  Status: Native API implemented and recommended\n")
 	case "gemini", "vertex", "openrouter", "digitalocean", "elevenlabs":
-		output.WriteString("  Unit Tests: ✅ PASS\n")
-		output.WriteString("  Integration: ❓ Needs API key\n")
+		output.WriteString("  Unit Tests: PASS\n")
+		output.WriteString("  Integration: Needs API key\n")
 		output.WriteString("  Status: Configured, pending live validation\n")
 	case "sakana":
-		output.WriteString("  Unit Tests: ✅ PASS\n")
-		output.WriteString("  Integration: 🔜 Ready\n")
+		output.WriteString("  Unit Tests: PASS\n")
+		output.WriteString("  Integration: Ready\n")
 		output.WriteString("  Status: Default provider (fugu)\n")
 	case "local":
-		output.WriteString("  Unit Tests: ✅ PASS\n")
+		output.WriteString("  Unit Tests: PASS\n")
 		output.WriteString("  Integration: run against your own server\n")
 		output.WriteString("  Status: Any OpenAI-compatible server on this machine or the LAN, any port\n")
 	}
@@ -429,7 +429,7 @@ func showProviderInfo(name string, ctx *CommandContext) *CommandResult {
 
 	// Switching recommendation
 	if name != ctx.Provider {
-		output.WriteString("\n💡 To switch to this provider:\n")
+		output.WriteString("\nTo switch to this provider:\n")
 		output.WriteString("   Use the config commands above, or see: ./celeste providers\n")
 	}
 
@@ -445,7 +445,7 @@ func showCurrentProvider(ctx *CommandContext) *CommandResult {
 	if ctx.Provider == "" {
 		return &CommandResult{
 			Success:      true,
-			Message:      "⚠️ No provider detected.\n\nProvider will be auto-detected from your BaseURL configuration.",
+			Message:      "Warning: No provider detected.\n\nProvider will be auto-detected from your BaseURL configuration.",
 			ShouldRender: true,
 		}
 	}

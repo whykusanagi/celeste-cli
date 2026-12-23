@@ -1,4 +1,4 @@
-.PHONY: build install clean help test dev verify import-key sync-persona persona-dev persona-check sync-theme tui-snapshots smoke-cli smoke
+.PHONY: build install clean help test dev verify import-key persona-keychain sync-persona persona-dev persona-check sync-theme check-theme tui-snapshots smoke-cli smoke
 
 # Install destination (override with: make install BIN=/custom/path/celeste)
 BIN ?= $(HOME)/.local/bin/celeste
@@ -24,17 +24,21 @@ COMMIT ?= $(shell (git describe --tags --always --dirty --abbrev=7 2>/dev/null |
 # environments where nobody would notice. Callers can still pass their own flags.
 GO_LDFLAGS := -X main.CommitSHA=$(COMMIT) $(LDFLAGS)
 
-# The persona key (W5, rulings 15 and 20). Official releases inject it from
-# the CELESTE_PERSONA_KEY secret; locally it lives in PERSONA_KEY_FILE (mode
-# 0600). PERSONA_LDFLAG expands, inside a recipe line, to the -X flag when
-# that file is readable and to nothing otherwise. It is never a make
-# variable's value, and every line that uses it starts with @, so make never
-# echoes the key. -trimpath keeps it out of the binary's build info, which
-# otherwise records the whole -ldflags string (go version -m).
+# Local keyed builds resolve a private file or an OS reference inside the
+# host helper. Never interpolate the key itself into a make recipe.
 PERSONA_KEY_FILE ?= $(HOME)/.celeste/persona.key
-PERSONA_PKG := github.com/whykusanagi/celeste-cli/v2/cmd/celeste/prompts
-PERSONA_LDFLAG = $$(test -r "$(PERSONA_KEY_FILE)" && printf -- '-X $(PERSONA_PKG).personaKey=%s' "$$(tr -d ' \r\n' < "$(PERSONA_KEY_FILE)")")
-PERSONA_SAY = @if test -r "$(PERSONA_KEY_FILE)"; then echo "🔐 persona key found: this build carries the full persona"; else echo "ℹ no persona key: this build runs the public persona"; fi
+define build_cli
+	@if test -e "$(PERSONA_KEY_FILE)" || test -L "$(PERSONA_KEY_FILE)"; then \
+		set -e; tmp=$$(mktemp -d); \
+		trap 'rm -f "$$tmp/personaseal"; rmdir "$$tmp"' EXIT; \
+		GOOS="$$(go env GOHOSTOS)" GOARCH="$$(go env GOHOSTARCH)" CGO_ENABLED=0 \
+			go build -mod=readonly -trimpath -o "$$tmp/personaseal" ./scripts/personaseal; \
+		CELESTE_PERSONA_KEY_FILE="$(PERSONA_KEY_FILE)" "$$tmp/personaseal" build -ldflags "$(GO_LDFLAGS)" -out "$(1)"; \
+	else \
+		echo "Building with the public persona"; \
+		go build -trimpath -ldflags "$(GO_LDFLAGS)" -o "$(1)" ./cmd/celeste; \
+	fi
+endef
 
 # Default target
 help:
@@ -48,6 +52,7 @@ help:
 	@echo "  make tui-snapshots - Render every TUI component to PNGs (test-output/tui/)"
 	@echo "  make smoke-cli    - Drive the binary through new-feature paths (live model)"
 	@echo "  make smoke        - Build + TUI snapshots + CLI smoke (release gate)"
+	@echo "  make persona-keychain - Replace a backed-up local persona.key with an OS store reference"
 	@echo "  make sync-persona  - Seal the persona profiles at their pins (needs the key and private checkouts)"
 	@echo "  make persona-dev   - Decrypt the persona into a temp directory (needs the key)"
 	@echo "  make persona-check - Rebuild the persona at its pins and compare (needs the key and private checkouts)"
@@ -61,8 +66,7 @@ help:
 # Build the binary
 build:
 	@echo "🔨 Building Celeste..."
-	$(PERSONA_SAY)
-	@go build -trimpath -ldflags "$(GO_LDFLAGS) $(PERSONA_LDFLAG)" -o ./celeste ./cmd/celeste
+	$(call build_cli,./celeste)
 	@echo "✅ Build complete: ./celeste"
 
 # Build and install to PATH.
@@ -74,8 +78,7 @@ build:
 install:
 	@echo "📦 Installing to $(BIN)..."
 	@mkdir -p "$(dir $(BIN))"
-	$(PERSONA_SAY)
-	@go build -trimpath -ldflags "$(GO_LDFLAGS) $(PERSONA_LDFLAG)" -o "$(BIN)" ./cmd/celeste
+	$(call build_cli,$(BIN))
 	@chmod +x "$(BIN)"
 	@if [ "$$(uname)" = "Darwin" ]; then \
 		codesign --force --sign - "$(BIN)" && echo "🔏 ad-hoc signed (macOS AMFI)"; \
@@ -132,6 +135,9 @@ verify:
 # both private checkouts (PERSONA_CORE, PERSONA_CONTAINER; default: siblings
 # of this repo) and the key file. Move a pin with PERSONA_CORE_COMMIT=<sha>
 # or PERSONA_CONTAINER_COMMIT=<sha>.
+persona-keychain:
+	@CELESTE_PERSONA_KEY_FILE="$(PERSONA_KEY_FILE)" go run ./scripts/personaseal import-keychain
+
 sync-persona:
 	@CELESTE_PERSONA_KEY_FILE="$(PERSONA_KEY_FILE)" python3 scripts/sync_persona.py
 
@@ -155,9 +161,12 @@ persona-check:
 # streaming.go consumes cmd/celeste/tui/theme/colors.json via //go:embed, so the
 # corruption colors track the theme repo instead of drifting (task 7aa133c9).
 sync-theme:
-	@echo "🎨 Syncing color palette from corrupted-theme..."
-	@cp ../corrupted-theme/src/data/colors.json cmd/celeste/tui/theme/colors.json
-	@echo "✅ Theme colors synced. Run 'go build' and 'go test ./cmd/celeste/tui/theme/'."
+	python3 scripts/sync-theme.py
+	go test ./cmd/celeste/tui/theme
+
+check-theme:
+	python3 scripts/sync-theme.py --check
+	go test ./cmd/celeste/tui/theme
 
 # Import the release signing key from the repository's own whykusanagi.asc.
 # Releases are signed by its signing subkey, which the Keybase copy omits.

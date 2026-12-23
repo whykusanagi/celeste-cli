@@ -21,7 +21,12 @@ import (
 
 // CatalogModel is one model a provider serves now, from its /models listing.
 type CatalogModel struct {
-	ID string `json:"id"`
+	ContextTokens  int    `json:"context_tokens,omitempty"`
+	OutputTokens   int    `json:"output_tokens,omitempty"`
+	MultipleImages *bool  `json:"multiple_images,omitempty"`
+	Reasoning      *bool  `json:"reasoning,omitempty"`
+	ImageInput     *bool  `json:"image_input,omitempty"`
+	ID             string `json:"id"`
 	// Tools is the provider's own word on tool calling; nil when the listing
 	// doesn't say (most OpenAI-compatible APIs).
 	Tools *bool `json:"tools,omitempty"`
@@ -44,7 +49,7 @@ const (
 var errNoCatalog = errors.New("provider has no model catalog")
 
 // HasCatalog reports whether celeste can list the models a provider serves.
-// Gemini, Vertex, DigitalOcean, local servers and ElevenLabs have none.
+// Vertex, DigitalOcean, local servers and ElevenLabs have none.
 func HasCatalog(provider string) bool {
 	caps, ok := Registry[provider]
 	return ok && caps.SupportsModelListing
@@ -168,7 +173,7 @@ func catalogCachePath(provider, baseURL, apiKey string) string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(normalizeBaseURL(provider, baseURL)))
-	return filepath.Join(dir, provider+"-"+hex.EncodeToString(sum[:])[:12]+"-"+keyHash(apiKey)+".json")
+	return filepath.Join(dir, provider+"-v2-"+hex.EncodeToString(sum[:])[:12]+"-"+keyHash(apiKey)+".json")
 }
 
 // stateLocked returns the endpoint's state, creating it. catalogMu held.
@@ -418,13 +423,20 @@ func providerGet(ctx context.Context, provider, rawURL, apiKey string) (int, []b
 	if err != nil {
 		return 0, nil, fmt.Errorf("%s models: bad base URL", provider)
 	}
-	if provider == "anthropic" {
+	if provider == "gemini" {
+		if apiKey != "" {
+			req.Header.Set("x-goog-api-key", apiKey)
+		}
+	} else if provider == "anthropic" {
 		req.Header.Set("x-api-key", apiKey)
 		req.Header.Set("anthropic-version", anthropicVersion)
 	} else if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := *http.DefaultClient
+	// Provider-specific key headers must never follow redirects.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%s models: %w", provider, err)
 	}
@@ -459,6 +471,9 @@ func fetchCatalog(ctx context.Context, provider, baseURL, apiKey string) ([]Cata
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogFetchTimeout)
 	defer cancel()
+	if provider == "gemini" {
+		return fetchGeminiCatalog(ctx, base, apiKey)
+	}
 	if provider != "anthropic" {
 		status, body, err := providerGet(ctx, provider, modelsURL(provider, base), apiKey)
 		if err != nil {
@@ -467,7 +482,11 @@ func fetchCatalog(ctx context.Context, provider, baseURL, apiKey string) ([]Cata
 		if status != http.StatusOK {
 			return nil, fmt.Errorf("%s models: unexpected status %d", provider, status)
 		}
-		return parseCatalog(provider, body)
+		models, err := parseCatalog(provider, body)
+		if err == nil && provider == "grok" {
+			enrichGrokCatalog(ctx, base, apiKey, models)
+		}
+		return models, err
 	}
 	var out []CatalogModel
 	after := ""
@@ -493,12 +512,15 @@ func fetchCatalog(ctx context.Context, provider, baseURL, apiKey string) ([]Cata
 			LastID  string `json:"last_id"`
 		}
 		_ = json.Unmarshal(body, &more)
-		if !more.HasMore || more.LastID == "" || more.LastID == after {
+		if !more.HasMore {
+			return out, nil
+		}
+		if more.LastID == "" || more.LastID == after {
 			break
 		}
 		after = more.LastID
 	}
-	return out, nil
+	return nil, fmt.Errorf("anthropic models: incomplete catalog")
 }
 
 // HasModelEndpoint reports whether the provider answers GET /models/{id}.
@@ -549,12 +571,21 @@ func verifyModel(ctx context.Context, provider, baseURL, apiKey, id string) (ser
 func parseCatalog(provider string, body []byte) ([]CatalogModel, error) {
 	var payload struct {
 		Data []struct {
-			ID                  string   `json:"id"`
+			reportedLimits
+			ID           string `json:"id"`
+			Architecture struct {
+				Input []string `json:"input_modalities"`
+			} `json:"architecture"`
 			Type                string   `json:"type"`
 			SupportedParameters []string `json:"supported_parameters"`
 			ModelSpec           *struct {
-				Traits       []string `json:"traits"`
-				Capabilities *struct {
+				AvailableContextTokens int      `json:"availableContextTokens"`
+				MaxCompletionTokens    int      `json:"maxCompletionTokens"`
+				Traits                 []string `json:"traits"`
+				Capabilities           *struct {
+					SupportsVision          *bool `json:"supportsVision"`
+					SupportsMultipleImages  *bool `json:"supportsMultipleImages"`
+					SupportsReasoning       *bool `json:"supportsReasoning"`
 					SupportsFunctionCalling *bool `json:"supportsFunctionCalling"`
 				} `json:"capabilities"`
 			} `json:"model_spec"`
@@ -569,6 +600,16 @@ func parseCatalog(provider string, body []byte) ([]CatalogModel, error) {
 			continue
 		}
 		m := CatalogModel{ID: d.ID}
+		d.reportedLimits.apply(&m, provider)
+		if len(d.Architecture.Input) > 0 {
+			has := false
+			for _, mode := range d.Architecture.Input {
+				if mode == "image" {
+					has = true
+				}
+			}
+			m.ImageInput = &has
+		}
 		switch provider {
 		case "venice":
 			// Venice lists image, audio and embedding models too; only text
@@ -577,6 +618,15 @@ func parseCatalog(provider string, body []byte) ([]CatalogModel, error) {
 				continue
 			}
 			if d.ModelSpec != nil {
+				m.ContextTokens = firstLimit(d.ModelSpec.AvailableContextTokens, m.ContextTokens)
+				m.OutputTokens = firstLimit(d.ModelSpec.MaxCompletionTokens, m.OutputTokens)
+				if c := d.ModelSpec.Capabilities; c != nil {
+					if c.SupportsVision != nil {
+						m.ImageInput = c.SupportsVision
+					}
+					m.MultipleImages = c.SupportsMultipleImages
+					m.Reasoning = c.SupportsReasoning
+				}
 				for _, t := range d.ModelSpec.Traits {
 					if t == "default" {
 						m.Default = true
@@ -585,9 +635,6 @@ func parseCatalog(provider string, body []byte) ([]CatalogModel, error) {
 				if c := d.ModelSpec.Capabilities; c != nil && c.SupportsFunctionCalling != nil {
 					v := *c.SupportsFunctionCalling
 					m.Tools = &v
-				} else {
-					f := false
-					m.Tools = &f
 				}
 			}
 		case "openrouter":
@@ -595,7 +642,10 @@ func parseCatalog(provider string, body []byte) ([]CatalogModel, error) {
 			for _, p := range d.SupportedParameters {
 				if p == "tools" {
 					v = true
-					break
+				}
+				if p == "reasoning" || p == "reasoning_effort" {
+					yes := true
+					m.Reasoning = &yes
 				}
 			}
 			m.Tools = &v

@@ -4,6 +4,7 @@ package tui
 
 import (
 	"math/rand"
+	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -15,9 +16,7 @@ import (
 // with the theme (task 7aa133c9; #49 color-drift fix).
 var (
 	corruptMagenta = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Hex("magenta2")))
-	corruptRed     = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Hex("red")))
 	corruptPurple  = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Hex("purple")))
-	corruptCyan    = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Hex("cyan")))
 )
 
 // Corrupted text elements - full phrases from Node CLI
@@ -80,35 +79,6 @@ var (
 	}
 )
 
-// GetRandomCorruption returns a random colored corruption string.
-func GetRandomCorruption() string {
-	r := rand.Float64()
-	if r < 0.25 {
-		// Japanese phrase - magenta
-		phrase := japaneseGlitch[rand.Intn(len(japaneseGlitch))]
-		return corruptMagenta.Render(phrase)
-	} else if r < 0.45 {
-		// Full Japanese phrase - purple (rarer, more dramatic)
-		phrase := japanesePhrases[rand.Intn(len(japanesePhrases))]
-		return corruptPurple.Render(phrase)
-	} else if r < 0.60 {
-		// Romaji - cyan
-		phrase := romajiGlitch[rand.Intn(len(romajiGlitch))]
-		return corruptCyan.Render(phrase)
-	} else if r < 0.75 {
-		// English lewd phrase - red
-		phrase := englishPhrases[rand.Intn(len(englishPhrases))]
-		return corruptRed.Render(phrase)
-	} else if r < 0.90 {
-		// Symbols - magenta
-		symbol := symbolGlitch[rand.Intn(len(symbolGlitch))]
-		return corruptMagenta.Render(symbol)
-	} else {
-		// Block chars - red
-		return corruptRed.Render(string(corruptChars[rand.Intn(len(corruptChars))]))
-	}
-}
-
 // GetFixedWidthCorruption returns a corruption buffer padded/truncated to
 // exactly `width` visible characters, styled with ANSI color. This mirrors
 // the JS TypingTextReveal "buffer window" pattern: the corruption phrase
@@ -120,7 +90,10 @@ func GetFixedWidthCorruption(width int) string {
 		width = 16
 	}
 
-	// Pick a phrase (same distribution as GetRandomCorruption)
+	if asciiMode() {
+		return strings.Repeat(".", width)
+	}
+	// Pick a phrase for the fixed-width reveal.
 	var phrase string
 	r := rand.Float64()
 	if r < 0.25 {
@@ -180,6 +153,12 @@ func CorruptText(text string, intensity float64) string {
 
 // ThinkingAnimation returns animated "thinking" text with corruption.
 func ThinkingAnimation(frame int) string {
+	if reducedMotion() {
+		return corruptMagenta.Render("Celeste is thinking...")
+	}
+	if asciiMode() {
+		return corruptMagenta.Render("Celeste is thinking" + strings.Repeat(".", 1+frame%3))
+	}
 	// Cycle through different corrupted prefixes
 	prefixes := []string{
 		"Celeste is thinking",
@@ -207,6 +186,12 @@ func ThinkingAnimation(frame int) string {
 
 // StreamingSpinner returns an animated spinner for streaming.
 func StreamingSpinner(frame int) string {
+	if reducedMotion() {
+		return "*"
+	}
+	if asciiMode() {
+		return string("-\\|/"[frame%4])
+	}
 	// Corrupted-style spinner
 	frames := []string{
 		"◐", "◓", "◑", "◒",

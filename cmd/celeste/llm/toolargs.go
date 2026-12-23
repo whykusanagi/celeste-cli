@@ -18,3 +18,35 @@ func validateToolArgs(tool, args string) string {
 	}
 	return ""
 }
+
+// Caps on the tool calls one streamed reply may build up (Aikido
+// 806869862). A provider, or anything between it and celeste, that keeps
+// sending argument deltas or new tool-call indices would otherwise grow
+// memory without bound. Going past either ends the stream with an error:
+// truncated arguments would run a tool with input the provider never sent.
+const (
+	maxToolArgBytes      = 4 << 20 // per tool call
+	maxToolCallsPerReply = 128
+)
+
+// appendToolArgs adds a streamed argument delta to *args, or fails when
+// the call's arguments would pass maxToolArgBytes.
+func appendToolArgs(args *string, delta string) error {
+	if len(*args)+len(delta) > maxToolArgBytes {
+		return fmt.Errorf("provider sent more than %d bytes of tool arguments for one call", maxToolArgBytes)
+	}
+	*args += delta
+	return nil
+}
+
+// checkToolCallIndex fails for a tool-call index (or, for a new call, the
+// count so far) outside the maxToolCallsPerReply a reply may hold.
+func checkToolCallIndex(i int) error {
+	if i < 0 {
+		return fmt.Errorf("provider sent tool call index %d", i)
+	}
+	if i >= maxToolCallsPerReply {
+		return fmt.Errorf("provider sent more than %d tool calls in one response", maxToolCallsPerReply)
+	}
+	return nil
+}

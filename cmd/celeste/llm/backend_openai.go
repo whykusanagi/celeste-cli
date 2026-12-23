@@ -11,6 +11,7 @@ import (
 
 	"github.com/sashabaranov/go-openai"
 
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/providers"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
 )
 
@@ -91,7 +92,7 @@ func (b *OpenAIBackend) SendMessageSync(ctx context.Context, messages []tui.Chat
 		req.ToolChoice = "auto"
 	}
 
-	b.applyThinkingConfig(&req)
+	b.applyRequestLimits(&req, messages, tools)
 
 	// Create streaming request
 	stream, err := b.client.CreateChatCompletionStream(ctx, req)
@@ -128,6 +129,10 @@ func (b *OpenAIBackend) SendMessageSync(ctx context.Context, messages []tui.Chat
 			for _, tc := range choice.Delta.ToolCalls {
 				if tc.Index != nil {
 					idx := *tc.Index
+					if err := checkToolCallIndex(idx); err != nil {
+						result.Error = err
+						return result, err
+					}
 					for len(toolCalls) <= idx {
 						toolCalls = append(toolCalls, openai.ToolCall{})
 					}
@@ -140,8 +145,9 @@ func (b *OpenAIBackend) SendMessageSync(ctx context.Context, messages []tui.Chat
 					if tc.Function.Name != "" {
 						toolCalls[idx].Function.Name = tc.Function.Name
 					}
-					if tc.Function.Arguments != "" {
-						toolCalls[idx].Function.Arguments += tc.Function.Arguments
+					if err := appendToolArgs(&toolCalls[idx].Function.Arguments, tc.Function.Arguments); err != nil {
+						result.Error = err
+						return result, err
 					}
 				}
 			}
@@ -189,7 +195,7 @@ func (b *OpenAIBackend) SendMessageStream(ctx context.Context, messages []tui.Ch
 		req.Tools = openAITools
 	}
 
-	b.applyThinkingConfig(&req)
+	b.applyRequestLimits(&req, messages, tools)
 
 	// Create streaming request
 	stream, err := b.client.CreateChatCompletionStream(ctx, req)
@@ -244,6 +250,9 @@ func (b *OpenAIBackend) SendMessageStream(ctx context.Context, messages []tui.Ch
 				if tc.Index != nil {
 					// OpenAI format: Tool calls have an index for streaming accumulation
 					idx := *tc.Index
+					if err := checkToolCallIndex(idx); err != nil {
+						return err
+					}
 					for len(toolCalls) <= idx {
 						toolCalls = append(toolCalls, openai.ToolCall{})
 					}
@@ -256,13 +265,16 @@ func (b *OpenAIBackend) SendMessageStream(ctx context.Context, messages []tui.Ch
 					if tc.Function.Name != "" {
 						toolCalls[idx].Function.Name = tc.Function.Name
 					}
-					if tc.Function.Arguments != "" {
-						toolCalls[idx].Function.Arguments += tc.Function.Arguments
+					if err := appendToolArgs(&toolCalls[idx].Function.Arguments, tc.Function.Arguments); err != nil {
+						return err
 					}
 				} else {
 					// Gemini/other format: Tool calls come complete without an index
 					// Append as a new tool call if it has an ID
 					if tc.ID != "" {
+						if err := checkToolCallIndex(len(toolCalls)); err != nil {
+							return err
+						}
 						toolCalls = append(toolCalls, openai.ToolCall{
 							ID:   tc.ID,
 							Type: tc.Type,
@@ -311,7 +323,7 @@ func (b *OpenAIBackend) SendMessageStreamEvents(ctx context.Context, messages []
 		req.Tools = openAITools
 	}
 
-	b.applyThinkingConfig(&req)
+	b.applyRequestLimits(&req, messages, tools)
 
 	// Create streaming request
 	stream, err := b.client.CreateChatCompletionStream(ctx, req)
@@ -327,6 +339,7 @@ func (b *OpenAIBackend) SendMessageStreamEvents(ctx context.Context, messages []
 		args string
 	}
 	var toolCallsByIndex []toolCallState
+	unindexed := 0 // complete calls sent without an index, for the cap
 	var usage *TokenUsage
 	var finishReason string
 	// think keeps reasoning a server inlines as <think>…</think> out of
@@ -370,6 +383,9 @@ func (b *OpenAIBackend) SendMessageStreamEvents(ctx context.Context, messages []
 			for _, tc := range choice.Delta.ToolCalls {
 				if tc.Index != nil {
 					idx := *tc.Index
+					if err := checkToolCallIndex(idx); err != nil {
+						return err
+					}
 					// New tool call index → emit ToolUseStart
 					if idx >= len(toolCallsByIndex) {
 						for len(toolCallsByIndex) <= idx {
@@ -394,7 +410,9 @@ func (b *OpenAIBackend) SendMessageStreamEvents(ctx context.Context, messages []
 
 					// Accumulate arguments and emit input delta
 					if tc.Function.Arguments != "" {
-						toolCallsByIndex[idx].args += tc.Function.Arguments
+						if err := appendToolArgs(&toolCallsByIndex[idx].args, tc.Function.Arguments); err != nil {
+							return err
+						}
 						callback(StreamEvent{
 							Type:       EventToolUseInputDelta,
 							ToolUseID:  toolCallsByIndex[idx].id,
@@ -404,6 +422,10 @@ func (b *OpenAIBackend) SendMessageStreamEvents(ctx context.Context, messages []
 				} else {
 					// Gemini/other format: complete tool call without index
 					if tc.ID != "" {
+						if err := checkToolCallIndex(len(toolCallsByIndex) + unindexed); err != nil {
+							return err
+						}
+						unindexed++
 						callback(StreamEvent{
 							Type:      EventToolUseStart,
 							ToolUseID: tc.ID,
@@ -522,9 +544,18 @@ func (b *OpenAIBackend) convertMessages(messages []tui.ChatMessage) []openai.Cha
 	}
 
 	lim := openAIImageLimits(b.config.BaseURL) // #239
-
-	// Convert messages
 	for _, msg := range messages {
+		if msg.Role == "user" && len(msg.Images) > 0 {
+			var parts []openai.ChatMessagePart
+			if msg.Content != "" {
+				parts = append(parts, openai.ChatMessagePart{Type: openai.ChatMessagePartTypeText, Text: msg.Content})
+			}
+			for _, im := range msg.Images {
+				parts = append(parts, openai.ChatMessagePart{Type: openai.ChatMessagePartTypeImageURL, ImageURL: &openai.ChatMessageImageURL{URL: im.DataURL(), Detail: openai.ImageURLDetailAuto}})
+			}
+			result = append(result, openai.ChatCompletionMessage{Role: "user", MultiContent: parts})
+			continue
+		}
 		if msg.Role == "assistant" {
 			// Reasoning a server inlined as a leading <think>…</think> is never sent
 			// back as content (L4): history saved before it was stripped.
@@ -659,4 +690,20 @@ func chatUsage(u *openai.Usage) *TokenUsage {
 		out.CacheReadTokens = d.CachedTokens
 	}
 	return out
+}
+
+func (b *OpenAIBackend) applyRequestLimits(req *openai.ChatCompletionRequest, messages []tui.ChatMessage, tools []tui.SkillDefinition) {
+	m := reported(b.config)
+	if m.OutputTokens > 0 {
+		m.OutputTokens = fitCompletion(m, b.config, b.prompt(), messages, tools)
+		switch providers.DetectProvider(b.config.BaseURL) {
+		case "openai", "venice":
+			req.MaxCompletionTokens = m.OutputTokens
+		default:
+			req.MaxTokens = m.OutputTokens //nolint:staticcheck // Compatible providers advertise max_tokens on this route.
+		}
+	}
+	if m.Reasoning == nil || *m.Reasoning {
+		b.applyThinkingConfig(req)
+	}
 }

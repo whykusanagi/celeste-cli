@@ -1,20 +1,46 @@
 {
-  "schemaVersion": "1.0",
+  "schemaVersion": "1.1",
   "palette": {
-    "cyan":     "#00ffff",
-    "magenta":  "#ff00ff",
-    "purple":   "#8b5cf6",
+    "white": "#ffffff",
+    "black": "#000000",
+    "magenta": "#ff00ff",
+    "purple": "#8b5cf6",
     "magenta2": "#d94f90",
-    "red":      "#ff0000",
-    "green":    "#00ff00"
+    "red": "#ff0000",
+    "cyan": "#00ffff",
+    "green": "#00ff00"
   },
+  "themeColors": [
+    "magenta",
+    "purple",
+    "white"
+  ],
+  "accents": [
+    "cyan",
+    "red"
+  ],
   "semanticUse": {
-    "decoded":    "cyan",
+    "decoded": "white",
+    "corruption": "magenta",
+    "intimate": "purple",
     "corrupting": "magenta2",
-    "intimate":   "purple",
-    "critical":   "red",
-    "system":     "green",
-    "accent":     "magenta"
+    "void": "black",
+    "system": "green"
   },
-  "tierPaletteNotes": "Tier/role/element palettes (e.g., nikke's NIKKE-game tier colors) are downstream concerns and intentionally NOT in this file."
+  "surfaces": {
+    "bg": "#0a0a0a",
+    "bgSecondary": "#0f0f1a",
+    "surface": "#12121a",
+    "checker": "#17171f",
+    "surfaceElevated": "#1a1a24"
+  },
+  "elementalColors": {
+    "water": "#0066cc",
+    "wind": "#22c55e",
+    "iron": "#f59e0b",
+    "electric": "#a855f7",
+    "fire": "#ef4444"
+  },
+  "elementalNotes": "NIKKE element colours. A defined, published component (`.element-badge`, `.element-water` \u2026 in nikke-utilities.css, `--nikke-element-*` custom properties) consumed by downstream NIKKE tools, so the hexes are a compatibility surface \u2014 changing one breaks callers. They are game data, NOT theme colours: they never carry corruption state, never replace a theme colour, and a composition must still read as on-theme with every element badge removed.",
+  "tierPaletteNotes": "Game rarity scales and additional site elements live in game-palettes.json. The NIKKE preset uses elementalColors here. Keep game data separate from theme colors."
 }

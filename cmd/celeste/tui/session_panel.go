@@ -4,12 +4,13 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 )
 
 // SessionEntry is a display-ready session summary.
@@ -30,9 +31,11 @@ type SessionPanelModel struct {
 	width    int
 	height   int
 	selected string // ID of selected session (empty = none)
-	deleted  string // ID of deleted session
+	pending  string // ID awaiting confirmation
+	pickAt   time.Time
+	deleted  string // confirmed request, applied by the parent
 	current  string // ID of the chat's own session: marked, never deleted
-	notice   string // shown in place of the key hints until the next key
+	notice   string // shown above the key hints until the next key
 	err      error
 }
 
@@ -111,85 +114,82 @@ func (m SessionPanelModel) WithCurrent(id string) SessionPanelModel {
 // Selected returns the ID of the session the user chose (empty if none).
 func (m SessionPanelModel) Selected() string { return m.selected }
 
-// Deleted returns the ID of a session the user deleted (empty if none).
+// Deleted returns the ID of a session the user confirmed deleting (empty if none).
 func (m SessionPanelModel) Deleted() string { return m.deleted }
 
-// Update handles input for the session picker.
+// Update handles input for the session picker. A second, separate keypress is
+// required to delete a saved session. Moving focus cancels the question.
 func (m SessionPanelModel) Update(msg tea.Msg) (SessionPanelModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
 	case tea.KeyMsg:
 		m.notice = ""
-		switch msg.String() {
+		key := keyName(msg)
+		if m.pending != "" {
+			id := m.pending
+			m.pending = ""
+			switch key {
+			case "d", "D":
+				if !inBurst(m.pickAt) && m.cursor >= 0 && m.cursor < len(m.entries) && m.entries[m.cursor].ID == id && id != m.current && pickerCanConfirm(m.width, m.height) {
+					m.deleted = id
+				}
+				return m, nil
+			case "up", "down", "j", "k", "pgup", "pgdown":
+			default:
+				return m, nil
+			}
+		}
+		switch key {
 		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
+			m.cursor--
 		case "down", "j":
-			if m.cursor < len(m.entries)-1 {
-				m.cursor++
-			}
+			m.cursor++
 		case "pgup":
 			m.cursor -= m.pageSize()
-			if m.cursor < 0 {
-				m.cursor = 0
-			}
 		case "pgdown":
 			m.cursor += m.pageSize()
-			if m.cursor >= len(m.entries) {
-				m.cursor = max(len(m.entries)-1, 0)
-			}
 		case "enter":
 			if len(m.entries) > 0 {
 				m.selected = m.entries[m.cursor].ID
 			}
-		case "d", "delete", "backspace":
-			if len(m.entries) > 0 && m.current != "" && m.entries[m.cursor].ID == m.current {
-				m.notice = "That is the current session; switch away from it to delete it."
-			} else if len(m.entries) > 0 {
-				m.deleted = m.entries[m.cursor].ID
-				// Remove from display
-				m.entries = append(m.entries[:m.cursor], m.entries[m.cursor+1:]...)
-				if m.cursor >= len(m.entries) && m.cursor > 0 {
-					m.cursor--
-				}
+		case "d", "D", "delete":
+			if len(m.entries) == 0 {
+				break
+			}
+			id := m.entries[m.cursor].ID
+			switch {
+			case id == m.current:
+				m.notice = "Cannot delete the current session."
+			case !pickerCanConfirm(m.width, m.height):
+				m.notice = "Enlarge terminal to delete."
+			default:
+				m.pending = id
+				m.pickAt = keyClock()
 			}
 		}
+		m.cursor = max(0, min(m.cursor, len(m.entries)-1))
 	}
 	return m, nil
 }
 
-// View renders the session picker. It fills the height it was given, so
-// the input and the bars below it stay at the bottom of the screen.
-func (m SessionPanelModel) View() string {
-	return m.fill(m.body())
+// Remove the displayed row only after the session store has confirmed deletion.
+func (m *SessionPanelModel) finishDelete(err error) {
+	id := m.deleted
+	m.deleted = ""
+	if err != nil {
+		m.notice = "Could not delete session · " + termsafe.Line(err.Error())
+		return
+	}
+	if m.cursor >= 0 && m.cursor < len(m.entries) && m.entries[m.cursor].ID == id {
+		m.entries = slices.Delete(m.entries, m.cursor, m.cursor+1)
+		m.cursor = max(0, min(m.cursor, len(m.entries)-1))
+	}
 }
 
-// fill pads (or cuts) the picker to its height and cuts each row to its width.
-func (m SessionPanelModel) fill(lines []string) string {
-	if m.height > 0 {
-		if len(lines) > m.height {
-			lines = lines[:m.height]
-		}
-		for len(lines) < m.height {
-			lines = append(lines, "")
-		}
-	}
-	if m.width > 0 {
-		for i, ln := range lines {
-			lines[i] = fitWidth(ln, m.width)
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-// sessionRowsPerEntry is one meta row (age, messages, ID) and one preview row.
 const sessionRowsPerEntry = 2
+const sessionChromeRows = 5 // title and rule, decision or notice, rule and keys
 
-// sessionChromeRows are the 3 title rows and the 2 "more" rows.
-const sessionChromeRows = 5
-
-// pageSize is how many entries the picker shows at once; PgUp/PgDn move
-// the cursor by that much.
 func (m SessionPanelModel) pageSize() int {
 	if m.height <= 0 {
 		return 10
@@ -197,96 +197,66 @@ func (m SessionPanelModel) pageSize() int {
 	return max((m.height-sessionChromeRows)/sessionRowsPerEntry, 1)
 }
 
-func (m SessionPanelModel) body() []string {
-	if m.err != nil {
-		return []string{fmt.Sprintf("Error loading sessions: %v", m.err)}
+func (e SessionEntry) title() string {
+	title := e.Name
+	if title == "" {
+		title = e.Preview
+	} else if e.MessageCount > 0 && e.Preview != "" && title != e.Preview {
+		title += " · " + e.Preview
 	}
-
-	if len(m.entries) == 0 {
-		return []string{"No saved sessions.", "", "Press q or Esc to close."}
+	if title == "" {
+		title = e.ID
 	}
+	return termsafe.Line(collapseSpace(title))
+}
 
-	titleStyle := lipgloss.NewStyle().
-		Foreground(ColorPurple).
-		Bold(true)
-
-	hintStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#6b7280"))
-
-	hint := hintStyle.Render("↑/↓ navigate  PgUp/PgDn page  Enter resume  d delete  Esc close")
-	if m.notice != "" {
-		hint = lipgloss.NewStyle().Foreground(ColorError).Render(m.notice)
+func (m SessionPanelModel) View() string {
+	w, h := pickerSize(m.width, m.height)
+	detail := ""
+	keys := "Esc close|↑↓ move|Enter resume|D delete"
+	if w >= 66 {
+		keys += "|PgUp/Dn page"
 	}
-	lines := []string{
-		titleStyle.Render(fmt.Sprintf("Sessions (%d)", len(m.entries))),
-		hint,
-		"",
-	}
-
-	// A page of entries around the cursor.
-	pageSize := m.pageSize()
-
-	start := 0
-	if m.cursor >= pageSize {
-		start = m.cursor - pageSize + 1
-	}
-	end := start + pageSize
-	if end > len(m.entries) {
-		end = len(m.entries)
-	}
-
-	selectedStyle := lipgloss.NewStyle().
-		Foreground(ColorPurpleNeon).
-		Bold(true)
-
-	dimStyle := lipgloss.NewStyle().
-		Foreground(ColorTextMuted)
-
-	previewStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#d1d5db"))
-
-	previewW := m.width - 4
-	if previewW < 20 {
-		previewW = 76
-	}
-
-	for i := start; i < end; i++ {
-		e := m.entries[i]
-		cursor := "  "
-		style := dimStyle
-		pStyle := previewStyle
-
-		if i == m.cursor {
-			cursor = "▶ "
-			style = selectedStyle
-			pStyle = selectedStyle
+	lines := []string{}
+	switch {
+	case m.err != nil:
+		lines = append(lines, "  Error loading sessions · "+termsafe.Line(m.err.Error()))
+		keys = "Esc close"
+	case len(m.entries) == 0:
+		lines = append(lines, "  No saved sessions.")
+		keys = "Esc close"
+	default:
+		detail = fmt.Sprintf("%d / %d", m.cursor+1, len(m.entries))
+		start := max(0, m.cursor-m.pageSize()+1)
+		end := min(len(m.entries), start+m.pageSize())
+		for i := start; i < end; i++ {
+			e := m.entries[i]
+			title := e.title()
+			if m.current != "" && e.ID == m.current {
+				title = "(current) " + title
+			}
+			if i == m.cursor {
+				lines = append(lines, panelFocus(title, w))
+			} else {
+				lines = append(lines, "   "+panelLabel.Render(fitRow(title, w-4)))
+			}
+			// Keep the full ID for /session resume before any optional detail.
+			meta := fmt.Sprintf("   %s  %d msgs  %s", termsafe.Line(e.ID), e.MessageCount, formatAge(e.UpdatedAt))
+			if e.ThisProject {
+				if w < 58 {
+					meta = fmt.Sprintf("   %s  %d msgs  this project", termsafe.Line(e.ID), e.MessageCount)
+				} else {
+					meta += "  this project"
+				}
+			}
+			lines = append(lines, panelMuted.Render(fitWidth(meta, w)))
 		}
-
-		here := ""
-		if e.ThisProject {
-			here = "  this project"
+		if m.pending != "" {
+			m.notice = "Delete “" + fitWidth(m.entries[m.cursor].title(), w-15) + "”?"
+			keys = "Esc cancel|D confirm deletion"
 		}
-		if m.current != "" && e.ID == m.current {
-			here += "  (current)"
-		}
-		// The whole ID: rows from one day share their leading digits, and
-		// /session resume takes the ID as shown.
-		lines = append(lines, style.Render(fmt.Sprintf("%s%s  %d msgs  %s%s", cursor, formatAge(e.UpdatedAt), e.MessageCount, e.ID, here)))
-
-		preview := e.Preview
-		if e.Name != "" && e.Name != e.Preview {
-			preview = e.Name + " · " + e.Preview
-		}
-		lines = append(lines, "    "+pStyle.Render(fitRow(preview, previewW)))
 	}
-
-	if start > 0 {
-		lines = append(lines, dimStyle.Render(fmt.Sprintf("  ↑ %d more above", start)))
-	}
-	if end < len(m.entries) {
-		lines = append(lines, dimStyle.Render(fmt.Sprintf("  ↓ %d more below", len(m.entries)-end)))
-	}
-	return lines
+	return pickerView(fmt.Sprintf("Sessions (%d)", len(m.entries)), detail, lines, m.notice, keys, w, h)
 }
 
 func formatAge(t time.Time) string {

@@ -1,32 +1,29 @@
-# Provider Audit Matrix v1.16.0
+# Provider capabilities in 2.1.0
 
-9 chat providers. Eight call tools; Venice's tool calling depends on the model
-(checked against the live Venice catalog). Vertex's default model (`gemini-2.0-flash`)
-is unverified. `celeste providers` also lists DigitalOcean and ElevenLabs, which
-this matrix leaves out.
+Celeste supports 9 chat providers. This table describes the integration in
+the CLI. Actual availability depends on the active endpoint, account and model.
+Check `/limits` for the selected model or use `/limits refresh` to query
+the provider again. A model ID alone cannot establish a response limit.
 
-**Updated**: 2026-06-22 | **Tests**: Unit 100% + Integration ✅
+| Provider | Fn Calling | What to check |
+| --- | --- | --- |
+| Sakana | Supported | Fugu is the default. The official Fugu endpoint has an image fallback when the catalog omits that field. An explicit rejection takes precedence. |
+| Grok/xAI | Supported | Model context and language-model metadata can come from separate listings. Collections require separate configuration. |
+| OpenAI | Model-dependent | Check the returned fields. Responses compaction requires an eligible model and opt-in. |
+| Anthropic | Supported | Model metadata can include input and output limits. Native compaction is opt-in. |
+| Gemini | Supported | Inspect input and output limits separately. |
+| Venice | Per model | Look up the exact model ID for tools, images and response limits. A different DeepSeek variant can have different capabilities. |
+| Vertex AI | Supported | Check the deployed model and region. The default `gemini-2.0-flash` remains unverified. |
+| OpenRouter | Model-dependent | Check the selected model and route restrictions. |
+| Local | Server-dependent | Select the loaded chat model. Supported local servers can report a window independently of the model list. |
 
-| Provider | Fn Calling | Models | Tokens | Streaming | OpenAI Compat | Status |
-|----------|------------|--------|--------|-----------|---------------|--------|
-| OpenAI | ✅ | ✅ Dynamic | ✅ | ✅ | ✅ Native | ⭐ Gold |
-| Grok/xAI | ✅ | ✅ Dynamic | ✅ | ✅ | ✅ Full | ⭐ Gold |
-| Venice | ⚠️ Per model | ⚠️ Static | ✅ | ✅ | ⚠️ Partial | ✅ Working |
-| Anthropic | ✅ Compat | ⚠️ Static | ✅ | ✅ | ⚠️ Limited | ✅ Working |
-| Gemini | ✅ Compat | ✅ | ✅ | ✅ | ✅ Compat | ✅ Tested |
-| Vertex AI | ✅ Compat | ✅ | ✅ | ✅ | ✅ Compat | ⚠️ Default unverified |
-| OpenRouter | ✅ Model-dep | ✅ Dynamic | ✅ | ✅ | ✅ Full | ✅ Tested |
-| Sakana AI | ✅ | ✅ Dynamic | ✅ | ✅ | ✅ Full | ✅ Tested |
-| Local (OpenAI-compat) | ✅ | ❌ Manual | ✅ | ✅ | ✅ Full | ✅ Tested |
+## Reproduce a lookup
 
-## Details
+```sh
+celeste -config venice config --limits deepseek-v4-1-flash
+```
 
-All support streaming and token tracking in v1.16.0; tool calls as in the table.
-Local: any OpenAI-compatible server on 127.0.0.1/localhost/0.0.0.0/[::1], any port.
-Its model list is manual. A local server's /v1/models may not advertise the
-loaded chat model, so celeste does not auto-select one.
-Grok: 2M ctx. Venice: NSFW. Sakana: 1M ctx (fugu/fugu-ultra).
-
-**Tests**: go test ./cmd/celeste/providers/... -tags=integration
-
-**Built with [Celeste CLI](https://github.com/whykusanagi/celeste-cli)**
+Use a configured profile and substitute its model ID. Record the source of
+each limit when comparing results. Test a real turn separately to confirm
+image delivery or tool execution. See [provider configuration](LLM_PROVIDERS.md)
+and [the Windows validation steps](WINDOWS-2.1-TEST.md).

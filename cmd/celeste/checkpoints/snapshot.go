@@ -37,6 +37,10 @@ type Entry struct {
 	// Backup is the backup's file name in the session directory; "" when
 	// the file did not exist, so undoing the change deletes it.
 	Backup string `json:"backup"`
+	// NotBackedUp is the file's size when it was over maxBackupBytes and so
+	// not backed up (Backup is then ""): undoing the change leaves the file
+	// as it is, and the caller says so.
+	NotBackedUp int64 `json:"not_backed_up,omitempty"`
 	// Time is when the checkpoint was taken (UTC).
 	Time time.Time `json:"time"`
 	// After is the file as the change left it, recorded when the tool's
@@ -93,6 +97,10 @@ const (
 	// those calls can then say part of it was too old to restore.
 	evictedFile   = "evicted.json"
 	maxEvictedIDs = 1000
+	// maxBackupBytes caps the file a checkpoint backs up (and undo reads):
+	// the edit tools' maxEditBytes, which cannot be shared since
+	// tools/builtin imports this package.
+	maxBackupBytes = 16 << 20
 )
 
 // SnapshotManager is one session's checkpoints: its backups and index.json
@@ -174,9 +182,10 @@ func (c *Checkpoint) Entry() Entry { return c.entry }
 // write, and Rollback the result if the write then fails (2.0 F4). A path
 // that does not exist yet is recorded without a backup. A path that is not
 // a regular file is refused and nothing is recorded. The backup is a full
-// copy, read into memory, with no size limit: a session holds at most
-// defaultMaxEntries of them, which bounds the count but not the bytes (a
-// session that rewrites a large file keeps up to that many copies of it).
+// copy, read into memory, of a file up to maxBackupBytes; a larger file is
+// recorded without one (Entry.NotBackedUp). A session holds at most
+// defaultMaxEntries backups, so up to that many copies of a file it keeps
+// rewriting.
 //
 // Undoing the change stays inside path's own directory; the write tools use
 // CheckpointIn to keep it inside the workspace.
@@ -251,8 +260,14 @@ func (sm *SnapshotManager) checkpointLocked(path, messageID, root, rel string) (
 				return nil, fmt.Errorf("cannot snapshot %s: backup %s is in use by another checkpoint", path, e.Backup)
 			}
 		}
-		if err := backUp(ref, filepath.Join(sm.dir, e.Backup), info); err != nil {
+		tooLarge, err := backUp(ref, filepath.Join(sm.dir, e.Backup), info)
+		if err != nil {
 			return nil, err
+		}
+		if tooLarge > 0 {
+			// Not a reason to refuse the write: replacing a large
+			// generated file is legitimate.
+			e.Backup, e.NotBackedUp = "", tooLarge
 		}
 	}
 
@@ -689,6 +704,11 @@ func (sm *SnapshotManager) undoLocked(i int) error {
 }
 
 func (sm *SnapshotManager) restore(e Entry) error {
+	if e.NotBackedUp > 0 {
+		// Nothing to restore it from: the file stays as it is, and the
+		// caller reports it from the entry.
+		return nil
+	}
 	ref, err := openRef(e)
 	if err != nil {
 		return fmt.Errorf("cannot restore %s: %w", e.Path, err)
@@ -846,24 +866,41 @@ func writeIndex(dir string, entries []Entry) error {
 // it changed during the read (its modification time moved). The backup is
 // written atomically with src's mode plus owner write (so it can always be
 // replaced and removed, also on Windows); a leftover file or symlink under
-// its name is removed first, never written through.
-func backUp(src fileRef, dst string, before os.FileInfo) error {
+// its name is removed first, never written through. A file over
+// maxBackupBytes is not backed up: tooLarge is its size, and nothing is
+// written.
+func backUp(src fileRef, dst string, before os.FileInfo) (tooLarge int64, err error) {
+	if before.Size() > maxBackupBytes {
+		return before.Size(), nil
+	}
+	// grown is the size of a file that grew past the cap during the read.
+	grown := func() int64 {
+		if info, err := src.stat(); err == nil && info.Size() > maxBackupBytes {
+			return info.Size()
+		}
+		return maxBackupBytes + 1
+	}
 	data, err := src.readFile()
+	if errors.Is(err, errTooLarge) {
+		return grown(), nil
+	}
 	if err != nil {
-		return fmt.Errorf("snapshot copy failed: %w", err)
+		return 0, fmt.Errorf("snapshot copy failed: %w", err)
 	}
 	if info, err := src.stat(); err == nil && !info.ModTime().Equal(before.ModTime()) {
-		if data, err = src.readFile(); err != nil {
-			return fmt.Errorf("snapshot retry copy failed: %w", err)
+		if data, err = src.readFile(); errors.Is(err, errTooLarge) {
+			return grown(), nil
+		} else if err != nil {
+			return 0, fmt.Errorf("snapshot retry copy failed: %w", err)
 		}
 	}
 	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("snapshot copy failed: %w", err)
+		return 0, fmt.Errorf("snapshot copy failed: %w", err)
 	}
 	if err := atomicfile.Write(dst, data, before.Mode().Perm()|0o600); err != nil {
-		return fmt.Errorf("snapshot copy failed: %w", err)
+		return 0, fmt.Errorf("snapshot copy failed: %w", err)
 	}
-	return nil
+	return 0, nil
 }
 
 // maxBackupBase bounds the base-name part of a backup's name, so a long

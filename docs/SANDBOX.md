@@ -8,7 +8,7 @@ Celeste can run the model's `bash` commands inside the operating system's sandbo
 | Linux | [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`), when it is installed and can create user namespaces. |
 | Windows | None. Commands run with the command denylist only. |
 
-The sandbox is **off by default in 2.0**. Turn it on in `~/.celeste/config.json`:
+The sandbox is **off by default in 2.1**. Turn it on in `~/.celeste/config.json`:
 
 ```json
 {
@@ -18,9 +18,39 @@ The sandbox is **off by default in 2.0**. Turn it on in `~/.celeste/config.json`
 
 This holds whichever profile is active: a named profile (`-config <name>`, or a `config.<name>.json` with `"default": true`) inherits the `sandbox` settings of `~/.celeste/config.json`. A profile can set its own `sandbox` object; each key it sets (`enabled`, `network`, `writable`) replaces config.json's, and the keys it leaves out still come from config.json.
 
-It applies to the `bash` tool in every mode: the chat, `celeste agent`, subagents and MCP chat. It does not apply to commands you wrote yourself: hooks, custom JSON tools in `~/.celeste/skills` and `--verify-cmd` run as before. The command denylist (`sudo`, `rm -rf /` and the rest) still checks every `bash` command first, sandbox or not.
+In 2.1 the same shell policy applies to chat, agents and subagents, direct
+`celeste skill bash`, custom JSON commands, agent `--verify-cmd` checks
+and bash tools exposed through MCP and ACP. The command denylist checks
+the built-in bash tool first. User-authored verification and custom commands
+bypass that denylist. Hooks and external MCP server processes have their own
+trust settings and remain outside this policy.
+
+Use `celeste shell --json` in a project to see the selected interpreter,
+`sandbox` backend, `sandbox_network` and `sandbox_required`. A local status
+lookup does not start an agent or create mount points. A required sandbox
+that cannot start returns a nonzero status. This reports shell confinement.
+It does not describe every process or prevent reads of all private files.
+
+To require OS protection in a profile, set
+
+```json
+{"sandbox":{"required":true,"network":false}}
+```
+
+The effective `network: false` setting requires OS protection even when
+`enabled` is false. A project may require protection. It cannot unset a
+user requirement. Existing configurations that specify only `enabled: true`
+retain the warning and fallback behavior described below.
 
 Every `bash` command runs in its own process group, and a timeout or cancel kills the whole group, with or without the sandbox. A sandboxed command also runs in its own session, without celeste's terminal, so it cannot type into celeste's prompts.
+
+## Managed edits
+
+`celeste agent --access edit` requires `--sandbox required` and a working
+macOS sandbox. Its checks use a read-only snapshot with networking disabled.
+Linux and Windows support managed read-only review. See
+[checked edits and recovery](MANAGED-RUNS.md#try-a-checked-edit-on-macos).
+Inspect shell capabilities independently with `celeste shell --json`.
 
 ## What is writable
 
@@ -45,6 +75,7 @@ The `sandbox` object takes three keys, in `~/.celeste/config.json` (yours, also 
 
 | Key | Meaning |
 |---|---|
+| `"required"` | `true` requires a working OS backend. If it is missing, Celeste blocks shell execution. |
 | `"enabled"` | `true` runs `bash` in the sandbox, `false` without it. |
 | `"writable"` | More writable directories. A relative path is relative to the workspace; `~/` is your home directory. |
 | `"network"` | `false` cuts the network (local unix sockets still work on macOS). Default `true`. |
@@ -97,7 +128,7 @@ A command that fails to resolve or reach a host then gets a hint that the networ
 
 A cloned repository could ship a `.celeste/config.json` that turns the sandbox off. So a repository's file applies like this:
 
-- **Tightening applies always:** `"enabled": true` and `"network": false`.
+- **Tightening applies always:** `"required": true`, `"enabled": true` and `"network": false`.
 - **Loosening applies only once you trust the file:** `"enabled": false`, `"network": true` and `"writable"`.
 
 Trust works as it does for repo hooks (see [HOOKS.md](HOOKS.md)): the approval is the file's path plus a hash of its `sandbox` object, stored in `~/.celeste/trusted.json`, and any edit to the object asks again. The chat asks on the terminal when it starts. `celeste agent`, subagents and MCP chat never ask: they skip an untrusted loosening with a warning that names `celeste hooks trust`. Approve it ahead of time:
@@ -114,7 +145,7 @@ A `.celeste/config.json` that is a symlink (or a FIFO or device) is not read at 
 
 ## When no sandbox is available
 
-With `"enabled": true` and no sandbox, `bash` commands still run, with the denylist only:
+With `"required": true` or an effective network cut, shell commands are blocked when the backend is unavailable. With only `"enabled": true` and no sandbox, `bash` commands still run, with the denylist only:
 
 - **Linux without a usable bubblewrap** (not installed, or unprivileged user namespaces are disabled, as in many containers and CI runners): one warning per process, `bash runs without a sandbox: install bubblewrap (bwrap) to limit writes to the workspace; the command denylist still applies.` Install it with your package manager (`apt install bubblewrap`, `dnf install bubblewrap`, `pacman -S bubblewrap`).
 - **macOS where `sandbox-exec` cannot apply a profile** (celeste itself running inside another sandbox): one warning per process.
@@ -125,4 +156,4 @@ With `"enabled": true` and no sandbox, `bash` commands still run, with the denyl
 - Reads are not restricted: a command can read any file you can.
 - On macOS, unix sockets are not restricted, and on Linux neither are sockets outside `/run`; a command that can reach a privileged daemon's socket (Docker's, for example) can act through it.
 - Running celeste with your home directory as the workspace makes all of it writable, `~/.celeste` included.
-- The sandbox covers the `bash` tool. Celeste's own file tools (`write_file`, `patch_file`, `splice_file`) already write only inside the workspace.
+- The shell sandbox covers the commands listed above. Celeste's own file tools (`write_file`, `patch_file`, `splice_file`) already write only inside the workspace.

@@ -9,15 +9,19 @@ import (
 	"time"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/sandbox"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 )
 
 const maxCommandOutput = 64_000
 
+const shellValidationHint = " The celeste command and CELESTE environment variable select this CLI. When testing Celeste, report its version. For new checks, prove a broken example fails."
+
 // BashTool executes shell commands in the workspace directory.
 type BashTool struct {
 	BaseTool
 	workspace string
+	shell     shellrun.Selection
 	policy    *sandbox.Policy // nil: no OS sandbox (the denylist alone)
 	// pinned is the directory workspace named when the tool was built.
 	// Commands run (and the sandbox binds) by path, so a workspace swapped
@@ -32,7 +36,7 @@ func NewBashTool(workspace string, policy *sandbox.Policy) *BashTool {
 	return &BashTool{
 		BaseTool: BaseTool{
 			ToolName:        "bash",
-			ToolDescription: "Execute a shell command from workspace root and return combined output.",
+			ToolDescription: "Execute a shell command from workspace root and return combined output and exit_code. Bash and zsh use pipefail." + shellValidationHint,
 			ToolParameters: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -96,7 +100,15 @@ func (t *BashTool) Execute(ctx context.Context, input map[string]any, progress c
 		}
 	}
 
-	res := RunShell(ctx, ShellOptions{Dir: t.workspace, Command: command, Timeout: time.Duration(timeoutSeconds) * time.Second, Policy: t.policy})
+	selected := t.shell
+	if selected.State == "" {
+		selected = shellrun.Discover(t.workspace, "", "")
+	}
+	exe, _ := os.Executable()
+	res := RunShell(ctx, ShellOptions{
+		Shell: selected, PipelineErrors: true, CelesteExecutable: exe,
+		Dir: t.workspace, Command: command, Timeout: time.Duration(timeoutSeconds) * time.Second, Policy: t.policy,
+	})
 	if res.Blocked != "" {
 		return tools.ToolResult{Error: true, Content: res.Blocked}, nil
 	}
@@ -108,6 +120,9 @@ func (t *BashTool) Execute(ctx context.Context, input map[string]any, progress c
 		"output":    res.Output,
 		"truncated": res.Truncated,
 		"timed_out": res.TimedOut,
+	}
+	if selected.Ready() {
+		result["shell"] = selected.Dialect
 	}
 	switch {
 	case res.Err != nil:
@@ -145,3 +160,5 @@ func formatResult(result map[string]any) string {
 	}
 	return string(data)
 }
+
+func (t *BashTool) RequireShellConfirmation() bool { return t.shell.Source == "session" }

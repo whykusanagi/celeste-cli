@@ -1,6 +1,9 @@
 package compact
 
-import "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
+import (
+	ctxmgr "github.com/whykusanagi/celeste-cli/v2/cmd/celeste/context"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
+)
 
 // The fixed prefix of a request (system prompt, tool schemas) is not
 // history: no prune or summary can shrink it. Threshold assumes it is a
@@ -17,13 +20,13 @@ const minSummaryTokens = 2_000
 
 // replyReserve is the room HistoryBudget keeps for the reply: an eighth of
 // the window, at most reserveTokens.
-func replyReserve(window int) int { return min(window/8, reserveTokens) }
+func replyReserve(window int) int { return ctxmgr.ReplyReserve(window) }
 
 // HistoryBudget is the room left for history on window when every request
 // carries overhead fixed tokens and the reply needs replyReserve; 0 when
 // the prefix leaves none.
 func HistoryBudget(window, overhead int) int {
-	return max(window-overhead-replyReserve(window), 0)
+	return ctxmgr.HistoryBudget(window, overhead)
 }
 
 // ThresholdFor is Threshold for requests that carry overhead fixed tokens.
@@ -32,11 +35,7 @@ func HistoryBudget(window, overhead int) int {
 // more than the overhead: with no prefix, and on large windows where the
 // prefix fits, it is Threshold (200k with a 16k prefix: 180k as before).
 func ThresholdFor(window, overhead int) int {
-	t := Threshold(window)
-	if window <= 0 || overhead <= 0 {
-		return t
-	}
-	return max(t, min(overhead+HistoryBudget(window, overhead)*3/4, t+overhead))
+	return ctxmgr.ThresholdFor(window, overhead)
 }
 
 // KeepWithin is how much history a summary keeps on window when requests
@@ -86,11 +85,5 @@ func summarizable(msgs []tui.ChatMessage, keep, minTokens int) bool {
 		return false
 	}
 	head := msgs[:cut]
-	if IsSummary(head[0]) {
-		head = head[1:]
-		if len(head) > 0 && head[0].Role == "assistant" && len(head[0].ToolCalls) == 0 {
-			head = head[1:]
-		}
-	}
-	return Estimate(head) >= minTokens
+	return Estimate(head[summaryPrefix(head):]) >= minTokens
 }

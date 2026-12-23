@@ -42,7 +42,7 @@ func NewSelectorModel(title string, items []SelectorItem) SelectorModel {
 		height:     10, // Default visible items
 		width:      80,
 		active:     true,
-		footerText: "↑/↓: Navigate • Enter: Select • Esc: Cancel",
+		footerText: "Esc cancel · ↑↓ navigate · Enter select",
 	}
 }
 
@@ -65,7 +65,11 @@ func (m SelectorModel) Update(msg tea.Msg) (SelectorModel, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		switch msg.String() {
+		key := keyName(msg)
+		if len(m.items) == 0 && key != "esc" && key != "ctrl+c" && key != "q" {
+			return m, nil
+		}
+		switch key {
 		case "up", "k":
 			if m.selected > 0 {
 				m.selected--
@@ -117,19 +121,17 @@ func (m SelectorModel) Update(msg tea.Msg) (SelectorModel, tea.Cmd) {
 			}
 
 		case "enter":
+			if m.selected < 0 || m.selected >= len(m.items) {
+				return m, nil
+			}
 			// Confirm selection
 			m.confirmed = true
 			m.active = false
-			if m.selected >= 0 && m.selected < len(m.items) {
-				return m, func() tea.Msg {
-					return SelectorResultMsg{
-						Selected:  &m.items[m.selected],
-						Cancelled: false,
-					}
-				}
+			return m, func() tea.Msg {
+				return SelectorResultMsg{Selected: &m.items[m.selected]}
 			}
 
-		case "esc", "q":
+		case "esc", "q", "ctrl+c":
 			// Cancel selection
 			m.cancelled = true
 			m.active = false
@@ -156,8 +158,7 @@ func (m SelectorModel) View() string {
 	// Styles
 	titleStyle := lipgloss.NewStyle().
 		Bold(true).
-		Foreground(ColorAccent).
-		MarginBottom(1)
+		Foreground(ColorAccent)
 
 	selectedStyle := lipgloss.NewStyle().
 		Foreground(ColorAccentGlow).
@@ -176,28 +177,17 @@ func (m SelectorModel) View() string {
 
 	footerStyle := lipgloss.NewStyle().
 		Foreground(ColorCyan).
-		Italic(true).
-		MarginTop(1)
+		Italic(true)
 
-	// Title
-	b.WriteString(titleStyle.Render(m.title))
+	if len(m.items) == 0 {
+		return fitWidth(footerStyle.Render("Esc cancel · No models available"), m.width)
+	}
+	// Keep the selection and exit visible after resize, even when a
+	// provider returns long descriptions or hundreds of models.
+	count := fmt.Sprintf("  %d/%d", m.selected+1, len(m.items))
+	b.WriteString(titleStyle.Render(termsafe.Line(m.title) + count))
 	b.WriteString("\n")
-
-	// Separator
-	b.WriteString(strings.Repeat("─", m.width))
-	b.WriteString("\n\n")
-
-	// Calculate visible range
-	visibleEnd := m.offset + m.height
-	if visibleEnd > len(m.items) {
-		visibleEnd = len(m.items)
-	}
-
-	// Show scroll indicator if needed
-	if m.offset > 0 {
-		b.WriteString(lipgloss.NewStyle().Foreground(ColorCyan).Render("    ▲ More above\n"))
-	}
-
+	visibleEnd := min(len(m.items), m.offset+m.height)
 	// Render visible items
 	for i := m.offset; i < visibleEnd; i++ {
 		item := m.items[i]
@@ -225,32 +215,19 @@ func (m SelectorModel) View() string {
 		b.WriteString("\n")
 	}
 
-	// Show scroll indicator if needed
-	if visibleEnd < len(m.items) {
-		b.WriteString(lipgloss.NewStyle().Foreground(ColorCyan).Render("    ▼ More below\n"))
-	}
-
-	// Footer
-	b.WriteString("\n")
-	b.WriteString(strings.Repeat("─", m.width))
-	b.WriteString("\n")
 	b.WriteString(footerStyle.Render(m.footerText))
-
-	// Status indicator
-	countText := fmt.Sprintf("\n\nItem %d of %d", m.selected+1, len(m.items))
-	b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#666666")).Render(countText))
-
-	return b.String()
+	return fitWidth(b.String(), m.width)
 }
 
 // SetHeight sets the visible height of the selector.
 func (m SelectorModel) SetHeight(height int) SelectorModel {
-	m.height = height
+	m.height = max(1, height)
+	m.offset = max(0, min(m.selected, max(m.offset, m.selected-m.height+1)))
 	return m
 }
 
 // SetWidth sets the width of the selector.
 func (m SelectorModel) SetWidth(width int) SelectorModel {
-	m.width = width
+	m.width = max(1, width)
 	return m
 }

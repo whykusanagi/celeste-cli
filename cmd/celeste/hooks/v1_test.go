@@ -98,6 +98,9 @@ func TestV1TemplateInjection(t *testing.T) {
 		"path backticks":        {"echo {{path}}", map[string]any{"path": "`touch PWNED`"}},
 		"command in dquotes":    {`echo "{{command}}"`, map[string]any{"command": `"; touch PWNED; echo "`}},
 		"single quote breakout": {"echo {{path}}", map[string]any{"path": "x'; touch PWNED; echo '"}},
+		"embedded in dquotes":   {`echo "f: {{path}}"`, map[string]any{"path": "$(touch PWNED)"}},
+		"embedded in squotes":   {`echo 'f: {{path}}'`, map[string]any{"path": "$(touch PWNED)"}},
+		"escaped quote first":   {`echo \' "{{path}}"`, map[string]any{"path": "$(touch PWNED)"}},
 		"nested placeholder": {"echo {{path}} {{command}}", map[string]any{
 			"path":    "a {{command}} b",
 			"command": "; touch PWNED;",
@@ -122,6 +125,9 @@ func TestV1TemplateValuePreserved(t *testing.T) {
 	skipV1OnWindows(t)
 	for name, command := range map[string]string{
 		"bare": "echo {{path}}; exit 1", "double quoted": `echo "{{path}}"; exit 1`, "single quoted": "echo '{{path}}'; exit 1",
+		"embedded": `printf '%s' "{{path}}"; exit 1`,
+		"in subst": `printf '%s' "$(printf '%s' {{path}})"; exit 1`,
+		"comment":  "# don't\nprintf '%s' {{path}}; exit 1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			ws := t.TempDir()
@@ -150,11 +156,19 @@ func TestV1PayloadOnStdinAndEnv(t *testing.T) {
 }
 
 func TestExpandTemplateVars(t *testing.T) {
-	result := expandTemplateVars("cd {{workspace}} && {{tool}} {{path}} {{command}}", "/home/user/project", "bash",
-		map[string]any{"path": "src/main.go", "command": "go build"})
-	assert.Equal(t, "cd '/home/user/project' && 'bash' 'src/main.go' 'go build'", result)
-}
-
-func TestExpandTemplateVars_MissingInput(t *testing.T) {
-	assert.Equal(t, "echo '' ''", expandTemplateVars("echo {{path}} {{command}}", "/ws", "test", nil))
+	for in, want := range map[string]string{
+		"cd {{workspace}} && {{tool}}": `cd "${CELESTE_WORKSPACE}" && "${CELESTE_TOOL_NAME}"`,
+		`echo "f: {{path}}"`:           `echo "f: ${CELESTE_TOOL_PATH}"`,
+		`echo 'f: {{command}}'`:        `echo 'f: '"${CELESTE_TOOL_COMMAND}"''`,
+		`echo \' {{path}}`:             `echo \' "${CELESTE_TOOL_PATH}"`,
+		`echo "\"" {{path}}`:           `echo "\"" "${CELESTE_TOOL_PATH}"`,
+		"echo {{other}}":               "echo {{other}}",
+		"# don't\necho {{path}}":       "# don't\necho \"${CELESTE_TOOL_PATH}\"",
+		`x "$(git log {{path}})"`:      `x "$(git log "${CELESTE_TOOL_PATH}")"`,
+		"x \"`cat {{path}}`\"":         "x \"`cat \"${CELESTE_TOOL_PATH}\"`\"",
+		`x "$(f '{{path}}')" {{tool}}`: `x "$(f ''"${CELESTE_TOOL_PATH}"'')" "${CELESTE_TOOL_NAME}"`,
+		`x "a#b {{path}}"`:             `x "a#b ${CELESTE_TOOL_PATH}"`,
+	} {
+		assert.Equal(t, want, expandTemplateVars(in), in)
+	}
 }

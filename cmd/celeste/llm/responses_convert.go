@@ -45,19 +45,40 @@ type respFunctionCallOutput struct {
 // recorded output items, in order, instead of its neutral view (2.0 F3
 // precedence); replayed reports whether any message was. The system prompt
 // is not here: it goes in the request's instructions.
-func responsesInput(messages []tui.ChatMessage, key string, lim imagefit.Limits) (items []json.RawMessage, replayed bool) {
+func responsesInput(messages []tui.ChatMessage, key string, lim imagefit.Limits) ([]json.RawMessage, bool) {
+	return responsesInputScoped(messages, key, lim, nil)
+}
+
+func responsesInputScoped(messages []tui.ChatMessage, key string, lim imagefit.Limits, b *ResponsesBackend) (items []json.RawMessage, replayed bool) {
 	add := func(v any) {
 		if b, err := json.Marshal(v); err == nil {
 			items = append(items, b)
 		}
 	}
 	for _, msg := range messages {
-		if raws, ok := tui.ReplayBlocks(msg, key); ok {
-			for _, raw := range raws {
-				items = append(items, replayItem(raw))
+		if b != nil {
+			if raw, ok := b.compactReplay(msg); ok {
+				items = append(items, raw...)
+				replayed = true
+				continue
 			}
-			replayed = true
-			continue
+		}
+		if raws, ok := tui.ReplayBlocks(msg, key); ok {
+			// ReplayBlocks gives us a private slice. Fall back for the
+			// whole message if any item requires a scoped window.
+			valid := true
+			for i, raw := range raws {
+				raws[i] = replayItem(raw)
+				if raws[i] == nil {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				items = append(items, raws...)
+				replayed = true
+				continue
+			}
 		}
 		switch msg.Role {
 		case "tool":
@@ -80,6 +101,17 @@ func responsesInput(messages []tui.ChatMessage, key string, lim imagefit.Limits)
 				add(respFunctionCall{Type: "function_call", CallID: tc.ID, Name: tc.Name, Arguments: tc.Arguments})
 			}
 		default: // user, system
+			if msg.Role == "user" && len(msg.Images) > 0 {
+				var parts []respContentPart
+				if msg.Content != "" {
+					parts = append(parts, respContentPart{Type: "input_text", Text: msg.Content})
+				}
+				for _, im := range msg.Images {
+					parts = append(parts, respContentPart{Type: "input_image", ImageURL: im.DataURL(), Detail: "auto"})
+				}
+				add(respMessage{Type: "message", Role: "user", Content: parts})
+				continue
+			}
 			if msg.Content != "" {
 				add(respMessage{Type: "message", Role: msg.Role, Content: msg.Content})
 			}
@@ -124,6 +156,11 @@ func replayItem(raw json.RawMessage) json.RawMessage {
 	}
 	if json.Unmarshal(raw, &head) != nil || head.Type == "reasoning" {
 		return raw
+	}
+	// Compaction items must arrive through compactReplay, never an
+	// ordinary response key shared by two profiles on the same model.
+	if head.Type == "compaction" {
+		return nil
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {

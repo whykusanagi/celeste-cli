@@ -190,6 +190,13 @@ func (s *Server) makeDirectToolHandler(toolName string, buildTool func(*codegrap
 			return nil, err
 		}
 		defer release()
+		if note == "" {
+			if f, checkErr := idx.CheckFreshness(ctx); checkErr != nil {
+				note = "Source freshness unknown. Verify results against the workspace."
+			} else if f.Stale() {
+				note = fmt.Sprintf("Graph %q is %s. Call celeste_index (operation update) before relying on these results.", idx.WorkspaceName(), f)
+			}
+		}
 		if !cached {
 			SendProgress(ctx, fmt.Sprintf("opened codegraph for %s", workspace), 0)
 		}
@@ -289,7 +296,7 @@ func (s *Server) handleCelesteIndex(ctx context.Context, args map[string]any) ([
 }
 
 // indexStatus reports the stored stats without mutating the graph.
-// Safe to call at any time — zero cost beyond a single sqlite SELECT.
+// Includes a confined source scan to distinguish build state from freshness.
 func (s *Server) indexStatus(ctx context.Context, workspace string) ([]ContentBlock, error) {
 	idx, release, _, err := s.indexerFor(workspace)
 	if err != nil {
@@ -303,6 +310,7 @@ func (s *Server) indexStatus(ctx context.Context, workspace string) ([]ContentBl
 	report := map[string]any{
 		"workspace":       workspace,
 		"db_path":         codegraph.DefaultIndexPath(workspace),
+		"freshness":       idx.SourceStatus(ctx),
 		"total_files":     stats.TotalFiles,
 		"total_symbols":   stats.TotalSymbols,
 		"total_edges":     stats.TotalEdges,

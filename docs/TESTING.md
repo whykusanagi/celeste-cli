@@ -67,25 +67,22 @@ go test -run TestExecuteProviders ./cmd/celeste/commands/
 
 ## Test Coverage
 
-### Current Coverage (v1.2.0)
+### Validate the 2.1.0 interface
 
-**Overall**: 17.4%
+Run the following from a checkout with the built executable on PATH.
 
-**By Package**:
-- ✅ **prompts**: 97.1% (excellent - comprehensive persona testing)
-- ✅ **providers**: 72.8% (excellent - registry and model detection)
-- ✅ **config**: 52.0% (good - session and configuration management)
-- ⚠️ **commands**: 25.8% (moderate - command parsing and execution)
-- ⚠️ **venice**: 22.6% (moderate - media parsing and file handling)
-- ⚠️ **tools/builtin**: 12.2% (low - registry only, handlers need mocking)
-- ❌ **llm**: 0% (requires HTTP client mocking)
-- ❌ **tui**: 0% (requires Bubble Tea/tcell mocking)
+```sh
+go vet ./...
+golangci-lint run --timeout=5m
+celeste tui selfcheck --json
+celeste index selfcheck
+celeste shell --json
+```
 
-### Coverage Goals
-
-- **Critical packages** (providers, config, prompts): >70% ✅
-- **Feature packages** (commands, tools/builtin, venice): >20% ✅
-- **Infrastructure packages** (llm, tui): Requires mocking infrastructure 🔜
+TUI checks simulate input. Verify actual paste, cancellation, image clipboard
+access and resize behavior separately in a terminal. Use [local builds](TEST-BUILDS.md)
+or [Windows automation](WINDOWS-2.1-TEST.md) for repeatable smoke checks.
+Use [the migration guide](MIGRATING-2.1.md) before testing OS credentials.
 
 ### Checking Coverage
 
@@ -302,7 +299,7 @@ go test -v ./cmd/celeste/tools/builtin/ -cover
 - Handler registration
 - Tool retrieval and execution
 - Tool definition generation
-- Built-in tool registration (41 tools)
+- Built-in tool registration (42 tools)
 
 **What's NOT tested** (requires mocking):
 - Tool handlers (weather, currency, QR codes, etc.)
@@ -521,13 +518,5 @@ go test -cover ./cmd/celeste/...
 - [Go Testing Package](https://pkg.go.dev/testing)
 - [Testify Documentation](https://github.com/stretchr/testify)
 - [Table-Driven Tests](https://go.dev/wiki/TableDrivenTests)
-- [Integration Test Guide](./cmd/celeste/providers/INTEGRATION_TESTS.md)
+- [Integration Test Guide](../cmd/celeste/providers/INTEGRATION_TESTS.md)
 - [Provider Audit Matrix](./PROVIDER_AUDIT_MATRIX.md)
-
----
-
-**Last Updated**: December 14, 2024
-**Version**: v1.2.0
-**Test Coverage**: 17.4%
-
-Built with [Celeste CLI](https://github.com/whykusanagi/celeste-cli)

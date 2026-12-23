@@ -1,397 +1,575 @@
-// Package tui provides the Bubble Tea-based terminal UI for Celeste CLI.
-// This file implements an interactive code graph browser for the code graph.
 package tui
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/codegraph"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
 )
 
-// graphNode represents a file/package cluster in the graph view.
-type graphNode struct {
-	File     string
-	Package  string
-	Symbols  []codegraph.Symbol
-	OutEdges int // total outgoing edges from this file
-	InEdges  int // total incoming edges to this file
+type graphNode = codegraph.FileSummary
+
+// The graph has one in-flight read. A cursor move supersedes the read,
+// including across close/reopen, even when the old result was already queued.
+type graphRead struct{ cancel context.CancelFunc }
+type graphLoaded struct {
+	request   *graphRead
+	kind      string
+	files     []graphNode
+	symbols   []codegraph.Symbol
+	links     []codegraph.CallLink
+	lines     []string
+	state     codegraph.IndexState
+	freshness string
+	err       error
 }
 
-// graphEdge represents a connection between two file clusters.
-type graphEdge struct {
-	SourceFile string
-	TargetFile string
-	Count      int
-}
-
-// GraphModel is the TUI model for the interactive code graph viewer.
 type GraphModel struct {
-	nodes       []graphNode
-	edges       []graphEdge
-	cursor      int
-	scroll      int
-	expanded    map[int]bool // which nodes are expanded to show symbols
-	width       int
-	height      int
-	filterKind  string // filter by symbol kind (empty = all)
-	searchQuery string // filter nodes by name
-	searching   bool   // true when search input is active
-	viewMode    string // "overview" or "detail"
-	detailIdx   int    // index of node shown in detail view
+	idx                                   *codegraph.Indexer
+	pending                               *graphRead
+	nodes                                 []graphNode
+	matches                               []int
+	foldedPaths                           []string
+	cursor, symbol, offset, width, height int
+	searchQuery, filterKind, viewMode     string
+	searching, expanded, tests            bool
+	symbols                               []codegraph.Symbol
+	links                                 graphLinks
+	trail                                 []GraphModel
+	lines                                 []string
+	state                                 codegraph.IndexState
+	freshness                             string
+	err                                   error
 }
 
-// NewGraphModel creates a graph view from the code graph indexer.
-func NewGraphModel(indexer *codegraph.Indexer) GraphModel {
-	store := indexer.Store()
+func NewGraphModel(idx *codegraph.Indexer) GraphModel {
+	return GraphModel{idx: idx, viewMode: "overview"}
+}
 
-	// Build file clusters
-	files, _ := store.GetAllFiles()
-	nodeMap := make(map[string]*graphNode)
-	for _, f := range files {
-		nodeMap[f.Path] = &graphNode{
-			File:    f.Path,
-			Package: f.Language,
-		}
-	}
-
-	// Populate symbols per file
-	for path, node := range nodeMap {
-		syms, _ := store.GetSymbolsByFile(path)
-		node.Symbols = syms
-	}
-
-	// Count edges per file and collect inter-file edges
-	allFuncs, _ := store.FindAllFunctionsWithEdges()
-	for _, f := range allFuncs {
-		if n, ok := nodeMap[f.File]; ok {
-			n.OutEdges += f.OutEdges
-			n.InEdges += f.InEdges
-		}
-	}
-
-	// Build inter-file edge map from the graph
-	edgeCount := make(map[string]int) // "src→dst" -> count
-	// We can approximate edges by looking at symbols that share edges across files
-	// For now, use package-level edges as a proxy
-	pkgs, pkgEdges, _ := indexer.PackageGraph()
-	_ = pkgs
-	var edges []graphEdge
-	for _, pe := range pkgEdges {
-		edges = append(edges, graphEdge{
-			SourceFile: pe.Source,
-			TargetFile: pe.Target,
-			Count:      pe.Count,
-		})
-	}
-	_ = edgeCount
-
-	// Convert to sorted slices — sort by edge count (most connected first)
-	var nodes []graphNode
-	for _, n := range nodeMap {
-		if len(n.Symbols) > 0 {
-			nodes = append(nodes, *n)
-		}
-	}
-	sort.Slice(nodes, func(i, j int) bool {
-		totalI := nodes[i].OutEdges + nodes[i].InEdges
-		totalJ := nodes[j].OutEdges + nodes[j].InEdges
-		if totalI != totalJ {
-			return totalI > totalJ
-		}
-		return nodes[i].File < nodes[j].File
-	})
-
-	return GraphModel{
-		nodes:    nodes,
-		edges:    edges,
-		expanded: make(map[int]bool),
-		viewMode: "overview",
+func (m *GraphModel) stopRead() {
+	if m.pending != nil {
+		m.pending.cancel()
+		m.pending = nil
 	}
 }
 
-// Init initializes the graph model.
-func (m GraphModel) Init() tea.Cmd {
+func (m *GraphModel) load(kind string) tea.Cmd {
+	m.stopRead()
+	m.err = nil
+	if m.idx == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.pending = &graphRead{cancel: cancel}
+	req, idx := m.pending, m.idx
+	var file graphNode
+	if len(m.matches) > 0 {
+		file = m.nodes[m.matches[m.cursor]]
+	}
+	var selected codegraph.Symbol
+	if m.symbol < len(m.symbols) {
+		selected = m.symbols[m.symbol]
+	}
+	return func() tea.Msg {
+		defer cancel()
+		r := graphLoaded{kind: kind, request: req}
+		s := idx.Store()
+		switch kind {
+		case "files":
+			r.files, r.err = s.FileSummaries(ctx)
+			sort.Slice(r.files, func(i, j int) bool {
+				a, b := r.files[i], r.files[j]
+				if a.In+a.Out != b.In+b.Out {
+					return a.In+a.Out > b.In+b.Out
+				}
+				return a.File < b.File
+			})
+		case "symbols":
+			r.symbols, r.err = s.GetSymbolsByFileContext(ctx, file.File)
+		case "map":
+			r.links, r.err = s.Calls(ctx, file.File, 0)
+		case "detail":
+			r.links, r.err = s.Calls(ctx, file.File, selected.ID)
+		case "source":
+			r.lines, r.err = idx.SourceLines(file.File, file.Hash)
+		}
+		if r.err == nil {
+			r.state, r.err = idx.State()
+			if r.err == nil && kind == "files" && r.state == codegraph.IndexBuilt {
+				r.freshness = graphFreshness(ctx, idx)
+			}
+		}
+		return r
+	}
+}
+
+func (m *GraphModel) filter() tea.Cmd {
+	if m.nodes == nil && m.pending != nil {
+		return nil
+	}
+	q := strings.ToLower(m.searchQuery)
+	previous := -1
+	if m.searching && m.err == nil && m.cursor < len(m.matches) {
+		previous = m.matches[m.cursor]
+	}
+	// The navigation trail may still refer to the previous match list.
+	m.matches = make([]int, 0, len(m.nodes))
+	if q != "" && len(m.foldedPaths) != len(m.nodes) {
+		m.foldedPaths = make([]string, len(m.nodes))
+		for i, n := range m.nodes {
+			m.foldedPaths[i] = strings.ToLower(n.File)
+		}
+	}
+	for i, n := range m.nodes {
+		if (m.filterKind == "" || n.Kinds[m.filterKind] > 0) && (q == "" || strings.Contains(m.foldedPaths[i], q)) {
+			m.matches = append(m.matches, i)
+		}
+	}
+	m.expanded = false
+	m.cursor = 0
+	// Refining a query often leaves the same file selected. Keep its
+	// symbols or the pending read instead of hitting SQLite per keystroke.
+	if len(m.matches) > 0 && m.matches[0] == previous {
+		return nil
+	}
+	return m.selectFile(0)
+}
+
+func (m *GraphModel) selectFile(pos int) tea.Cmd {
+	m.stopRead()
+	m.symbols = nil
+	m.links = graphLinks{}
+	m.tests = false
+	m.symbol = 0
+	m.offset = 0
+	if len(m.matches) == 0 {
+		return nil
+	}
+	m.cursor = max(0, min(pos, len(m.matches)-1))
+	if m.viewMode == "map" {
+		return m.load("map")
+	}
+	return m.load("symbols")
+}
+
+func (m *GraphModel) apply(r graphLoaded) tea.Cmd {
+	if r.request != m.pending || m.pending == nil {
+		return nil
+	}
+	m.pending = nil
+	m.err = r.err
+	m.state = r.state
+	if r.err != nil {
+		return nil
+	}
+	switch r.kind {
+	case "files":
+		m.foldedPaths = nil
+		m.freshness = r.freshness
+		m.nodes = r.files
+		return m.filter()
+	case "symbols":
+		for _, s := range r.symbols {
+			if m.filterKind == "" || string(s.Kind) == m.filterKind {
+				m.symbols = append(m.symbols, s)
+			}
+		}
+		if m.filterKind == "" {
+			for i, s := range m.symbols {
+				if s.Kind == codegraph.SymbolFunction || s.Kind == codegraph.SymbolMethod {
+					m.symbol = i
+					break
+				}
+			}
+		}
+	case "detail", "map":
+		m.setLinks(r.links)
+	case "source":
+		m.lines = r.lines
+		m.offset = max(0, min(m.offset, len(m.lines)-m.pageSize()))
+	}
 	return nil
 }
 
-// Update handles input for the graph view.
+func (m GraphModel) closeKey(k tea.KeyMsg) bool {
+	if m.searching || k.Paste {
+		return false
+	}
+	return k.String() == "q" || k.String() == "Q" || (k.Type == tea.KeyEsc && m.viewMode == "overview" && !m.expanded && m.searchQuery == "" && m.filterKind == "")
+}
+
 func (m GraphModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		// Search mode input
-		if m.searching {
-			switch msg.String() {
-			case "enter", "esc":
-				m.searching = false
-			case "backspace":
-				if len(m.searchQuery) > 0 {
-					m.searchQuery = m.searchQuery[:len(m.searchQuery)-1]
-				}
-			default:
-				if len(msg.String()) == 1 {
-					m.searchQuery += msg.String()
-				}
-			}
-			m.cursor = 0
-			m.scroll = 0
-			return m, nil
-		}
-
-		switch msg.String() {
-		case "q", "Q", "esc":
-			if m.viewMode == "detail" {
-				m.viewMode = "overview"
-				return m, nil
-			}
-			if m.searchQuery != "" {
-				m.searchQuery = ""
-				return m, nil
-			}
-			return m, nil // parent handles exit
-		case "up", "k":
-			visible := m.visibleNodes()
-			if m.cursor > 0 {
-				m.cursor--
-				if m.cursor < m.scroll {
-					m.scroll = m.cursor
-				}
-			}
-			_ = visible
-		case "down", "j":
-			visible := m.visibleNodes()
-			if m.cursor < len(visible)-1 {
-				m.cursor++
-				maxVis := m.maxVisible()
-				if m.cursor >= m.scroll+maxVis {
-					m.scroll++
-				}
-			}
-		case "enter", " ":
-			if m.viewMode == "detail" {
-				// In detail mode, enter does nothing extra
-				return m, nil
-			}
-			visible := m.visibleNodes()
-			if m.cursor < len(visible) {
-				// Toggle between expand and detail
-				idx := visible[m.cursor].origIdx
-				m.expanded[idx] = !m.expanded[idx]
-			}
-		case "d":
-			// Detail view: show connections for selected node
-			visible := m.visibleNodes()
-			if m.cursor < len(visible) {
-				m.detailIdx = visible[m.cursor].origIdx
-				m.viewMode = "detail"
-			}
-		case "/":
-			m.searching = true
-		case "tab":
-			kinds := []string{"", "function", "method", "struct", "interface", "class"}
-			for i, k := range kinds {
-				if k == m.filterKind {
-					m.filterKind = kinds[(i+1)%len(kinds)]
-					break
-				}
-			}
-		}
+	var cmd tea.Cmd
+	switch k := msg.(type) {
+	case graphLoaded:
+		cmd = m.apply(k)
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-	}
-	return m, nil
-}
-
-type visibleNode struct {
-	node    graphNode
-	origIdx int
-}
-
-func (m GraphModel) visibleNodes() []visibleNode {
-	var visible []visibleNode
-	for i, node := range m.nodes {
-		if m.searchQuery != "" {
-			if !strings.Contains(strings.ToLower(node.File), strings.ToLower(m.searchQuery)) {
-				continue
-			}
+		m.width, m.height = k.Width, k.Height
+		switch m.viewMode {
+		case "source":
+			m.offset = max(0, min(m.offset, len(m.lines)-m.pageSize()))
+		case "map", "detail":
+			m.offset = max(0, min(m.offset, m.linkRows()-m.pageSize()))
 		}
-		visible = append(visible, visibleNode{node: node, origIdx: i})
-	}
-	return visible
-}
-
-func (m GraphModel) maxVisible() int {
-	v := m.height - 8
-	if v < 5 {
-		v = 20
-	}
-	return v
-}
-
-// glitchChar returns a corrupted character for decoration.
-func glitchChar(i int) string {
-	chars := []string{"░", "▒", "▓", "█", "▀", "▄", "▌", "▐", "╫", "╬", "┼", "╳"}
-	return chars[i%len(chars)]
-}
-
-// View renders the graph visualization.
-func (m GraphModel) View() string {
-	if m.viewMode == "detail" {
-		return m.renderDetail()
-	}
-	return m.renderOverview()
-}
-
-func (m GraphModel) renderOverview() string {
-	if len(m.nodes) == 0 {
-		return graphHeaderStyle.Render("No code graph data. Run `celeste index` first.")
-	}
-
-	var sb strings.Builder
-	width := m.width
-	if width < 40 {
-		width = 80
-	}
-
-	// Header with stats
-	totalSyms := 0
-	totalEdges := 0
-	for _, n := range m.nodes {
-		totalSyms += len(n.Symbols)
-		totalEdges += n.OutEdges
-	}
-
-	header := fmt.Sprintf(" %s CODE GRAPH %s  %d files  %d symbols  %d edges  %d pkg connections",
-		glitchChar(0), glitchChar(1), len(m.nodes), totalSyms, totalEdges, len(m.edges))
-	sb.WriteString(graphHeaderStyle.Width(width).Render(header))
-	sb.WriteString("\n")
-
-	bar := strings.Repeat("▀", width)
-	sb.WriteString(graphBarStyle.Render(bar))
-	sb.WriteString("\n")
-
-	// Search indicator
-	if m.searching {
-		sb.WriteString(graphFilterStyle.Render(fmt.Sprintf("  🔍 Search: %s_", m.searchQuery)))
-		sb.WriteString("\n")
-	} else if m.searchQuery != "" {
-		sb.WriteString(graphFilterStyle.Render(fmt.Sprintf("  🔍 Filter: %s  [/ to search, Esc to clear]", m.searchQuery)))
-		sb.WriteString("\n")
-	}
-
-	// Filter indicator
-	if m.filterKind != "" {
-		sb.WriteString(graphFilterStyle.Render(fmt.Sprintf("  ◈ Kind: %s  [Tab to change]", m.filterKind)))
-		sb.WriteString("\n")
-	}
-
-	// Node list
-	visible := m.visibleNodes()
-	maxVis := m.maxVisible()
-	endIdx := m.scroll + maxVis
-	if endIdx > len(visible) {
-		endIdx = len(visible)
-	}
-
-	for vi := m.scroll; vi < endIdx; vi++ {
-		vn := visible[vi]
-		node := vn.node
-		origIdx := vn.origIdx
-		isCursor := vi == m.cursor
-		isExpanded := m.expanded[origIdx]
-
-		kindCounts := make(map[string]int)
-		for _, sym := range node.Symbols {
-			kindCounts[string(sym.Kind)]++
-		}
-
-		connStr := ""
-		total := node.OutEdges + node.InEdges
-		if total > 0 {
-			connStr = fmt.Sprintf(" ⇄%d", total)
-		}
-
-		symCount := len(node.Symbols)
-		if m.filterKind != "" {
-			symCount = kindCounts[m.filterKind]
-		}
-
-		expandIcon := "▸"
-		if isExpanded {
-			expandIcon = "▾"
-		}
-
-		line := fmt.Sprintf(" %s %-50s  %d syms%s",
-			expandIcon, elideLeft(node.File, 50), symCount, connStr)
-
-		if isCursor {
-			sb.WriteString(graphCursorStyle.Width(width - 2).Render(line))
-		} else if total > 20 {
-			sb.WriteString(graphHotStyle.Render(line))
-		} else {
-			sb.WriteString(graphNodeStyle.Render(line))
-		}
-		sb.WriteString("\n")
-
-		// Expanded: show symbols
-		if isExpanded {
-			symbols := node.Symbols
-			if m.filterKind != "" {
-				var filtered []codegraph.Symbol
-				for _, s := range symbols {
-					if string(s.Kind) == m.filterKind {
-						filtered = append(filtered, s)
+	case tea.KeyMsg:
+		if m.searching {
+			switch k.Type {
+			case tea.KeyEnter, tea.KeyEsc:
+				m.searching = false
+				return m, nil
+			case tea.KeyBackspace:
+				_, n := utf8.DecodeLastRuneInString(m.searchQuery)
+				m.searchQuery = m.searchQuery[:len(m.searchQuery)-n]
+			default:
+				for _, r := range insertedRunes(k) {
+					if len(m.searchQuery) >= 512 {
+						break
+					}
+					if r >= ' ' && r != '\x7f' {
+						m.searchQuery += string(r)
 					}
 				}
-				symbols = filtered
 			}
-
-			sort.Slice(symbols, func(a, b int) bool {
-				if symbols[a].Kind != symbols[b].Kind {
-					return symbols[a].Kind < symbols[b].Kind
+			if m.nodes != nil {
+				cmd = m.filter()
+			}
+			return m, cmd
+		}
+		key := k.String()
+		switch key {
+		case "esc":
+			if len(m.trail) > 0 && m.viewMode != "source" {
+				m.back()
+				return m, nil
+			}
+			switch m.viewMode {
+			case "source":
+				m.stopRead()
+				m.lines = nil
+				m.err = nil
+				m.viewMode = "detail"
+				m.offset = 0
+			case "map":
+				m.viewMode = "overview"
+				cmd = m.selectFile(m.cursor)
+			case "detail":
+				m.stopRead()
+				m.viewMode = "overview"
+				m.links = graphLinks{}
+				m.err = nil
+				m.offset = 0
+				m.tests = false
+			default:
+				if m.expanded {
+					m.expanded = false
+				} else if m.searchQuery != "" || m.filterKind != "" {
+					m.searchQuery = ""
+					m.filterKind = ""
+					cmd = m.filter()
 				}
-				return symbols[a].Name < symbols[b].Name
-			})
-
-			for j, sym := range symbols {
-				if j >= 25 {
-					remaining := len(symbols) - 25
-					sb.WriteString(graphMutedStyle.Render(
-						fmt.Sprintf("    ╰─ ... and %d more", remaining)))
-					sb.WriteString("\n")
-					break
+			}
+		case "r":
+			m.trail = nil
+			m.viewMode = "overview"
+			m.nodes = nil
+			m.foldedPaths = nil
+			m.cursor, m.offset, m.symbol = 0, 0, 0
+			m.matches = nil
+			m.symbols = nil
+			m.lines = nil
+			m.links = graphLinks{}
+			m.expanded = false
+			cmd = m.load("files")
+		case "up", "k", "down", "j", "pgup", "pgdown":
+			delta := 1
+			page := key == "pgup" || key == "pgdown"
+			if page {
+				delta = m.pageSize()
+			}
+			if key == "up" || key == "k" || key == "pgup" {
+				delta = -delta
+			}
+			switch {
+			case m.viewMode == "source":
+				m.offset = max(0, min(m.offset+delta, len(m.lines)-m.pageSize()))
+			case m.viewMode == "detail" || m.viewMode == "map" && page:
+				m.links.focus = 0
+				m.offset = max(0, min(m.offset+delta, m.linkRows()-m.pageSize()))
+			case m.expanded && m.viewMode == "overview":
+				m.symbol = max(0, min(m.symbol+delta, len(m.symbols)-1))
+			case len(m.matches) > 0:
+				cmd = m.selectFile(m.cursor + delta)
+			}
+		case "t":
+			if m.viewMode == "map" || m.viewMode == "detail" {
+				m.tests = !m.tests
+				m.setLinks(m.links.all)
+				m.offset = 0
+			}
+		case "s":
+			if m.viewMode == "detail" && m.pending == nil && m.symbol < len(m.symbols) {
+				m.viewMode = "source"
+				m.offset = max(0, m.symbols[m.symbol].Line-1)
+				cmd = m.load("source")
+			}
+		case "m":
+			if m.viewMode == "overview" && len(m.matches) > 0 {
+				m.viewMode = "map"
+				m.expanded = false
+				cmd = m.selectFile(m.cursor)
+			}
+		case "enter", " ", "d", "D":
+			if m.viewMode == "map" || m.viewMode == "detail" {
+				cmd = m.followLink()
+				return m, cmd
+			}
+			if m.viewMode == "overview" && m.symbol < len(m.symbols) {
+				if !m.expanded && key != "d" && key != "D" {
+					m.expanded = true
+				} else {
+					m.viewMode = "detail"
+					m.offset = 0
+					cmd = m.load("detail")
 				}
-				kindIcon := symbolIcon(string(sym.Kind))
-				connector := "├─"
-				if j == len(symbols)-1 || j == 24 {
-					connector = "╰─"
+			}
+		case "/":
+			if m.viewMode == "overview" {
+				m.searching = true
+				m.expanded = false
+			}
+		case "tab", "shift+tab":
+			if m.viewMode == "map" || m.viewMode == "detail" {
+				m.nextLink(key == "shift+tab")
+				return m, nil
+			}
+			if m.viewMode == "overview" && m.nodes != nil {
+				kinds := []string{"", "function", "method", "struct", "interface", "class", "type", "const", "var", "import", "interface_method"}
+				for i, k := range kinds {
+					if k == m.filterKind {
+						delta := 1
+						if key == "shift+tab" {
+							delta = -1
+						}
+						m.filterKind = kinds[(i+delta+len(kinds))%len(kinds)]
+						break
+					}
 				}
-				symLine := fmt.Sprintf("    %s %s %s :%d",
-					connector, kindIcon, sym.Name, sym.Line)
-				sb.WriteString(graphSymbolStyle.Render(symLine))
-				sb.WriteString("\n")
+				cmd = m.filter()
 			}
 		}
 	}
-
-	sb.WriteString("\n")
-	footer := keyFooter([]string{"[↑/↓] Navigate", "[Enter] Expand", "[D] Detail", "[/] Search", "[Tab] Filter", "[Q/Esc] Back"}, width)
-	sb.WriteString(graphFooterStyle.Render(footer))
-
-	return sb.String()
+	return m, cmd
 }
 
-// keyFooter lays key hints out in rows of at most width cells, two spaces
-// apart, each row indented one space: a narrow terminal gets a second row
-// instead of a cut hint.
-func keyFooter(items []string, width int) string {
+func (m GraphModel) heading() (string, []string) {
+	title, hints := "CODE GRAPH", []string{"[↑/↓] Navigate", "[Enter] Expand", "[D] Detail", "[/] Search", "[Tab] Filter", "[M] Map", "[R] Refresh", "[Q/Esc] Back"}
+	switch m.viewMode {
+	case "detail":
+		title = "CALL GRAPH"
+		hints = []string{"[↑/↓] Scroll", "[T] Test callers", "[S] Source", "[Tab] Link", "[Enter] Open", "[Esc] Back", "[Q] Chat"}
+	case "map":
+		title = "FILE MAP"
+		hints = []string{"[↑/↓] File", "[T] Tests", "[PgUp/PgDn] Page", "[Tab] Link", "[Enter] Open", "[Esc] Back", "[Q] Chat"}
+	case "source":
+		title = "SOURCE"
+		hints = []string{"[↑/↓] Scroll", "[PgUp/PgDn] Page", "[Esc] Calls", "[Q] Chat"}
+	default:
+		if m.searching {
+			hints = []string{"[Enter/Esc] End search"}
+		} else if m.expanded {
+			hints = []string{"[↑/↓] Symbol", "[Enter] Calls", "[Esc] Files", "[Q] Chat"}
+		}
+	}
+	return title, hints
+}
+
+func (m GraphModel) View() string {
+	w, h := max(1, m.width), max(1, m.height)
+	title, hints := m.heading()
+	right := graphCount(len(m.nodes), "file")
+	if m.state != codegraph.IndexBuilt && m.idx != nil {
+		right = indexStateLabel(m.state)
+	}
+	if m.pending != nil {
+		right = chrome("Loading…")
+	}
+	if m.idx != nil && w >= 64 {
+		// Reserve status and file counts before including the workspace.
+		workspace := termsafe.Line(m.idx.WorkspaceName())
+		space := w - lipgloss.Width(title) - lipgloss.Width(right) - 26
+		if space >= 8 {
+			right = elideLeft(workspace, space) + chrome("   ·   ") + right
+		}
+	}
+	footer := strings.Split(m.footer(hints), "\n")
+	footer = footer[:min(len(footer), max(0, h-4))]
+	n := max(0, h-3-len(footer))
+	warn := m.freshness != "" && m.state == codegraph.IndexBuilt && n > 1
+	if warn {
+		n--
+	}
+	var body []string
+	switch {
+	case m.err != nil:
+		body = []string{" " + termsafe.Line(m.err.Error()), " R to refresh"}
+	case m.viewMode == "map":
+		body = m.fileMap(w, n)
+	case m.viewMode == "detail":
+		body = m.calls(w, n)
+	case m.viewMode == "source":
+		body = m.source(w, n)
+	default:
+		body = m.overview(w, n)
+	}
+	lines := strings.Split(panelHeading(title, right, w), "\n")
+	if warn {
+		lines = append(lines, graphHotStyle.Render(fitWidth(" "+m.freshness, w)))
+	}
+	for _, l := range body[:min(n, len(body))] {
+		lines = append(lines, fitWidth(l, w))
+	}
+	for len(lines) < h-len(footer)-1 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, panelRule(w))
+	for _, f := range footer {
+		lines = append(lines, fitWidth(f, w))
+	}
+	return strings.Join(lines[:min(h, len(lines))], "\n")
+}
+
+func graphPair(a, b string, w int) string {
+	if lipgloss.Width(b)+4 >= w {
+		return padRight(a, w)
+	}
+	return padRight(a, w-lipgloss.Width(b)) + b
+}
+
+func (m GraphModel) overview(w, n int) []string {
+	filter := termsafe.Line(m.searchQuery)
+	if m.searching {
+		filter += "_"
+	}
+	if filter != "" {
+		filter = "/" + filter + "  "
+	}
+	if m.filterKind != "" {
+		filter += m.filterKind + "  "
+	}
+	var rows []string
+	if filter != "" || len(m.matches) == 0 {
+		count := graphCount(len(m.matches), "match")
+		rows = append(rows, "  "+graphFilterStyle.Render(elideLeft(filter, w-2-len(count)))+graphNodeStyle.Render(count))
+	}
+	if len(m.matches) == 0 {
+		if m.pending == nil {
+			rows = append(rows, " No matching files. Clear filters or run /index update.")
+		}
+		return rows
+	}
+	bars := 0
+	if w >= 82 {
+		bars = 18
+	}
+	col := max(1, w-24-bars)
+	if w < 36 {
+		col = max(1, w-3)
+	}
+	if n-len(rows) >= 2 {
+		header := "   " + padRight("File", col)
+		if w >= 36 {
+			header += fmt.Sprintf("%7s%7s%7s", "Syms", "In", "Out")
+		}
+		if bars > 0 {
+			header += "  In + out"
+		}
+		rows = append(rows, panelMuted.Render(header))
+	}
+	// Reserve one file row plus a separator and selected file label.
+	// Give spare file rows to symbols on short lists.
+	room := max(0, n-len(rows)-2)
+	preview := min(6, room/2)
+	if m.expanded {
+		preview = max(0, room-1)
+	}
+	count := min(len(m.matches), max(1, room-preview))
+	preview = max(0, room-count)
+	start := max(0, min(m.cursor-count/2, len(m.matches)-count))
+	top := m.nodes[m.matches[0]]
+	for j, index := range m.matches[start : start+count] {
+		f := m.nodes[index]
+		num := f.Count
+		if m.filterKind != "" {
+			num = f.Kinds[m.filterKind]
+		}
+		path := padRight(elideLeft(termsafe.Line(f.File), col), col)
+		values := ""
+		if w >= 36 {
+			values = fmt.Sprintf("%7d%7d%7d", num, f.In, f.Out)
+		}
+		bar := ""
+		if bars > 0 {
+			size := 0
+			if degree := f.In + f.Out; degree > 0 {
+				size = max(1, (bars-2)*degree/max(1, top.In+top.Out))
+			}
+			bar = "  " + strings.Repeat(chrome("█"), size)
+		}
+		if j+start == m.cursor {
+			rows = append(rows, panelFocus(path+values+bar, w))
+			continue
+		}
+		style := graphNodeStyle
+		if f.In+f.Out > 20 {
+			style = graphHotStyle
+		}
+		rows = append(rows, style.Render("   "+path)+panelKey.Render(values)+graphSymbolStyle.Render(bar))
+	}
+	if preview == 0 || len(m.symbols) == 0 {
+		return rows
+	}
+	f := m.nodes[m.matches[m.cursor]]
+	total := graphCount(len(m.symbols), "symbol") + "  "
+	name := elideLeft(termsafe.Line(f.File), w-len(total)-4)
+	rows = append(rows, "", graphPair(graphHotStyle.Render("  "+name), panelMuted.Render(total), w))
+	first := max(0, min(m.symbol-preview/2, len(m.symbols)-preview))
+	for i, s := range m.symbols[first:min(len(m.symbols), first+preview)] {
+		kind := termsafe.Line(string(s.Kind))
+		if s.Kind == codegraph.SymbolInterfaceMethod {
+			kind = "iface fn"
+		}
+		prefix, style, number := "    ", graphHotStyle, panelMuted
+		if first+i == m.symbol {
+			prefix, style, number = panelAccent.Render(chrome("  › ")), panelKey, panelAccent
+		}
+		if w >= 32 {
+			prefix += style.Render(padRight(kind, 10))
+		}
+		name := panelLabel.Render(termsafe.Line(codegraph.DisplayName(s)))
+		rows = append(rows, graphPair(prefix+name, number.Render(fmt.Sprintf(" %d  ", s.Line)), w))
+	}
+	return rows
+}
+
+func (m GraphModel) footer(items []string) string {
+	width := max(1, m.width)
+	// Keep the most useful overview controls on a single row on small
+	// screens. Deeper views still wrap their full navigation hints.
+	if width < 64 && m.viewMode == "overview" && !m.searching && !m.expanded {
+		return panelKeys("↑↓ move|D detail|/ find|M map|Esc back", width)
+	}
 	var rows []string
 	row := ""
 	for _, it := range items {
+		if key, action, ok := strings.Cut(it, "]"); ok {
+			it = panelKey.Render(chrome(key+"]")) + panelMuted.Render(action)
+		}
 		switch {
 		case row == "":
 			row = " " + it
@@ -408,141 +586,28 @@ func keyFooter(items []string, width int) string {
 	return strings.Join(rows, "\n")
 }
 
-// renderDetail shows the selected node with its connections.
-func (m GraphModel) renderDetail() string {
-	if m.detailIdx >= len(m.nodes) {
-		return graphHeaderStyle.Render("Invalid node selection")
-	}
-
-	node := m.nodes[m.detailIdx]
-	var sb strings.Builder
-	width := m.width
-	if width < 40 {
-		width = 80
-	}
-
-	// Header
-	header := fmt.Sprintf(" %s %s %s", glitchChar(2), node.File, glitchChar(3))
-	sb.WriteString(graphHeaderStyle.Width(width).Render(header))
-	sb.WriteString("\n")
-	sb.WriteString(graphBarStyle.Render(strings.Repeat("▀", width)))
-	sb.WriteString("\n\n")
-
-	// Stats
-	sb.WriteString(graphFilterStyle.Render(fmt.Sprintf("  Symbols: %d  │  Outgoing: %d  │  Incoming: %d",
-		len(node.Symbols), node.OutEdges, node.InEdges)))
-	sb.WriteString("\n\n")
-
-	// Symbols list
-	sb.WriteString(graphHotStyle.Render("  Symbols:"))
-	sb.WriteString("\n")
-	for i, sym := range node.Symbols {
-		if i >= 30 {
-			sb.WriteString(graphMutedStyle.Render(fmt.Sprintf("    ... and %d more", len(node.Symbols)-30)))
-			sb.WriteString("\n")
-			break
-		}
-		icon := symbolIcon(string(sym.Kind))
-		line := fmt.Sprintf("    %s %s %s :%d", icon, sym.Name, graphMutedStyle.Render(string(sym.Kind)), sym.Line)
-		sb.WriteString(graphSymbolStyle.Render(line))
-		sb.WriteString("\n")
-	}
-
-	// Connected packages (from edges)
-	sb.WriteString("\n")
-	sb.WriteString(graphHotStyle.Render("  Package Connections:"))
-	sb.WriteString("\n")
-
-	// Find this file's package
-	filePkg := ""
-	for _, sym := range node.Symbols {
-		if sym.Package != "" {
-			filePkg = sym.Package
-			break
+func graphCount(n int, noun string) string {
+	if n != 1 {
+		if noun == "match" {
+			noun += "es"
+		} else {
+			noun += "s"
 		}
 	}
-
-	connCount := 0
-	if filePkg != "" {
-		for _, edge := range m.edges {
-			if edge.SourceFile == filePkg {
-				sb.WriteString(graphSymbolStyle.Render(fmt.Sprintf("    → %s (%d calls)", edge.TargetFile, edge.Count)))
-				sb.WriteString("\n")
-				connCount++
-			} else if edge.TargetFile == filePkg {
-				sb.WriteString(graphSymbolStyle.Render(fmt.Sprintf("    ← %s (%d calls)", edge.SourceFile, edge.Count)))
-				sb.WriteString("\n")
-				connCount++
-			}
-		}
-	}
-	if connCount == 0 {
-		sb.WriteString(graphMutedStyle.Render("    No cross-package connections"))
-		sb.WriteString("\n")
-	}
-
-	sb.WriteString("\n")
-	sb.WriteString(graphFooterStyle.Render(" [Q/Esc] Back to overview"))
-
-	return sb.String()
+	return fmt.Sprintf("%d %s", n, noun)
 }
 
-func symbolIcon(kind string) string {
-	switch kind {
-	case "function":
-		return "ƒ"
-	case "method":
-		return "λ"
-	case "struct":
-		return "◆"
-	case "class":
-		return "◈"
-	case "interface":
-		return "◇"
-	case "type":
-		return "τ"
-	case "const":
-		return "π"
-	case "var":
-		return "ν"
-	case "import":
-		return "⇢"
-	default:
-		return "·"
-	}
-}
-
-// Corrupted-theme graph styles
+// Navigation also has a pointer and labels for monochrome terminals.
 var (
-	graphHeaderStyle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(lipgloss.Color("#ff4da6")).
-				Background(lipgloss.Color("#1a1a2e"))
-
-	graphBarStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#3a2555"))
-
-	graphNodeStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#b8afc8"))
-
-	graphCursorStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#ff4da6")).
-				Bold(true).
-				Background(lipgloss.Color("#1a1a2e"))
-
-	graphHotStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#c084fc")).
-			Bold(true)
-
-	graphSymbolStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#8b5cf6"))
-
-	graphMutedStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#7a7085"))
-
-	graphFilterStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#00d4ff"))
-
-	graphFooterStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#5a4575"))
+	graphHeaderStyle = lipgloss.NewStyle().Bold(true).Foreground(ColorAccentLight).Background(ColorSurface)
+	graphBarStyle    = lipgloss.NewStyle().Foreground(ColorBorder)
+	graphNodeStyle   = lipgloss.NewStyle().Foreground(ColorTextSecondary)
+	graphValueStyle  = lipgloss.NewStyle().Foreground(ColorText)
+	graphCursorStyle = lipgloss.NewStyle().Foreground(ColorAccentLight).Bold(true).Background(ColorSelectionFill)
+	graphHotStyle    = lipgloss.NewStyle().Foreground(ColorPurpleNeon).Bold(true)
+	graphSymbolStyle = lipgloss.NewStyle().Foreground(ColorPurple)
+	graphFilterStyle = lipgloss.NewStyle().Foreground(ColorGraphHighlight)
+	graphLinkStyle   = lipgloss.NewStyle().Foreground(ColorGraphHighlight).Background(ColorSurfaceElevated).Bold(true)
+	graphCoreStyle   = lipgloss.NewStyle().Foreground(ColorGraphCore)
+	graphKeyStyle    = lipgloss.NewStyle().Foreground(ColorAccentLight)
 )

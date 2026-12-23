@@ -66,7 +66,7 @@ func TestSafeAfterAnotherEndpointDoesNotRestoreAStaleSnapshot(t *testing.T) {
 	c := newSnapshotClient()
 	m := newAuditApp(t, c, 120, 40)
 	m = auditSend(t, m, "/nsfw")
-	m, _ = m.switchEndpoint("grok")
+	m, _, _ = m.switchEndpoint("grok")
 	assert.Nil(t, m.safe)
 	m = auditSend(t, m, "/safe")
 	assert.Equal(t, 0, c.restored)

@@ -63,14 +63,26 @@ func NewContextTracker(session *Session, model string, contextLimitOverride ...i
 		CurrentTokens:     currentTokens,
 		PromptTokens:      promptTokens,
 		CompletionTokens:  completionTokens,
-		WarnThreshold:     0.75,
-		CautionThreshold:  0.85,
-		CriticalThreshold: 0.95,
+		WarnThreshold:     ctxmgr.Warn,
+		CautionThreshold:  ctxmgr.Caution,
+		CriticalThreshold: ctxmgr.Critical,
 		LastWarningLevel:  "ok",
 		CompactionCount:   0,
 		TruncationCount:   0,
 		Budget:            budget,
 	}
+}
+
+// FollowModel keeps the compaction budget and visible usage on the same
+// window when a model changes or a catalog refresh finishes.
+func (ct *ContextTracker) FollowModel(model string, limit int) {
+	if limit <= 0 || ct.Model == model && ct.MaxTokens == limit {
+		return
+	}
+	ct.Model = model
+	ct.MaxTokens = limit
+	ct.Budget = ctxmgr.NewTokenBudget(limit, 0, 0)
+	ct.Budget.SetHistoryTokens(ct.CurrentTokens)
 }
 
 // UpdateTokens updates token counts from API response.
@@ -125,7 +137,7 @@ func (ct *ContextTracker) GetWarningLevel() string {
 
 // ShouldCompact returns true if auto-compaction should be triggered.
 func (ct *ContextTracker) ShouldCompact() bool {
-	return ct.GetUsagePercentage() >= 0.80
+	return ct.GetUsagePercentage() >= ctxmgr.Reactive
 }
 
 // GetRemainingTokens returns the number of tokens remaining before limit.

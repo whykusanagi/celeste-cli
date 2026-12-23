@@ -135,6 +135,15 @@ func migrateFile(path string, data []byte) []byte {
 	// explicit save, so a crash mid-write must never leave a truncated,
 	// unparseable config behind (review finding, #144 W6b). The write keeps
 	// the file's mode and lands on a symlink's target, not the link (I3).
+	unlock, lockErr := credentialLock()
+	if lockErr != nil {
+		return out
+	}
+	defer unlock()
+	// Do not restore plaintext from an old read after a concurrent migration.
+	if current, readErr := os.ReadFile(path); readErr == nil && !bytes.Equal(current, data) {
+		return current
+	}
 	err := errReadOnly
 	if !readOnlyFile(path) { // the rename would replace a read-only file anyway
 		err = atomicfile.WriteKeepMode(path, out, 0o600)

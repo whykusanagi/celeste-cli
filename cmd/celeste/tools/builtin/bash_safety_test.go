@@ -67,7 +67,22 @@ func TestCheckDangerousCommand_SystemModification(t *testing.T) {
 }
 
 func TestCheckDangerousCommand_ForkBomb(t *testing.T) {
-	assert.NotEmpty(t, checkDangerousCommand(":(){ :|:& };:"))
+	for _, cmd := range []string{
+		":(){ :|:& };:",
+		"f(){ f|f& };f",
+		"bomb() { bomb | bomb & }; bomb",
+		"function b { b & b; }; b",
+		"function x() { x|x & }",
+	} {
+		assert.NotEmpty(t, checkDangerousCommand(cmd), cmd)
+	}
+	for _, cmd := range []string{
+		"f(){ echo hi | cat; }; f",       // pipes, doesn't recurse
+		"build() { make build; }; build", // recursion-free
+		"g(){ g; }; echo",                // recurses, no fan-out
+	} {
+		assert.Empty(t, checkDangerousCommand(cmd), cmd)
+	}
 }
 
 func TestCheckDangerousCommand_SafeCommands(t *testing.T) {

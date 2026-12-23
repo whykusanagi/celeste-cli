@@ -112,6 +112,14 @@ func openRegularFile(real string) (*os.File, error) {
 	return f, nil
 }
 
+// hardLinkError refuses a file with more than one hard link. Its other
+// names may be outside the workspace (a link to ~/.zshrc made by sandboxed
+// bash), and reading or rewriting it in place would go through them; the
+// tools that read and edit files refuse it instead (Aikido 806869894).
+func hardLinkError(real string) error {
+	return fmt.Errorf("%s has more than one hard link: celeste won't read or edit a file whose other names may be outside the workspace", filepath.Base(real))
+}
+
 // readFilePrefix reads at most n bytes of the regular file at real, and
 // reports its size (at least the bytes read).
 func readFilePrefix(real string, n int64) (data []byte, size int64, err error) {
@@ -121,6 +129,9 @@ func readFilePrefix(real string, n int64) (data []byte, size int64, err error) {
 	}
 	defer f.Close()
 	if info, err := f.Stat(); err == nil {
+		if hardLinked(real, info) {
+			return nil, 0, hardLinkError(real)
+		}
 		size = info.Size()
 	}
 	data, err = io.ReadAll(io.LimitReader(f, n))
@@ -237,8 +248,7 @@ func workspaceRoot(workspace, real string) (*os.Root, string, error) {
 // under the umask. real is the symlink-resolved path resolvePathReal
 // checked; a symlink found there now is replaced, not followed, and the
 // whole write goes through workspaceRoot. A file with several hard links
-// is rewritten in place instead, as editors do: a rename would leave its
-// other names holding the old content.
+// is refused (hardLinkError).
 func atomicWrite(workspace, real string, data []byte, perm os.FileMode) error {
 	root, rel, err := workspaceRoot(workspace, real)
 	if err != nil {
@@ -247,15 +257,7 @@ func atomicWrite(workspace, real string, data []byte, perm os.FileMode) error {
 	defer root.Close()
 	fi, lerr := root.Lstat(rel)
 	if lerr == nil && hardLinked(real, fi) {
-		f, err := root.OpenFile(rel, os.O_WRONLY|os.O_TRUNC|oNoFollow, 0)
-		if err != nil {
-			return err
-		}
-		_, err = f.Write(data)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		return err
+		return hardLinkError(real)
 	}
 	if errors.Is(lerr, os.ErrNotExist) {
 		// Create a new file first, so its mode is perm under the umask as
@@ -338,4 +340,33 @@ func positionalFile(name string) string {
 		return "./" + name
 	}
 	return name
+}
+
+// ReadSnapshotFile applies the file tools' no-follow, regular-file and
+// hard-link checks to a canonical workspace path for a managed review.
+func ReadSnapshotFile(workspace, rel string, limit int64) ([]byte, error) {
+	if !filepath.IsLocal(rel) {
+		return nil, errors.New("nonlocal snapshot file")
+	}
+	return readFileNoFollow(filepath.Join(workspace, rel), limit)
+}
+
+// CommitSnapshotPatch checks the same protected files and no-follow write
+// boundary as patch_file, with a caller-bound, exact preimage. Never fuzz.
+func CommitSnapshotPatch(ws, path, before, after string) error {
+	if !filepath.IsLocal(path) || before == after {
+		return errors.New("invalid snapshot patch")
+	}
+	target, real, err := resolvePathReal(ws, path, true)
+	if err != nil || target != real {
+		return errors.New("patch target changed")
+	}
+	if _, err = guardProtectedWrite(target); err != nil {
+		return err
+	}
+	data, err := readFileNoFollow(real, maxEditBytes)
+	if err != nil || string(data) != before {
+		return errors.New("preimage changed")
+	}
+	return writeFileFunc(ws, real, []byte(after), 0644)
 }

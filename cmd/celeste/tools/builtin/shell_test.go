@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 )
 
 func TestRunShellBlocksTheDenylistBeforeRunning(t *testing.T) {
@@ -41,5 +43,34 @@ func TestRunShellReportsAnExitCode(t *testing.T) {
 	res := RunShell(context.Background(), ShellOptions{Dir: t.TempDir(), Command: "echo out; echo err >&2; exit 3", Timeout: 5 * time.Second})
 	if res.ExitCode != 3 || res.Err != nil || res.TimedOut || res.Output != "out\nerr\n" {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+// Model-run bash must not see GOOGLE_APPLICATION_CREDENTIALS: it names a
+// credentials file the model could read and send anywhere.
+func TestRunShellDropsGoogleCredentialsFromTheEnvironment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh")
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/secret/sa.json")
+	t.Setenv("CELESTE_TEST_KEEP", "kept")
+	cmd := `echo "[$GOOGLE_APPLICATION_CREDENTIALS][$CELESTE_TEST_KEEP]"`
+	res := RunShell(context.Background(), ShellOptions{Dir: t.TempDir(), Command: cmd, Timeout: 5 * time.Second})
+	if res.Output != "[][kept]\n" {
+		t.Fatalf("inherited env: %q", res.Output)
+	}
+	env := []string{"GOOGLE_APPLICATION_CREDENTIALS=/x", "CELESTE_TEST_KEEP=kept"}
+	res = RunShell(context.Background(), ShellOptions{Dir: t.TempDir(), Command: cmd, Env: env, Timeout: 5 * time.Second})
+	if res.Output != "[][kept]\n" {
+		t.Fatalf("explicit env: %q", res.Output)
+	}
+}
+
+func TestShellPowerShellGuardBeforeExecution(t *testing.T) {
+	for _, script := range []string{"Remove-Item -Recurse tmp", "Clear-Disk", "Start-Process -Verb RunAs"} {
+		r := RunShell(context.Background(), ShellOptions{Command: script, Shell: shellrun.Selection{State: "ready", Dialect: "pwsh"}})
+		if r.Blocked == "" || r.ExitCode != -1 {
+			t.Errorf("missing guard for %q", script)
+		}
 	}
 }

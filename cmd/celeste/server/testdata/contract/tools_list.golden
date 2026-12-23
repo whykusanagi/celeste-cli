@@ -4,6 +4,13 @@
       "description": "Delegate a task to Celeste, an agentic AI assistant with her own persona and development capabilities.",
       "inputSchema": {
         "properties": {
+          "access": {
+            "description": "With mode agent, request a read-only snapshot review. Returns a live run_id and durable agent_run_id for local status.",
+            "enum": [
+              "review"
+            ],
+            "type": "string"
+          },
           "mode": {
             "default": "chat",
             "description": "Execution mode: chat for single turn, agent for multi-step autonomous work",

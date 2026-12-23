@@ -14,17 +14,20 @@ import (
 //	"3": non-Go symbols record the class they are declared in (Scope).
 //	"4": non-Go edges start at the method of their own class, and a
 //	    self/this call ends at one (Aikido review of #414).
+//	"5": Stable top-20 identifier selection for search signatures.
+//	"6": Python property accessors have separate symbols and call edges.
 const (
 	metaGraphVersion = "graph_version"
-	graphVersion     = "4"
+	graphVersion     = "6"
 	// metaEdgeScope records the rule name-based edges were resolved under.
-	// edgeScope "language": a name resolves only within the caller's
+	// A name resolves only within the caller's
 	// language (TS and JS together, C and C++ together). An index without
 	// it may hold edges that cross languages (G8 of #395); Update records
 	// the scope with the build_in_progress mark (RescopeGraph) and its
 	// recovery resolves the non-Go edges and reruns the Go pass once.
 	metaEdgeScope = "edge_scope"
-	edgeScope     = "language"
+	// Re-resolve previously cached Python constructor calls on update.
+	edgeScope = "language-python-ctor"
 	// metaGoModules holds goModFingerprint as of the last Go pass.
 	metaGoModules = "go_modules"
 	// metaBuildInProgress is set before a full build empties the graph and
@@ -47,6 +50,7 @@ const (
 // Go-sourced edge is rewritten, because a change in one package can move
 // edges that start in another.
 func (idx *Indexer) indexGo(ctx context.Context, goFiles []string, changed map[string]bool) error {
+	reportProgress(ctx, "Analyzing Go packages")
 	res, err := analyzeGo(ctx, idx.workspace, goFiles)
 	if err != nil {
 		return err
@@ -57,6 +61,7 @@ func (idx *Indexer) indexGo(ctx context.Context, goFiles []string, changed map[s
 		return err
 	}
 
+	reportProgress(ctx, "Indexing Go symbols")
 	resolutions := make(map[string]string, len(res.files))
 	parsed := make(map[string]bool, len(res.files))
 	for _, fr := range res.files {
@@ -76,23 +81,29 @@ func (idx *Indexer) indexGo(ctx context.Context, goFiles []string, changed map[s
 			return err
 		}
 		if changed != nil {
-			_ = idx.store.DeleteFileSymbols(fr.rel)
+			if err := idx.store.DeleteFileSymbols(fr.rel); err != nil {
+				return err
+			}
 		}
-		idx.storeFileSymbols(fr.rel, "go", fr.symbols)
-		idx.storeFileRecord(fr.rel, "go", fr.resolution)
+		if err := idx.storeFile(fr.rel, "go", fr.resolution, fr.symbols); err != nil {
+			return err
+		}
 	}
 	// A changed file that no longer parses loses its old symbols, as the
 	// per-file path always did; its file record is left stale so the next
 	// update retries it.
 	for rel := range changed {
 		if !parsed[rel] {
-			_ = idx.store.DeleteFileSymbols(rel)
+			if err := idx.store.DeleteFileSymbols(rel); err != nil {
+				return err
+			}
 		}
 	}
 	if err := idx.store.SetFileResolutions(resolutions); err != nil {
 		return err
 	}
 
+	reportProgress(ctx, "Resolving Go calls")
 	quals, err := idx.store.GoQualIDs()
 	if err != nil {
 		return err

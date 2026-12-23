@@ -15,6 +15,7 @@ import (
 // its tightening applies always, its loosening only once trusted). A nil
 // field keeps the default.
 type Sandbox struct {
+	Required *bool    `json:"required,omitempty"` // refuse commands without OS confinement
 	Enabled  *bool    `json:"enabled,omitempty"`  // run bash under the OS sandbox
 	Writable []string `json:"writable,omitempty"` // more writable directories (relative: to the workspace)
 	Network  *bool    `json:"network,omitempty"`  // false cuts the network
@@ -141,6 +142,10 @@ func mergeSandbox(profile, global *Sandbox) *Sandbox {
 	if profile != nil {
 		out = *profile
 	}
+	if out.Required == nil && global.Required != nil {
+		v := *global.Required
+		out.Required = &v
+	}
 	if out.Enabled == nil && global.Enabled != nil {
 		v := *global.Enabled
 		out.Enabled = &v
@@ -195,6 +200,10 @@ func cloneSandbox(s Sandbox) Sandbox {
 		v := *s.Enabled
 		s.Enabled = &v
 	}
+	if s.Required != nil {
+		v := *s.Required
+		s.Required = &v
+	}
 	if s.Network != nil {
 		v := *s.Network
 		s.Network = &v
@@ -207,7 +216,7 @@ func cloneSandbox(s Sandbox) Sandbox {
 
 func sandboxEqual(a, b Sandbox) bool {
 	eq := func(x, y *bool) bool { return (x == nil) == (y == nil) && (x == nil || *x == *y) }
-	if !eq(a.Enabled, b.Enabled) || !eq(a.Network, b.Network) || (a.Writable == nil) != (b.Writable == nil) || len(a.Writable) != len(b.Writable) {
+	if !eq(a.Required, b.Required) || !eq(a.Enabled, b.Enabled) || !eq(a.Network, b.Network) || (a.Writable == nil) != (b.Writable == nil) || len(a.Writable) != len(b.Writable) {
 		return false
 	}
 	for i := range a.Writable {

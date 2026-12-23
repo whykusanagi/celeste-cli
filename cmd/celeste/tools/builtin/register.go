@@ -5,6 +5,7 @@ import (
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/codegraph"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/sandbox"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/shellrun"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools"
 )
 
@@ -12,6 +13,11 @@ import (
 // tracker and snapshots are optional; pass nil to disable file checkpointing.
 // policy is bash's OS sandbox (2.0 W4); nil runs bash with the denylist alone.
 func RegisterAll(registry *tools.Registry, workspace string, configLoader ConfigLoader, tracker *checkpoints.FileTracker, snapshots *checkpoints.SnapshotManager, policy *sandbox.Policy) {
+	RegisterWithShell(registry, workspace, configLoader, tracker, snapshots, policy, shellrun.Selection{})
+}
+
+// RegisterWithShell binds the schema and executor to one session selection.
+func RegisterWithShell(registry *tools.Registry, workspace string, configLoader ConfigLoader, tracker *checkpoints.FileTracker, snapshots *checkpoints.SnapshotManager, policy *sandbox.Policy, shell shellrun.Selection) {
 	// Dev tools — available in Agent and Chat
 	if workspace != "" {
 		var readOpts []ReadFileOption
@@ -31,11 +37,29 @@ func RegisterAll(registry *tools.Registry, workspace string, configLoader Config
 			spliceOpts = append(spliceOpts, WithSpliceFileSnapshots(snapshots))
 		}
 
-		registry.RegisterWithModes(NewBashTool(workspace, policy), tools.ModeAgent, tools.ModeChat)
+		if shell.State == "" || shell.Ready() {
+			tool := NewBashTool(workspace, policy)
+			tool.shell = shell
+			if shell.Ready() {
+				tool.ToolDescription = "Run a command in " + shell.Dialect + " " + shell.Version + " from the workspace root. Return combined output."
+				if shell.PowerShell() {
+					tool.ToolDescription += " Use PowerShell syntax and cmdlets. The tool name bash is a compatibility identifier."
+				}
+				tool.ToolDescription += shellValidationHint
+			}
+			registry.RegisterWithModes(tool, tools.ModeAgent, tools.ModeChat)
+		}
 		registry.RegisterWithModes(NewReadFileTool(workspace, readOpts...), tools.ModeAgent, tools.ModeChat)
-		registry.RegisterWithModes(NewWriteFileTool(workspace, writeOpts...), tools.ModeAgent, tools.ModeChat)
-		registry.RegisterWithModes(NewPatchFileTool(workspace, patchOpts...), tools.ModeAgent, tools.ModeChat)
-		registry.RegisterWithModes(NewSpliceFileTool(workspace, spliceOpts...), tools.ModeAgent, tools.ModeChat)
+		writer := NewWriteFileTool(workspace, writeOpts...)
+		patcher := NewPatchFileTool(workspace, patchOpts...)
+		splicer := NewSpliceFileTool(workspace, spliceOpts...)
+		if shell.State == "" || shell.Ready() {
+			d := configuredDiagnostics(workspace, policy)
+			writer.diagnostics, patcher.diagnostics, splicer.diagnostics = d, d, d
+		}
+		registry.RegisterWithModes(writer, tools.ModeAgent, tools.ModeChat)
+		registry.RegisterWithModes(patcher, tools.ModeAgent, tools.ModeChat)
+		registry.RegisterWithModes(splicer, tools.ModeAgent, tools.ModeChat)
 		registry.RegisterWithModes(NewListFilesTool(workspace), tools.ModeAgent, tools.ModeChat)
 		registry.RegisterWithModes(NewSearchTool(workspace), tools.ModeAgent, tools.ModeChat)
 
@@ -48,7 +72,7 @@ func RegisterAll(registry *tools.Registry, workspace string, configLoader Config
 	}
 
 	// Skill tools that require config — Chat only
-	RegisterConfigTools(registry, configLoader)
+	RegisterConfigTools(registry, workspace, configLoader)
 
 	// Interactive question tool — only meaningful when a TUI ask bridge exists;
 	// degrades to an error result elsewhere.
@@ -81,6 +105,7 @@ func RegisterAll(registry *tools.Registry, workspace string, configLoader Config
 
 	// Memory tool — available in all modes with workspace
 	if workspace != "" {
+		registry.RegisterWithModes(NewRecallMemoryTool(workspace), tools.ModeAgent, tools.ModeChat)
 		registry.RegisterWithModes(NewSaveMemoryTool(workspace), tools.ModeAgent, tools.ModeChat)
 	}
 
@@ -94,7 +119,7 @@ func RegisterAll(registry *tools.Registry, workspace string, configLoader Config
 // (weather, tarot, twitch, youtube, upscale and the crypto tools), Chat only.
 // A nil loader registers nothing. RegisterAll calls it; the chat
 // calls it on top of loop.Setup's registry, which has no loader (2.0 F2d).
-func RegisterConfigTools(registry *tools.Registry, configLoader ConfigLoader) {
+func RegisterConfigTools(registry *tools.Registry, workspace string, configLoader ConfigLoader) {
 	if configLoader == nil {
 		return
 	}
@@ -102,19 +127,28 @@ func RegisterConfigTools(registry *tools.Registry, configLoader ConfigLoader) {
 	registry.RegisterWithModes(NewTarotTool(configLoader), tools.ModeChat)
 	registry.RegisterWithModes(NewTwitchTool(configLoader), tools.ModeChat)
 	registry.RegisterWithModes(NewYouTubeTool(configLoader), tools.ModeChat)
-	registry.RegisterWithModes(NewUpscaleImageTool(configLoader), tools.ModeChat)
-	RegisterCryptoTools(registry, configLoader)
+	registry.RegisterWithModes(NewUpscaleImageTool(workspace, configLoader), tools.ModeChat)
+	RegisterCryptoTools(registry, workspace, configLoader)
 }
 
-// RegisterCodeGraphTools registers code graph tools with the given indexer.
-// Called after the indexer is initialized during startup.
+// RegisterCodeGraphTools registers queries over a caller-maintained index.
 func RegisterCodeGraphTools(registry *tools.Registry, indexer *codegraph.Indexer) {
-	registry.RegisterWithModes(NewCodeSearchTool(indexer), tools.ModeAgent, tools.ModeChat)
-	registry.RegisterWithModes(NewCodeGraphTool(indexer), tools.ModeAgent, tools.ModeChat)
-	registry.RegisterWithModes(NewCodeSymbolsTool(indexer), tools.ModeAgent, tools.ModeChat)
-	registry.RegisterWithModes(NewCodeReviewTool(indexer), tools.ModeAgent, tools.ModeChat)
-	registry.RegisterWithModes(NewCodeImpactTool(indexer), tools.ModeAgent, tools.ModeChat)
-	registry.RegisterWithModes(NewCodeSnapshotTool(indexer), tools.ModeAgent, tools.ModeChat)
+	registerGraphTools(registry, indexer, nil)
+}
+
+// RegisterLiveCodeGraphTools lets normal root sessions refresh their
+// private cache. Concurrent calls wait for one refresh before querying.
+func RegisterLiveCodeGraphTools(registry *tools.Registry, indexer *codegraph.Indexer) {
+	registerGraphTools(registry, indexer, make(chan struct{}, 1))
+}
+
+func registerGraphTools(registry *tools.Registry, indexer *codegraph.Indexer, refresh chan struct{}) {
+	for _, tool := range []tools.Tool{
+		NewCodeSearchTool(indexer), NewCodeGraphTool(indexer), NewCodeSymbolsTool(indexer),
+		NewCodeReviewTool(indexer), NewCodeImpactTool(indexer), NewCodeSnapshotTool(indexer),
+	} {
+		registry.RegisterWithModes(sessionGraphTool{Tool: tool, indexer: indexer, refresh: refresh}, tools.ModeAgent, tools.ModeChat)
+	}
 }
 
 // RegisterCollectionsTools registers collections search if active collections exist.
@@ -125,8 +159,8 @@ func RegisterCollectionsTools(registry *tools.Registry, cfg *config.Config) {
 }
 
 // RegisterCryptoTools registers all crypto/blockchain tools.
-func RegisterCryptoTools(registry *tools.Registry, configLoader ConfigLoader) {
-	registry.RegisterWithModes(NewIPFSTool(configLoader), tools.ModeChat)
+func RegisterCryptoTools(registry *tools.Registry, workspace string, configLoader ConfigLoader) {
+	registry.RegisterWithModes(NewIPFSTool(workspace, configLoader), tools.ModeChat)
 	registry.RegisterWithModes(NewAlchemyTool(configLoader), tools.ModeChat)
 	registry.RegisterWithModes(NewBlockmonTool(configLoader), tools.ModeChat)
 	registry.RegisterWithModes(NewWalletSecurityTool(configLoader), tools.ModeChat)

@@ -235,3 +235,17 @@ func TestFitToolsMinimalTier(t *testing.T) {
 		t.Fatalf("the minimal tier lost the parameter's type: %v", p)
 	}
 }
+
+func TestFitToolsProjectMemoryAfterPinned(t *testing.T) {
+	defs := append(chatTools(), def("recall_memory", 120), def("save_memory", 120))
+	pinned := "mcp__srv__beta"
+	fit := FitTools(defs, 8192, chatSystem, []string{pinned})
+	for _, name := range []string{pinned, "save_memory", "recall_memory"} {
+		if !slices.Contains(names(fit.Defs), name) {
+			t.Errorf("missing %s in %v", name, names(fit.Defs))
+		}
+	}
+	if !fit.Reduced || HistoryBudget(8192, chatSystem+DefinitionTokens(fit.Defs)) < 8192/4 {
+		t.Fatal("expected reduced definitions with space for history")
+	}
+}

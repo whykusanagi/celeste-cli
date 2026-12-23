@@ -39,3 +39,25 @@ func TestIndexRebuildAndReset(t *testing.T) {
 	_, err = os.Stat(codegraph.IndexPath(ws))
 	assert.True(t, os.IsNotExist(err))
 }
+
+func TestIndexStatusJSON(t *testing.T) {
+	ws := indexTestWorkspace(t)
+	idx, err := codegraph.NewIndexer(ws, filepath.Join(t.TempDir(), "g.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idx.Close() })
+	var out bytes.Buffer
+	require.NoError(t, writeIndexStatus(&out, idx))
+	assert.Contains(t, out.String(), `"state":"missing"`)
+	out.Reset()
+	require.NoError(t, idx.Update())
+	require.NoError(t, writeIndexStatus(&out, idx))
+	assert.Contains(t, out.String(), `"state":"built"`)
+	assert.Contains(t, out.String(), `"go_typed":`)
+	assert.Contains(t, out.String(), `"state":"current"`)
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "new.py"), []byte("def added(): pass\n"), 0600))
+	out.Reset()
+	require.NoError(t, writeIndexStatus(&out, idx))
+	assert.Contains(t, out.String(), `"state":"stale"`)
+	assert.Contains(t, out.String(), `"added":1`)
+	assert.NotContains(t, out.String(), "\x1b")
+}

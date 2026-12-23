@@ -36,7 +36,7 @@ func TestMenuExitQuits(t *testing.T) {
 // typeahead cannot complete.
 func TestTypeaheadOffersEveryDispatchedName(t *testing.T) {
 	for _, clauses := range [][][]string{
-		switchCaseNames(t, "app.go", "cmd.Name"),
+		switchCaseNames(t, "update_commands.go", "cmd.Name"),
 		switchCaseNames(t, "../commands/commands.go", "strings.ToLower(cmd.Name)"),
 	} {
 		for _, clause := range clauses {

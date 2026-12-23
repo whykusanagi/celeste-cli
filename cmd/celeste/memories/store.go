@@ -1,7 +1,6 @@
 package memories
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,17 +12,20 @@ import (
 
 // Store manages memory files on disk under a project-specific directory.
 type Store struct {
-	baseDir string // e.g. ~/.celeste/projects/<hash>/memories/
+	project, cwd string
+	baseDir      string // e.g. ~/.celeste/projects/<hash>/memories/
 }
 
 // NewStore creates a Store for the given project directory.
 // It derives a hash-based path under ~/.celeste/projects/<hash>/memories/.
 func NewStore(projectDir string) *Store {
-	homeDir, _ := os.UserHomeDir()
-	h := sha256.Sum256([]byte(projectDir))
-	hash := fmt.Sprintf("%x", h[:8])
-	base := filepath.Join(homeDir, ".celeste", "projects", hash, "memories")
-	return &Store{baseDir: base}
+	homeDir, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(homeDir) {
+		return &Store{}
+	}
+	root := projectRoot(projectDir)
+	base := filepath.Join(homeDir, ".celeste", "projects", projectHash(root), "memories")
+	return &Store{baseDir: base, project: root, cwd: projectDir}
 }
 
 // NewStoreWithBase creates a Store with an explicit base directory (useful for testing).
@@ -38,14 +40,32 @@ func (s *Store) BaseDir() string {
 
 // Save writes a memory to disk as a markdown file.
 func (s *Store) Save(memory *Memory) error {
-	if memory.Name == "" {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.save(memory)
+}
+
+func (s *Store) save(memory *Memory) error {
+	slug := sanitizeFilename(memory.Name)
+	if slug == "" || slug == "memory" {
 		return fmt.Errorf("memory name is required")
 	}
 	if err := privfs.MkdirAll(s.baseDir); err != nil {
 		return fmt.Errorf("failed to create memories directory: %w", err)
 	}
 	path := filepath.Join(s.baseDir, sanitizeFilename(memory.Name)+".md")
-	return atomicfile.Write(path, memory.Serialize(), privfs.FilePerm)
+	idx, err := LoadIndex(filepath.Join(s.baseDir, "MEMORY.md"))
+	if err != nil {
+		return err
+	}
+	if err = atomicfile.Write(path, memory.Serialize(), privfs.FilePerm); err != nil {
+		return err
+	}
+	_ = idx.Add(IndexEntry{Name: memory.Name, File: filepath.Base(path), Description: strings.Join(strings.Fields(memory.Description), " ")})
+	return idx.Save()
 }
 
 // Load reads a memory by name from disk.
@@ -60,9 +80,24 @@ func (s *Store) Load(name string) (*Memory, error) {
 
 // Delete removes a memory file by name.
 func (s *Store) Delete(name string) error {
+	if slug := sanitizeFilename(name); slug == "" || slug == "memory" {
+		return fmt.Errorf("invalid memory name")
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	path := filepath.Join(s.baseDir, sanitizeFilename(name)+".md")
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("failed to delete memory '%s': %w", name, err)
+	}
+	idx, err := LoadIndex(filepath.Join(s.baseDir, "MEMORY.md"))
+	if err != nil {
+		return err
+	}
+	if idx.Remove(name) == nil {
+		return idx.Save()
 	}
 	return nil
 }

@@ -47,7 +47,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 		if currentSession == nil {
 			return CommandResult{
 				Success:      false,
-				Message:      "❌ No active session to export",
+				Message:      "No active session to export",
 				ShouldRender: true,
 			}
 		}
@@ -61,7 +61,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 			if err != nil {
 				return CommandResult{
 					Success:      false,
-					Message:      fmt.Sprintf("❌ Failed to load session %d: %v", sessionID, err),
+					Message:      fmt.Sprintf("Failed to load session %d: %v", sessionID, err),
 					ShouldRender: true,
 				}
 			}
@@ -71,7 +71,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 			if currentSession == nil {
 				return CommandResult{
 					Success:      false,
-					Message:      "❌ No active session to export",
+					Message:      "No active session to export",
 					ShouldRender: true,
 				}
 			}
@@ -83,7 +83,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 		if parseErr != nil {
 			return CommandResult{
 				Success:      false,
-				Message:      fmt.Sprintf("❌ Invalid session ID: %s", args[0]),
+				Message:      fmt.Sprintf("Invalid session ID: %s", args[0]),
 				ShouldRender: true,
 			}
 		}
@@ -92,7 +92,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 		if err != nil {
 			return CommandResult{
 				Success:      false,
-				Message:      fmt.Sprintf("❌ Failed to load session %d: %v", sessionID, err),
+				Message:      fmt.Sprintf("Failed to load session %d: %v", sessionID, err),
 				ShouldRender: true,
 			}
 		}
@@ -101,7 +101,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 	} else {
 		return CommandResult{
 			Success:      false,
-			Message:      "❌ Usage: /export [format] or /export <id> [format]\n\nFormats: json, md, csv",
+			Message:      "Usage: /export [format] or /export <id> [format]\n\nFormats: json, md, csv",
 			ShouldRender: true,
 		}
 	}
@@ -111,7 +111,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 	if format != "json" && format != "md" && format != "markdown" && format != "csv" {
 		return CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Unsupported format: %s\n\nSupported formats: json, md, csv", format),
+			Message:      fmt.Sprintf("Unsupported format: %s\n\nSupported formats: json, md, csv", format),
 			ShouldRender: true,
 		}
 	}
@@ -126,7 +126,7 @@ func HandleExportCommand(args []string, currentSession *config.Session) CommandR
 	if err != nil {
 		return CommandResult{
 			Success:      false,
-			Message:      fmt.Sprintf("❌ Export failed: %v", err),
+			Message:      fmt.Sprintf("Export failed: %v", err),
 			ShouldRender: true,
 		}
 	}

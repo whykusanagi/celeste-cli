@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/secretstore"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tools/mcp"
 )
 
@@ -290,7 +291,7 @@ func (s *Server) serveSSE(ctx context.Context) error {
 	}
 
 	// Load or generate bearer token
-	token, err := loadOrCreateToken(s.config.TokenFile)
+	token, err := serverToken(s.config, secretstore.Keyring{}, true)
 	if err != nil {
 		return fmt.Errorf("token setup: %w", err)
 	}
@@ -309,7 +310,14 @@ func (s *Server) serveSSE(ctx context.Context) error {
 	}
 
 	log.Printf("[mcp-server] SSE transport starting on %s", bindAddr)
-	log.Printf("[mcp-server] Bearer token loaded (use ~/.celeste/server.token)")
+	switch {
+	case s.config.TokenKeychain:
+		log.Print("[mcp-server] SSE bearer loaded from OS keychain. Pipe celeste serve --token-stdout to a trusted local client.")
+	case s.config.TokenFile != "":
+		log.Print("[mcp-server] SSE bearer loaded from configured token file")
+	default:
+		log.Print("[mcp-server] Bearer token loaded (use ~/.celeste/server.token)")
+	}
 
 	// Start server in a goroutine and wait for context cancellation
 	errCh := make(chan error, 1)

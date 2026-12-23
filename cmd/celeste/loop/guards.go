@@ -34,10 +34,18 @@ func (g *guard) observe(sig string) bool {
 
 // batchSig includes arguments, so legitimate bulk work (distinct args) never
 // trips the identical-call guard; only a true stuck loop does.
-func batchSig(calls []llm.ToolCallResult) string {
+func batchSig(calls []llm.ToolCallResult, lists map[string]listCheck) string {
 	parts := make([]string, 0, len(calls))
 	for _, c := range calls {
-		parts = append(parts, c.Name+"("+c.Arguments+")")
+		args := c.Arguments
+		// Compare equivalent list filters without rewriting the actual call.
+		if _, ok := lists[c.Name]; ok {
+			if fields := stringFilters(args); fields != nil {
+				canonical, _ := json.Marshal(fields)
+				args = string(canonical)
+			}
+		}
+		parts = append(parts, c.Name+"("+args+")")
 	}
 	return strings.Join(parts, ",")
 }

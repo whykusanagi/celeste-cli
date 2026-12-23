@@ -1,11 +1,4 @@
-// TUI panel for the /persona command — personality slider controls.
-//
-// Displays 4 sliders (flirt, warmth, register, lewdness) + the R18
-// toggle. Users navigate with arrow keys (up/down to select slider,
-// left/right to adjust value) and press Enter to confirm or Esc to
-// cancel. Changes are persisted to ~/.celeste/slider.json on confirm.
-//
-// The panel also supports preset save/load and reset-to-default.
+// The persona panel saves modified values on close.
 package tui
 
 import (
@@ -19,10 +12,10 @@ import (
 
 // PersonaPanelModel is the bubbletea model for the /persona panel.
 type PersonaPanelModel struct {
-	sliders  *config.SliderConfig
-	cursor   int // which slider is selected (0-4: flirt, warmth, register, lewdness, r18)
-	width    int
-	modified bool
+	sliders       *config.SliderConfig
+	cursor        int // which slider is selected (0-4: flirt, warmth, register, lewdness, r18)
+	width, height int
+	modified      bool
 }
 
 // NewPersonaPanelModel creates a new persona panel loaded from disk.
@@ -47,6 +40,8 @@ func (m PersonaPanelModel) Sliders() *config.SliderConfig {
 // Update handles key events for the persona panel.
 func (m PersonaPanelModel) Update(msg tea.Msg) (PersonaPanelModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "up", "k":
@@ -116,26 +111,13 @@ func (m PersonaPanelModel) Modified() bool {
 
 // View renders the persona panel.
 func (m PersonaPanelModel) View() string {
-	w := m.width
-	if w < 40 {
-		w = 60
+	w, h := m.width, m.height
+	if w <= 0 {
+		w = 80
 	}
-
-	titleStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#d94f90")).
-		Bold(true)
-
-	mutedStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#7a7085"))
-
-	activeStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#d94f90")).
-		Bold(true)
-
-	labelStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#f0ecf8")).
-		Width(12)
-
+	if h <= 0 {
+		h = 24
+	}
 	anchorLabels := map[int][4]string{
 		0: {"professional", "playful", "flirty", "aggressive"},
 		1: {"cold", "polite", "warm", "affectionate"},
@@ -143,23 +125,16 @@ func (m PersonaPanelModel) View() string {
 		3: {"SFW", "suggestive", "explicit", "R18"},
 	}
 
-	var sb strings.Builder
-	sb.WriteString(titleStyle.Render("  ✨ Persona Sliders"))
-	sb.WriteString("\n")
-	sb.WriteString(mutedStyle.Render("  ↑↓ select  ←→ adjust  r reset  esc close"))
-	sb.WriteString("\n\n")
-
 	type sliderDef struct {
 		name  string
 		value int
-		idx   int
 	}
 
 	sliders := []sliderDef{
-		{"Flirt", m.sliders.Flirt, 0},
-		{"Warmth", m.sliders.Warmth, 1},
-		{"Speech", m.sliders.Register, 2},
-		{"Lewdness", m.sliders.Lewdness, 3},
+		{"Flirt", m.sliders.Flirt},
+		{"Warmth", m.sliders.Warmth},
+		{"Speech", m.sliders.Register},
+		{"Lewdness", m.sliders.Lewdness},
 	}
 
 	anchorDescs := map[int][4]string{
@@ -189,73 +164,78 @@ func (m PersonaPanelModel) View() string {
 		},
 	}
 
-	for i, s := range sliders {
-		cursor := "  "
-		style := labelStyle
-		if m.cursor == i {
-			cursor = "▸ "
-			style = labelStyle.Foreground(lipgloss.Color("#d94f90"))
-		}
-
-		// Render the slider bar
-		bar := renderSliderBar(s.value, m.cursor == i)
-
-		// Anchor label for current snap point
-		anchor := config.SnapToAnchor(s.value)
-		anchorLabel := anchorLabels[s.idx][anchor]
-
-		// Dim lewdness if R18 is off
-		if s.idx == 3 && !m.sliders.R18Enabled {
-			bar = mutedStyle.Render(renderSliderBarPlain(s.value))
-			anchorLabel = "locked (R18 off)"
-		}
-
-		sb.WriteString(fmt.Sprintf("%s%s %s  %s\n",
-			cursor,
-			style.Render(s.name),
-			bar,
-			mutedStyle.Render(anchorLabel),
-		))
-
-		// Show descriptor for the selected slider
-		if m.cursor == i {
-			desc := anchorDescs[s.idx][anchor]
-			if s.idx == 3 && !m.sliders.R18Enabled {
-				desc = "Enable R18 toggle below to unlock this slider"
-			}
-			sb.WriteString(fmt.Sprintf("                %s\n", mutedStyle.Render("↳ "+desc)))
-		}
-	}
-
-	// R18 toggle
-	sb.WriteString("\n")
-	r18Cursor := "  "
-	if m.cursor == 4 {
-		r18Cursor = "▸ "
-	}
-	r18Label := "○ OFF"
-	r18Style := mutedStyle
-	if m.sliders.R18Enabled {
-		r18Label = "● ON"
-		r18Style = activeStyle
-	}
-	r18Name := labelStyle.Render("R18 Toggle")
-	if m.cursor == 4 {
-		r18Name = labelStyle.Foreground(lipgloss.Color("#d94f90")).Render("R18 Toggle")
-	}
-	sb.WriteString(fmt.Sprintf("%s%s %s\n", r18Cursor, r18Name, r18Style.Render(r18Label)))
-
+	detail := "Settings"
 	if m.modified {
-		sb.WriteString("\n" + mutedStyle.Render("  Changes will be saved when you close the panel."))
+		detail = "Modified"
 	}
-
-	panelStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#8b5cf6")).
-		Padding(1, 2).
-		Width(w - 4)
-
-	return panelStyle.Render(sb.String())
+	rows := []string{}
+	if h >= 9 {
+		rows = append(rows, panelHeading("Persona", detail, w))
+	}
+	if h >= 13 {
+		rows = append(rows, "")
+	}
+	var desc string
+	label := func(i int, name string) string {
+		name = fmt.Sprintf("%-11s", name)
+		if m.cursor == i {
+			return panelAccent.Render(chrome(" › ") + name)
+		}
+		return "   " + panelLabel.Render(name)
+	}
+	for i, s := range sliders {
+		value := clampSlider(s.value)
+		anchor := config.SnapToAnchor(value)
+		hint := anchorLabels[i][anchor]
+		bar := renderSliderBar(value, m.cursor == i)
+		locked := i == 3 && !m.sliders.R18Enabled
+		if locked {
+			bar = panelMuted.Render(renderSliderBarPlain(value))
+			hint = "locked"
+		}
+		if w < 33 {
+			bar = fmt.Sprintf("%d/10", value)
+		}
+		rows = append(rows, fitWidth(label(i, s.name)+bar+"  "+panelMuted.Render(hint), w))
+		if h >= 20 {
+			rows = append(rows, "")
+		}
+		if m.cursor == i {
+			desc = anchorDescs[i][anchor]
+			if locked {
+				desc = "Enable R18 to unlock this slider."
+			}
+		}
+	}
+	state := "Off"
+	if m.sliders.R18Enabled {
+		state = "On"
+	}
+	rows = append(rows, fitWidth(label(4, "R18")+panelMuted.Render(state), w))
+	if m.cursor == 4 {
+		desc = "Switching off R18 resets Lewdness to zero."
+	}
+	if h >= 12 {
+		rows = append(rows, "")
+		for _, line := range descLines(desc, max(1, w-4), min(2, h-len(rows)-3)) {
+			rows = append(rows, fitWidth("   "+panelMuted.Render(line), w))
+		}
+	}
+	if h < 6 {
+		return fitWidth(rows[m.cursor], w)
+	}
+	for len(rows) < h-3 {
+		rows = append(rows, "")
+	}
+	if h >= 9 {
+		rows = append(rows, panelRule(w))
+	}
+	keys := "↑↓ select|←→ adjust|r reset|Esc save and close"
+	if w < 56 {
+		keys = "↑↓ move|←→ edit|r reset|Esc save"
+	}
+	rows = append(rows, panelKeys(keys, w))
+	return strings.Join(rows, "\n")
 }
 
 // renderSliderBar draws a visual slider bar [████░░░░░░] 7/10
@@ -263,18 +243,18 @@ func renderSliderBar(value int, active bool) string {
 	filled := value
 	empty := 10 - value
 
-	filledChar := "█"
-	emptyChar := "░"
+	filledChar := chrome("█")
+	emptyChar := chrome("░")
 
-	fillColor := lipgloss.Color("#8b5cf6")
+	fillColor := ColorPurple
 	if active {
-		fillColor = lipgloss.Color("#d94f90")
+		fillColor = ColorAccent
 	}
 
 	bar := lipgloss.NewStyle().Foreground(fillColor).Render(strings.Repeat(filledChar, filled))
-	bar += lipgloss.NewStyle().Foreground(lipgloss.Color("#3a3050")).Render(strings.Repeat(emptyChar, empty))
+	bar += lipgloss.NewStyle().Foreground(ColorBorderLight).Render(strings.Repeat(emptyChar, empty))
 
-	numStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f0ecf8")).Bold(true)
+	numStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	return fmt.Sprintf("[%s] %s", bar, numStyle.Render(fmt.Sprintf("%2d/10", value)))
 }
 
@@ -283,8 +263,8 @@ func renderSliderBarPlain(value int) string {
 	filled := value
 	empty := 10 - value
 	return fmt.Sprintf("[%s%s] %2d/10",
-		strings.Repeat("█", filled),
-		strings.Repeat("░", empty),
+		strings.Repeat(chrome("█"), filled),
+		strings.Repeat(chrome("░"), empty),
 		value,
 	)
 }

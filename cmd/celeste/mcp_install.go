@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/atomicfile"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/privfs"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/server"
 )
 
 // mcpServerName is the key celeste registers itself under in client configs.
@@ -70,9 +74,10 @@ func runMCPCommand(args []string) {
 // spawn path can never go stale on reinstall.
 func runMCPInstall(args []string) {
 	fs := flag.NewFlagSet("mcp install", flag.ExitOnError)
-	client := fs.String("client", "all", "which client(s): all|claude-desktop|claude-code|cursor|celeste-cli|codex")
+	client := fs.String("client", "all", "which client(s): all|claude-desktop|claude-code|cursor|celeste-cli|codex|agy")
 	dryRun := fs.Bool("dry-run", false, "print changes without writing")
 	port := fs.Int("port", 0, "if >0, configure SSE transport on this port instead of stdio")
+	workspace := fs.String("workspace", "", "directory the server works in (passed to celeste serve --workspace)")
 	_ = fs.Parse(args)
 
 	exe, err := resolveSelfPath()
@@ -90,9 +95,32 @@ func runMCPInstall(args []string) {
 	if *port > 0 {
 		serveArgs = []string{"serve", "--sse", "--port", strconv.Itoa(*port)}
 	}
+	if *workspace != "" {
+		ws, err := checkedDir(*workspace)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		if why := server.SensitiveWorkspace(ws); why != "" {
+			fmt.Fprintf(os.Stderr, "Warning: %s %s: agents can read everything under it, keys included\n", ws, why)
+		}
+		serveArgs = append(serveArgs, "--workspace", ws)
+	}
 
-	// Codex uses TOML, not JSON. Rather than take a TOML dependency for a rarely
-	// used target, print the block to paste. ponytail: revisit if Codex demand grows.
+	// These clients manage their own configuration. Print instructions only.
+	if *client == "agy" || *client == "antigravity" {
+		if *port != 0 {
+			fmt.Fprintln(os.Stderr, "The Antigravity setup command requires stdio. Omit --port.")
+			os.Exit(1)
+		}
+		line, err := agyCommand(exe, serveArgs, runtime.GOOS == "windows")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(line)
+		return
+	}
 	if *client == "codex" {
 		printCodexBlock(exe, serveArgs)
 		return
@@ -110,7 +138,7 @@ func runMCPInstall(args []string) {
 		targets = append(targets, c)
 	}
 	if len(targets) == 0 {
-		fmt.Fprintf(os.Stderr, "Unknown client %q. Valid: all, claude-desktop, claude-code, cursor, celeste-cli, codex\n", *client)
+		fmt.Fprintf(os.Stderr, "Unknown client %q. Valid: all, claude-desktop, claude-code, cursor, celeste-cli, codex, agy\n", *client)
 		os.Exit(1)
 	}
 
@@ -241,4 +269,21 @@ func printCodexBlock(exe string, serveArgs []string) {
 	fmt.Printf("Codex uses TOML. Add this to ~/.codex/config.toml:\n\n"+
 		"[mcp_servers.%s]\ncommand = %s\nargs = [%s]\n",
 		mcpServerName, strconv.Quote(exe), strings.Join(quoted, ", "))
+}
+
+// agyCommand emits a single command for a POSIX shell or Windows PowerShell.
+// Reject invisible controls and PowerShell's alternative quote characters.
+func agyCommand(exe string, args []string, powershell bool) (string, error) {
+	parts := []string{"agy", "mcp", "add", mcpServerName}
+	replacement := "'\\''"
+	if powershell {
+		replacement = "''"
+	}
+	for _, arg := range append([]string{exe}, args...) {
+		if arg == "" || !utf8.ValidString(arg) || termsafe.UnsafeRune(arg) >= 0 || (powershell && strings.ContainsAny(arg, "‘’‚‛“”„‟")) {
+			return "", errors.New("cannot safely print the Antigravity command for this path")
+		}
+		parts = append(parts, "'"+strings.ReplaceAll(arg, "'", replacement)+"'")
+	}
+	return strings.Join(parts, " "), nil
 }

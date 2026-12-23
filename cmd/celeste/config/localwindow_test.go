@@ -222,3 +222,10 @@ func (c *windowCache) wait(baseURL, model string) {
 		<-ch
 	}
 }
+
+func TestProbeVLLMMatchesLoadedModel(t *testing.T) {
+	srv, _ := localServer(t, map[string]any{"GET /v1/models": map[string]any{"data": []any{map[string]any{"id": "other", "max_model_len": 32000}, map[string]any{"id": "wanted", "max_model_len": 8192}}}})
+	if got := probe(t, srv.URL+"/v1", "wanted"); got != 8192 {
+		t.Fatal(got)
+	}
+}

@@ -15,11 +15,11 @@ import (
 
 // knownCommands is the authoritative list of slash commands for typeahead.
 var knownCommands = []string{
-	"agent", "agents", "clear", "collections", "compact", "config", "confirm",
-	"context", "costs", "diff", "effort", "endpoint", "export", "fork", "graph",
-	"grimoire", "handoff", "help", "image-model", "index", "init", "list-models",
+	"agent", "agents", "attach", "budget", "clear", "collections", "compact", "config", "confirm",
+	"context", "continue", "costs", "detach", "diff", "effort", "endpoint", "export", "fork", "graph",
+	"grimoire", "handoff", "help", "image-model", "index", "init", "limits", "links", "list-models",
 	"mcp", "memories", "menu", "model", "nsfw", "orch", "orchestrate", "persona",
-	"plan", "providers", "rewind", "safe", "session", "set-model", "skills",
+	"plan", "preview", "providers", "rewind", "run", "safe", "session", "set-model", "shell", "skills", "split",
 	"stats", "tools", "undo", "user", "voice",
 }
 
@@ -31,13 +31,19 @@ var (
 
 // knownSubcommands maps parent commands to their valid subcommands.
 var knownSubcommands = map[string][]string{
-	"index":   {"rebuild", "update", "snapshot", "diff", "impact"},
+	"index":   {"rebuild", "update", "snapshot", "diff", "impact", "tree", "status"},
 	"config":  {"set-key", "set-model", "set-url"},
 	"voice":   {"list", "set-key", "set-voice"},
 	"user":    {"reset"},
 	"session": {"new", "resume", "list", "clear", "merge", "info", "rename", "delete"},
 	"agent":   {"list-runs", "resume"}, // kill lives on /agents (W-A1)
-	"agents":  {"resume", "kill"},
+	"agents":  {"resume", "kill", "check"},
+	"attach":  {"--clipboard"},
+	"limits":  {"refresh"},
+	"links":   {"open"},
+	"run":     {"diff", "impact"},
+	"shell":   {"refresh"},
+	"split":   {"off"},
 	"plan":    {"off", "show", "help"},
 	"init":    {"agents"},
 }
@@ -86,26 +92,35 @@ func computeSuggestions(value string) []string {
 // InputModel wraps a textarea for multi-line input with word wrap,
 // command history, and slash-command typeahead.
 type InputModel struct {
-	textArea      textarea.Model
-	width         int
-	history       []string
-	historyIndex  int
-	tempInput     string    // Stores current input when browsing history
-	suggestions   []string  // Current typeahead matches
-	suggestionIdx int       // Which suggestion is highlighted; Tab completes it
-	charLimit     int       // Character limit (0: inputCharLimit), see input_limit.go
-	notice        string    // Why the last paste or key was not inserted
-	overflowAt    time.Time // When a burst last overflowed the limit (#358)
-	lastKeyAt     time.Time // When the last key arrived
-	used          int       // Characters in the input, an upper bound (-1: unknown)
-	burstBase     string    // The input before the current burst of keys
-	burstBaseOK   bool      // burstBase is the input this burst started from
-	burstRow      int       // The cursor's row at burstBase
-	burstCol      int       // The cursor's column at burstBase
-	burstPaste    bool      // A key of this burst carried several runes: a paste
-	deferView     bool      // A burst is landing: View may show the last render
-	redrawPending bool      // An inputRedrawMsg is on its way
-	rendered      *inputRender
+	multilinePaste  bool
+	textArea        textarea.Model
+	width           int
+	history         []string
+	historyIndex    int
+	tempInput       string    // Stores current input when browsing history
+	suggestions     []string  // Current typeahead matches
+	suggestionIdx   int       // Which suggestion is highlighted; Tab completes it
+	charLimit       int       // Character limit (0: inputCharLimit), see input_limit.go
+	notice          string    // Why the last paste or key was not inserted
+	overflowAt      time.Time // When a burst last overflowed the limit (#358)
+	capture         bool
+	captureBuffer   []rune
+	captureOverflow bool
+	captureRaw      bool
+	captureBreaks   int
+	pastedInfo      string
+	clipboard       *clipboardRequest
+	rapidText       int
+	lastKeyAt       time.Time // When the last key arrived
+	used            int       // Characters in the input, an upper bound (-1: unknown)
+	burstBase       string    // The input before the current burst of keys
+	burstBaseOK     bool      // burstBase is the input this burst started from
+	burstRow        int       // The cursor's row at burstBase
+	burstCol        int       // The cursor's column at burstBase
+	burstPaste      bool      // A key of this burst carried several runes: a paste
+	deferView       bool      // A burst is landing: View may show the last render
+	redrawPending   bool      // An inputRedrawMsg is on its way
+	rendered        *inputRender
 	// The held tail of an overflowed paste (K3), see input_tail.go.
 	tailArmed   bool      // No key has arrived since the overflow's burst ended
 	tailOpen    bool      // The burst's last key was not a rune run
@@ -129,7 +144,7 @@ func NewInputModel() InputModel {
 	ta.SetWidth(80)
 	ta.SetHeight(3) // 3 visible lines — expands visually with wrapping
 	ta.ShowLineNumbers = false
-	ta.Prompt = "❯ "
+	ta.Prompt = chrome("❯ ")
 	ta.FocusedStyle.CursorLine = lipgloss.NewStyle() // No highlight on current line
 	ta.FocusedStyle.Base = InputTextStyle
 	ta.FocusedStyle.Placeholder = InputPlaceholderStyle
@@ -166,6 +181,7 @@ func (m InputModel) Value() string {
 // SetValue sets the input text.
 func (m InputModel) SetValue(s string) InputModel {
 	m.textArea.SetValue(s)
+	m.multilinePaste = false
 	m.valueReplaced()
 	m.deferView = false
 	return m
@@ -191,8 +207,26 @@ func (m InputModel) Init() tea.Cmd {
 func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 	var cmd tea.Cmd
 
+	if k, ok := msg.(tea.KeyMsg); ok && k.Paste && k.Type == tea.KeyRunes && !m.capture {
+		k.Runes = []rune(normalizePasteBreaks(string(k.Runes)))
+		msg = k
+	}
 	switch msg := msg.(type) {
 	case clipboardPasteMsg:
+		if msg.request != nil && m.clipboard != msg.request {
+			return m, nil
+		}
+		m.clipboard = nil
+		m.rapidText = 0
+		if m.capture {
+			if msg.err != nil {
+				m.notice = "Clipboard unreadable"
+				return m, nil
+			}
+			m.stageText([]rune(msg.text))
+			return m, nil
+		}
+		msg.text = normalizePasteBreaks(msg.text)
 		if msg.err != nil {
 			m.notice = "Clipboard unreadable: " + msg.err.Error()
 			return m, nil
@@ -202,6 +236,7 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 			return m, nil
 		}
 		m.textArea.InsertString(msg.text)
+		m.notePaste(msg.text)
 		m.textArea, cmd = m.textArea.Update(msg) // scroll to the cursor
 		m.refreshSuggestions()
 		return m, cmd
@@ -221,6 +256,38 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		m.pastedInfo = ""
+		if !msg.Alt && !msg.Paste && (msg.Type == tea.KeyF6 || (m.capture && msg.Type == tea.KeyCtrlR)) {
+			if !m.capture {
+				m.clipboard = nil
+				m.deferView = false
+				m.capture = true
+				m.notice = "Paste mode"
+				return m, nil
+			}
+			return m.finishCapture(false)
+		}
+		if m.capture {
+			if msg.Paste {
+				m.stageText(msg.Runes)
+				return m, nil
+			}
+			switch msg.Type {
+			case tea.KeyEsc:
+				return m.finishCapture(true)
+			case tea.KeyCtrlV:
+				return m.requestClipboard()
+			case tea.KeyEnter:
+				m.stageText([]rune{'\r'})
+			case tea.KeyCtrlJ:
+				m.stageText([]rune{'\n'})
+			case tea.KeyTab:
+				m.stageText([]rune{'\t'})
+			default:
+				m.stageText(insertedRunes(msg))
+			}
+			return m, nil
+		}
 		var held bool
 		if m, held, cmd = m.settleTail(msg); held {
 			return m, cmd
@@ -245,7 +312,22 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 				return m, m.holdTail(msg.Runes, now)
 			}
 		}
+		// On consoles without paste markers, Enter and Tab can be part
+		// of the same text burst. Once recognized, latch until review:
+		// a slow frame mid-paste must never send the tail as commands.
+		if m.rawSeparator(msg, prevKeyAt, now) {
+			m.capture, m.captureRaw, m.deferView = true, true, false
+			m.clipboard = nil
+			return m.Update(msg)
+		}
 		runes := insertedRunes(msg)
+		if msg.Paste || msg.Alt || runes == nil {
+			m.rapidText = 0
+		} else if now.Sub(prevKeyAt) < sameReadGap {
+			m.rapidText += len(runes)
+		} else {
+			m.rapidText = len(runes)
+		}
 		if runes != nil && !msg.Paste {
 			if m.startsBurst(prevKeyAt, now) {
 				// A key that may start an unbracketed paste: remember
@@ -266,6 +348,9 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if msg.Paste && runes != nil {
+			m.notePaste(string(runes))
+		}
 		if isTextBurst(msg) || (runes != nil && !msg.Paste && !msg.Alt && inPaste) {
 			// Text, whatever it spells: the word "left" is not the Left
 			// key (#320), so it skips the textarea's key bindings too.
@@ -278,7 +363,7 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 		}
 		switch msg.String() {
 		case "ctrl+v":
-			return m, readClipboard
+			return m.requestClipboard()
 
 		case "tab":
 			// Complete with the highlighted suggestion
@@ -332,6 +417,7 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 					if m.historyIndex > 0 {
 						m.historyIndex--
 						m.textArea.SetValue(m.history[m.historyIndex])
+						m.multilinePaste = strings.Contains(m.history[m.historyIndex], "\n")
 						m.valueReplaced()
 					}
 				}
@@ -345,8 +431,10 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 					m.historyIndex++
 					if m.historyIndex == len(m.history) {
 						m.textArea.SetValue(m.tempInput)
+						m.multilinePaste = strings.Contains(m.tempInput, "\n")
 					} else {
 						m.textArea.SetValue(m.history[m.historyIndex])
+						m.multilinePaste = strings.Contains(m.history[m.historyIndex], "\n")
 					}
 					m.valueReplaced()
 				}
@@ -355,7 +443,7 @@ func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
 
 		case "esc":
 			// Clear input if non-empty, otherwise no-op
-			if strings.TrimSpace(m.textArea.Value()) != "" {
+			if m.textArea.Value() != "" {
 				m.textArea.Reset()
 				m.suggestions = nil
 				m.suggestionIdx = 0
@@ -404,6 +492,9 @@ func (m InputModel) View() string {
 		return m.rendered.view
 	}
 	inputView := m.textArea.View()
+	if m.pastedInfo != "" && m.notice == "" {
+		inputView = graphHotStyle.Render(fitWidth(m.pastedInfo, m.width)) + "\n" + inputView
+	}
 
 	// Render typeahead suggestions below input
 	var hintLine string

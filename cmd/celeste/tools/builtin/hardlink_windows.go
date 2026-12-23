@@ -9,8 +9,8 @@ import (
 
 const fileFlagOpenReparsePoint = 0x00200000
 
-// hardLinked reports a regular file with more than one name. A rename
-// would split it from its other names, so atomicWrite rewrites it in place.
+// hardLinked reports a regular file with more than one name. Its other
+// names may be outside the workspace, so the file tools refuse it.
 func hardLinked(path string, fi os.FileInfo) bool {
 	if !fi.Mode().IsRegular() {
 		return false

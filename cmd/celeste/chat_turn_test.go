@@ -885,3 +885,20 @@ func TestRunTurnDeliversThinkingBeforeTheReply(t *testing.T) {
 		t.Fatalf("thinking %q, reply %q", thinking.String(), text.String())
 	}
 }
+
+func TestRunTurnExplicitBudgetBeyondDefault(t *testing.T) {
+	var turns []fakeprovider.Turn
+	for i := 0; i < 27; i++ {
+		turns = append(turns, fakeprovider.Turn{ToolCalls: []fakeprovider.ToolCall{{ID: fmt.Sprintf("r%d", i), Name: "read_file", Args: fmt.Sprintf(`{"path":"f%d.txt"}`, i)}}})
+	}
+	srv := fakeprovider.NewOpenAI(t, turns...)
+	_, deps, _, ws := chatAppWithHooks(t, srv, func(string, string) {})
+	for i := range turns {
+		writeFile(t, ws, fmt.Sprintf("f%d.txt", i), fmt.Sprintf("value %d", i))
+	}
+	msgs := runTurnMsgs(t, deps.adapter, tui.TurnRequest{History: userTurn("inspect"), Tools: true, Run: 1, ChatBudget: 26})
+	done := msgs[len(msgs)-1].(tui.TurnDoneMsg)
+	if done.Stop != "cap" || len(srv.Requests()) != 26 || !strings.Contains(done.Notice, "/continue") {
+		t.Fatalf("requests=%d stop=%+v", len(srv.Requests()), done)
+	}
+}

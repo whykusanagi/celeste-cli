@@ -296,7 +296,8 @@ type Loop struct {
 	// a call to a registered tool the turn did not offer (another runtime
 	// mode's, or one hidden until find_tools activates it) is refused.
 	// nil: no restriction.
-	offered map[string]bool
+	offered    map[string]bool
+	listChecks map[string]listCheck
 	// Tool hooks run inside Tools (F0); the loop fires no hooks itself.
 	// SessionID names the spill directory for oversized results.
 	SessionID string
@@ -311,13 +312,14 @@ type Loop struct {
 	// run never overwrites an earlier spill. nil: counted per Loop.
 	SpillCounter *atomic.Int64
 
-	mu        sync.Mutex
-	steers    []string
-	events    chan Event
-	lastUsage *llm.TokenUsage // Run's goroutine only
-	spillSeq  int             // Run's goroutine only
-	unsynced  bool            // Run's goroutine only: an edit since the last History snapshot
-	gateMu    sync.Mutex      // serializes calls to Gate.Ask across a batch
+	mu            sync.Mutex
+	steers        []string
+	steerRevision uint64
+	events        chan Event
+	lastUsage     *llm.TokenUsage // Run's goroutine only
+	spillSeq      int             // Run's goroutine only
+	unsynced      bool            // Run's goroutine only: an edit since the last History snapshot
+	gateMu        sync.Mutex      // serializes calls to Gate.Ask across a batch
 }
 
 // Events returns the event stream. Call it before Run. Sends are unbuffered:

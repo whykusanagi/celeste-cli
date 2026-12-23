@@ -2,39 +2,42 @@
 // This file contains Lip Gloss styles using the corrupted-theme color palette.
 package tui
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"github.com/charmbracelet/lipgloss"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui/theme"
+)
 
 // Corrupted Theme Colors - Celeste Brand Identity
 // Aligned with whykusanagi.xyz corrupted voidpunk aesthetic
 var (
 	// Primary accent colors - magenta/pink corruption
-	ColorAccent     = lipgloss.Color("#d94f90") // Pink (signature)
-	ColorAccentGlow = lipgloss.Color("#ff4da6") // Bright pink glow
+	ColorAccent     = lipgloss.Color(theme.Hex("magenta2")) // Pink (signature)
+	ColorAccentGlow = lipgloss.Color("#ff4da6")             // Bright pink glow
 
 	// Purple gradient - abyss/void aesthetic
-	ColorPurple     = lipgloss.Color("#8b5cf6") // Primary purple
-	ColorPurpleNeon = lipgloss.Color("#c084fc") // Neon purple
-	ColorPurpleDeep = lipgloss.Color("#6b21a8") // Deep void purple
+	ColorPurple     = lipgloss.Color(theme.Hex("purple")) // Primary purple
+	ColorPurpleNeon = lipgloss.Color("#c084fc")           // Neon purple
+	ColorPurpleDeep = lipgloss.Color("#6b21a8")           // Deep void purple
 
 	// Cyan/blue accents - digital/glitch
 	ColorCyan      = lipgloss.Color("#00d4ff") // Bright cyan
 	ColorCyanLight = lipgloss.Color("#67e8f9") // Light cyan
 
 	// Background colors - deep void
-	ColorBgTertiary = lipgloss.Color("#1a1a2e") // Tertiary bg
-	ColorBgGlass    = lipgloss.Color("#1a1a2e") // Glassmorphic layer
+	ColorBgTertiary = lipgloss.Color(theme.Surface("surfaceElevated")) // Tertiary bg
+	ColorBgGlass    = lipgloss.Color(theme.Surface("surfaceElevated")) // Glassmorphic layer
 
 	// Text colors - high contrast
-	ColorText          = lipgloss.Color("#f5f1f8") // Primary text (bright)
-	ColorTextSecondary = lipgloss.Color("#b8afc8") // Secondary text
-	ColorTextMuted     = lipgloss.Color("#7a7085") // Muted text
-	ColorTextGlow      = lipgloss.Color("#ffffff") // Glowing text
+	ColorText          = lipgloss.Color(theme.Text)                // Primary text (bright)
+	ColorTextSecondary = lipgloss.Color(theme.TextSecondary)       // Secondary text
+	ColorTextMuted     = lipgloss.Color(theme.TextMuted)           // Muted text
+	ColorTextGlow      = lipgloss.Color(theme.Semantic("decoded")) // Glowing text
 
 	// Border colors - glassmorphic gradients
-	ColorBorder       = lipgloss.Color("#3a2555") // Primary border
-	ColorBorderLight  = lipgloss.Color("#5a4575") // Light border
-	ColorBorderGlow   = lipgloss.Color("#d94f90") // Glowing border
-	ColorBorderPurple = lipgloss.Color("#8b5cf6") // Purple border
+	ColorBorder       = lipgloss.Color(theme.Border)          // Primary border
+	ColorBorderLight  = lipgloss.Color(theme.BorderLight)     // Light border
+	ColorBorderGlow   = lipgloss.Color(theme.Hex("magenta2")) // Glowing border
+	ColorBorderPurple = lipgloss.Color(theme.Hex("purple"))   // Purple border
 
 	// Status colors
 	ColorSuccess = lipgloss.Color("#22c55e") // Green
@@ -43,6 +46,17 @@ var (
 
 	// Corruption/glitch colors
 	ColorCorrupt1 = lipgloss.Color("#ff4757") // Red corruption
+)
+
+// Data views mirror whykusanagi/corrupted-theme v0.4.0, src/css/variables.css
+// and src/lib/corrupted-graph.js. Leave the chat and reveal palette intact.
+var (
+	ColorAccentLight                    = lipgloss.Color(theme.AccentLight)
+	ColorSurface                        = lipgloss.Color(theme.Surface("surface"))
+	ColorSurfaceElevated                = lipgloss.Color(theme.Surface("surfaceElevated"))
+	ColorSelectionFill   lipgloss.Color = "#321c2d" // 16% --accent over --surface in sRGB
+	ColorGraphHighlight                 = lipgloss.Color(theme.Hex("cyan"))
+	ColorGraphCore                      = lipgloss.Color(theme.Semantic("corruption"))
 )
 
 // Base styles - reusable building blocks

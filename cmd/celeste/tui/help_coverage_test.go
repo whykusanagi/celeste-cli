@@ -80,7 +80,7 @@ func contains(list []string, s string) bool {
 // below covers the real dispatch tables (#313).
 func TestDispatchedCommandsAreKnown(t *testing.T) {
 	tables := map[string][][]string{
-		"app.go":               switchCaseNames(t, "app.go", "cmd.Name"),
+		"update_commands.go":   switchCaseNames(t, "update_commands.go", "cmd.Name"),
 		"commands/commands.go": switchCaseNames(t, "../commands/commands.go", "strings.ToLower(cmd.Name)"),
 	}
 	for file, clauses := range tables {
@@ -103,7 +103,7 @@ func TestDispatchedCommandsAreKnown(t *testing.T) {
 func TestHelpListsEveryKnownCommand(t *testing.T) {
 	names := append([]string(nil), knownCommands...)
 	for _, clauses := range [][][]string{
-		switchCaseNames(t, "app.go", "cmd.Name"),
+		switchCaseNames(t, "update_commands.go", "cmd.Name"),
 		switchCaseNames(t, "../commands/commands.go", "strings.ToLower(cmd.Name)"),
 	} {
 		for _, clause := range clauses {

@@ -216,7 +216,7 @@ func TestOrchestratorModalEscAndCtrlCDeny(t *testing.T) {
 			d.RunUntil(func(m tea.Model) bool { return m.(tui.AppModel).DebugPermissionPromptActive() }, 30*time.Second)
 			d.Send(key)
 			d.RunUntil(func(m tea.Model) bool {
-				return !m.(tui.AppModel).DebugPermissionPromptActive() && turnIdle(m) && !chatHas(m, "❌")
+				return !m.(tui.AppModel).DebugPermissionPromptActive() && turnIdle(m) && !chatHas(m, "Agent error:")
 			}, 30*time.Second)
 			if _, err := os.Stat(filepath.Join(ws, "out.txt")); err == nil {
 				t.Fatal("out.txt was written after the modal was dismissed")
@@ -279,7 +279,7 @@ func TestOrchestratorInterruptCancelsTheRun(t *testing.T) {
 	// arriving after Esc cancels its run then. The run's own EventError is
 	// ignored, since Esc already ended the turn.
 	m = d.RunUntil(func(tea.Model) bool { return d.pending == 0 }, 20*time.Second)
-	if !turnIdle(m) || chatHas(m, "❌") {
+	if !turnIdle(m) || chatHas(m, "Agent error:") {
 		t.Fatalf("the cancelled run's error reached the chat or reopened the turn: %v", chatMessages(m))
 	}
 }
