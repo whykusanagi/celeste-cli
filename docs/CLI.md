@@ -146,8 +146,8 @@ turns. Permission checks and spending limits still apply.
 
 Anthropic Claude reports input, output, cache reads and cache writes.
 OpenAI, Grok, Venice, Gemini, Vertex, OpenRouter and DigitalOcean can also
-return usage. Venice tool support depends on the model. When usage is missing,
-Celeste estimates the count. ElevenLabs voice has no chat token report.
+return usage. When usage is missing, Celeste estimates the count.
+ElevenLabs voice has no chat token report.
 
 ### Images and clipboard
 

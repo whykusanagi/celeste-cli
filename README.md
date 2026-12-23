@@ -65,8 +65,8 @@ Explicit `CGO_ENABLED=1` requires a working C compiler.
 
 ## First run
 
-Open the project you want to work on. Choose one provider. Enter keys at
-the hidden prompt so they stay out of shell history.
+Open your project and choose a provider. If it requires a key, enter it at
+the hidden prompt to keep it out of shell history.
 
 **Sakana AI (default)** uses Fugu.
 
@@ -149,6 +149,8 @@ From the shell, use `celeste revert <file>`. [Command reference](docs/CLI.md)
 
 Run this in the project root. A managed review uses your provider and
 read-only tools. It does not start a shell, repository hooks or MCP servers.
+For a named profile such as `local`, use `celeste -config local agent`
+in place of `celeste agent` in both examples.
 
 ```sh
 celeste agent --access review --goal "Review error handling in main.go" --output jsonl

@@ -69,43 +69,38 @@ decides, not the rest of the URL: `https://proxy.example.com/localhost/v1` is
 not local. The same rule picks the local timeouts, asks the server for its
 window and applies the 8192 fallback below.
 
-A proxy on the LAN or on an `.internal` or bare host name (LiteLLM, vLLM, a
-corporate gateway) detects as local too. Setup then does not ask for an API key,
-and a server that does not report its window gets the 8192 fallback, even when
-it serves a hosted model such as `gpt-4o`. For such a proxy, set both:
+### Connect a local server
 
-```bash
-celeste -config proxy config --set-key-stdin
-celeste -config proxy config --set-context-limit 128000
-```
+Start your server first. Replace the example address and `"local-qwen"`
+with its OpenAI-compatible base URL and the exact model ID it serves.
 
-```bash
+```sh
 celeste -config local config --set-url http://127.0.0.1:8080/v1
-celeste -config local config --set-key-stdin
-celeste -config local config --set-model <whatever your server expects>   # REQUIRED
+celeste -config local config --set-model "local-qwen"
+celeste -config local config --show
 ```
 
-`--set-model` is not optional. A new profile inherits the default profile's
-model, so skipping that line leaves your local server receiving a hosted
-model's name and returning 404. Confirm before you start:
+The first command creates the `local` profile. Set the model explicitly.
+Celeste skips model discovery for local servers because some list only
+embeddings. A mismatched model ID can cause a 404. For mlx-vlm, use the
+full path to the weights if the server expects a path.
 
-```bash
-celeste -config local config     # Model: must be YOUR model, not fugu
+**Only if your server requires a key**, run
+`celeste -config local config --set-key-stdin` and enter it at the prompt.
+Skip this command for a server without authentication.
+
+```sh
+celeste -config local chat
 ```
 
-`local` above is just a profile name; pick anything. There is no
-`--init local` template, the profile is created by the first `--set-*`.
+Keep `-config local` before the subcommand for later calls, including
+`celeste -config local agent`. Without it, Celeste selects the default profile.
 
-Two things differ from a hosted provider.
-
-**The model name is whatever your server wants.** celeste does not guess one and
-will not overwrite yours. mlx-vlm in particular wants the full filesystem path to
-the weights; give it a short name and it tries to fetch a HuggingFace repo by
-that name and returns 404.
-
-**`GET /v1/models` is not a reliable catalogue.** The mlx-vlm server advertises
-only its embedding model, not the chat model it has loaded, so `local` is
-registered with model listing disabled. Configure the model by hand.
+A gateway on a LAN or an internal hostname also counts as local, even
+when it forwards requests to a hosted model. If it needs authentication,
+use the key prompt above. If the gateway does not report its context
+window, set the model's actual limit. For a 128,000-token model, run
+`celeste -config local config --set-context-limit 128000`.
 
 **Reasoning models.** A model that reasons before it answers (qwen3,
 deepseek-r1) shows a thinking count in the status bar while it reasons. A
