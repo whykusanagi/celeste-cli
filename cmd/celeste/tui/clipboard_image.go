@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"time"
 )
@@ -29,70 +27,13 @@ function copyImage(board) {
 }
 `
 
-const windowsImageScript = `
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-$im = [Windows.Forms.Clipboard]::GetImage()
-if ($null -eq $im) { exit 1 }
-try {
-    if ([long]$im.Width * $im.Height -gt 12000000) { exit 1 }
-    $buffer = [IO.MemoryStream]::new()
-    $im.Save($buffer, [Drawing.Imaging.ImageFormat]::Png)
-    if ($buffer.Length -gt 12582912) { exit 1 }
-    $buffer.WriteTo([Console]::OpenStandardOutput())
-} finally {
-    $im.Dispose()
-}
-`
-
-func imageClipboardCommand(ctx context.Context) *exec.Cmd {
-	switch runtime.GOOS {
-	case "darwin":
-		cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", macImageScript+"copyImage($.NSPasteboard.generalPasteboard)")
-		cmd.Dir = "/"
-		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}
-		return cmd
-	case "windows":
-		root := os.Getenv("SystemRoot")
-		if !filepath.IsAbs(root) {
-			return nil
-		}
-		system := filepath.Join(root, "System32")
-		ps := filepath.Join(system, "WindowsPowerShell", "v1.0")
-		cmd := exec.CommandContext(ctx, filepath.Join(ps, "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command", windowsImageScript)
-		cmd.Dir = system
-		cmd.Env = []string{"SystemRoot=" + root, "WINDIR=" + root, "PATH=" + system + ";" + ps, "PSModulePath=" + filepath.Join(ps, "Modules"), "TEMP=" + os.Getenv("TEMP"), "TMP=" + os.Getenv("TMP"), "USERPROFILE=" + os.Getenv("USERPROFILE")}
-		return cmd
-	case "linux":
-		var cmd *exec.Cmd
-		switch {
-		case os.Getenv("WAYLAND_DISPLAY") != "":
-			cmd = exec.CommandContext(ctx, "/usr/bin/wl-paste", "--no-newline", "--type", "image/png")
-		case os.Getenv("DISPLAY") != "":
-			cmd = exec.CommandContext(ctx, "/usr/bin/xclip", "-selection", "clipboard", "-out", "-target", "image/png")
-		default:
-			return nil
-		}
-		cmd.Dir = "/"
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
-		for _, k := range []string{"HOME", "XAUTHORITY", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY"} {
-			if value, ok := os.LookupEnv(k); ok {
-				cmd.Env = append(cmd.Env, k+"="+value)
-			}
-		}
-		return cmd
-	}
-	return nil
-}
-
 var (
 	errClipboardImage   = errors.New("cannot read screenshot · copy an image or use /attach <path>")
 	errClipboardTimeout = errors.New("clipboard timed out · retry or use /attach <path>")
 )
 
 func clipboardImageTimeout(host string) time.Duration {
-	// A cold Windows PowerShell startup can exceed ten seconds before
-	// WinForms loads. The read is asynchronous and Esc still cancels it.
+	// A Windows clipboard owner may delay rendering until first read.
 	if host == "windows" {
 		return 20 * time.Second
 	}
@@ -128,7 +69,7 @@ func clipboardAttachmentWithTimeout(target string, timeout time.Duration) (*imag
 	req := &imageRead{target: target, cancel: cancel}
 	return req, func() imageLoaded {
 		defer cancel()
-		im, err := readClipboardImage(imageClipboardCommand(ctx))
+		im, err := platformClipboardImage(ctx)
 		if err != nil && ctx.Err() == context.DeadlineExceeded {
 			err = errClipboardTimeout
 		}

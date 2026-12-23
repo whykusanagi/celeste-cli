@@ -46,8 +46,9 @@ credentials. To return to 2.0, restore the original backup.
   JPEG screenshots by clipboard, path or file picker. F7 previews staged
   copies. Esc or F8 in the composer removes one and preserves the draft.
   Fixed held Fugu images, cancellation in empty pickers and accidental quits.
-  Windows allows 20 seconds for clipboard images. A timeout keeps the draft
-  and offers a retry or a file attachment.
+  Windows reads PNG and bitmap images directly from the clipboard without
+  launching PowerShell. If the image takes longer than 20 seconds, chat
+  keeps the draft and offers a retry or a file attachment.
 - If a profile fails to load, chat keeps the active endpoint, holds the
   routed prompt and pauses remaining queued work. Switching endpoints
   no longer logs API key fragments.

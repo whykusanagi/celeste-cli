@@ -8,7 +8,6 @@ import (
 	"image/png"
 	"os/exec"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -38,8 +37,7 @@ func TestClipboardImageTimeout(t *testing.T) {
 	require.Equal(t, 5*time.Second, clipboardImageTimeout("darwin"))
 	require.Equal(t, 5*time.Second, clipboardImageTimeout("linux"))
 
-	// An already expired context prevents the real clipboard command
-	// from starting, even on a machine with a graphical session.
+	// An expired context prevents access to the system clipboard.
 	req, read := clipboardAttachmentWithTimeout("model", 0)
 	result := read()
 	require.ErrorIs(t, result.err, errClipboardTimeout)
@@ -94,27 +92,4 @@ try {
 			require.Equal(t, "Clipboard", im.Name)
 		})
 	}
-}
-
-// Exercise the real STA/PowerShell encoder with an in-memory bitmap. This
-// test never reads or replaces the Windows runner's clipboard.
-func TestWindowsClipboardEncoder(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows PowerShell")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), clipboardImageTimeout(runtime.GOOS))
-	defer cancel()
-	cmd := imageClipboardCommand(ctx)
-	require.NotNil(t, cmd)
-	last := len(cmd.Args) - 1
-	cmd.Args[last] = strings.Replace(cmd.Args[last], "[Windows.Forms.Clipboard]::GetImage()", "[Drawing.Bitmap]::new(32,16)", 1)
-	require.NotContains(t, cmd.Args[last], "Clipboard")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	im, err := readClipboardImage(cmd)
-	require.NoError(t, ctx.Err(), "PowerShell STA encoder deadline: %s", stderr.String())
-	require.NoError(t, err, stderr.String())
-	require.Equal(t, 32, im.Width)
-	require.Equal(t, 16, im.Height)
-	require.Equal(t, "png", im.Format)
 }
