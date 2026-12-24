@@ -4,6 +4,8 @@ package costs
 import (
 	"regexp"
 	"strings"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/openaiid"
 )
 
 // ModelCost holds the per-1M-token pricing for a model.
@@ -27,8 +29,12 @@ type Usage struct {
 	CacheRead, CacheWrite, CacheWrite1h int
 }
 
-// ModelPricing maps model identifiers to their costs.
+// ModelPricing maps model identifiers to their standard per-1M-token costs.
+// Request-specific multipliers are applied by CostOf without changing this table.
 var ModelPricing = map[string]ModelCost{
+	// GPT-6 Astra: cache reads cost a tenth of input. Both cache write
+	// lifetimes cost $12.50 per 1M tokens. CostOf applies long-prompt rates.
+	openaiid.Astra: {Input: 10.00, Output: 50.00, CacheRead: 1.00, CacheWrite: 12.50, CacheWrite1h: 12.50},
 	// OpenAI — current generation (from pricing page, 2026-04). Cached
 	// input: a tenth of input on the gpt-5 family, a quarter on gpt-4.1 and
 	// the o-series; pro models get no cache discount.
@@ -96,6 +102,9 @@ var bedrockVersion = regexp.MustCompile(`-v\d+(:\d+)?$`)
 // a snapshot date (the Anthropic default claude-sonnet-4-5-20250929,
 // Vertex's @date), so a dated ID prices as the model it names.
 func pricing(model string) (ModelCost, bool) {
+	if openaiid.IsAstra(model) {
+		model = openaiid.Astra
+	}
 	if mc, ok := ModelPricing[model]; ok {
 		return mc, true
 	}
@@ -103,6 +112,9 @@ func pricing(model string) (ModelCost, bool) {
 	id = strings.TrimPrefix(id, "anthropic.")
 	id = bedrockVersion.ReplaceAllString(id, "")
 	id = datedSuffix.ReplaceAllString(id, "")
+	if id == openaiid.Astra {
+		return ModelCost{}, false
+	}
 	mc, ok := ModelPricing[id]
 	return mc, ok
 }
@@ -115,11 +127,21 @@ func Priced(model string) bool {
 
 // CostOf is the USD cost of one request's usage on model, cache reads and
 // writes at their own rates (#312). Returns 0 if the model is not in the
-// pricing table.
+// pricing table. For gpt-6-astra prompts over 272,000 tokens including caches,
+// all input and cache rates double and the output rate is multiplied by 1.5
+// for the entire request, not just the tokens above the threshold.
 func CostOf(model string, u Usage) float64 {
 	mc, ok := pricing(model)
 	if !ok {
 		return 0
+	}
+	if u.Input > 272_000 && openaiid.IsAstra(model) {
+		// Input already includes caches. Scale only this request's value copy.
+		mc.Input *= 2
+		mc.CacheRead *= 2
+		mc.CacheWrite *= 2
+		mc.CacheWrite1h *= 2
+		mc.Output *= 1.5
 	}
 	rate := func(r, fallback float64) float64 {
 		if r > 0 {

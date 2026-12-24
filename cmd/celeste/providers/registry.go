@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/openaiid"
 )
 
 // ProviderCapabilities defines what a provider supports.
@@ -423,7 +425,7 @@ func (d *ModelDetection) SupportsTools(modelID string) bool {
 	switch d.provider {
 	case "openai":
 		// All gpt-4* and gpt-3.5-turbo* support tools
-		return strings.Contains(modelID, "gpt-4") || strings.Contains(modelID, "gpt-3.5-turbo")
+		return openaiid.IsAstra(modelID) || strings.Contains(modelID, "gpt-4") || strings.Contains(modelID, "gpt-3.5-turbo")
 
 	case "grok":
 		// xAI text models support tools: grok-4.3, grok-4.20-* (reasoning /

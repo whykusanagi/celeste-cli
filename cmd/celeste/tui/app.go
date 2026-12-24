@@ -638,6 +638,14 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return model, cmd
 	}
+	// Do not carry an Astra-only level into another provider's settings.
+	if am.effort == "xhigh" && (m.model != am.model || m.provider != am.provider || m.endpoint != am.endpoint) && !am.astraEffort() {
+		if setter, ok := am.llmClient.(ThinkingConfigSetter); ok {
+			setter.SetThinkingLevel("off")
+		}
+		am.effort = ""
+		am = am.syncStatusLine()
+	}
 	// A session switch also retires a pending asynchronous file read.
 	if m.currentSession != am.currentSession {
 		am.stopIndexScan()

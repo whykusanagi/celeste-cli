@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- Fixed GPT-6 Astra requests that silently dropped reasoning effort.
+  Chat now sends `xhigh` and `max` as selected and preserves encrypted
+  reasoning items across tool calls.
+- Added [Astra setup](docs/LLM_PROVIDERS.md#gpt-6-astra), context and
+  response defaults, screenshot support and standard cost estimates
+  including the long-prompt threshold.
+
 ## [2.1.0](https://github.com/whykusanagi/celeste-cli/compare/v2.0.0...v2.1.0) (2026-12-23)
 
 [Celeste CLI 2.1](https://github.com/whykusanagi/celeste-cli/pull/478)

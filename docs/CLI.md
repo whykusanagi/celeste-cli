@@ -103,6 +103,7 @@ Existing files are preserved.
 | `/help` | Show available commands and keyboard shortcuts |
 | `/menu` | Browse commands and press `/` to filter |
 | `/shell`, `/shell refresh` | Inspect or recheck available interpreters |
+| `/effort LEVEL` | Choose `low`, `medium`, `high` or `max`. [Astra](LLM_PROVIDERS.md#gpt-6-astra) also accepts `xhigh`. Use `off` to clear the override. |
 | `/limits`, `/limits refresh` | Inspect or refresh model metadata |
 | `/budget`, `/continue N` | Inspect the chat limit or continue after reaching it |
 | `/split ID`, `/split off` | Pin or close a reference session |

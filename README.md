@@ -87,6 +87,7 @@ celeste -config grok config --set-key-stdin
 celeste -config grok chat
 ```
 
+- **OpenAI** [Set up GPT-6 Astra](docs/LLM_PROVIDERS.md#gpt-6-astra) and choose a reasoning level.
 - **Local** (mlx-vlm, Ollama, LM Studio, llama.cpp) can run on this machine or your local network. [Connect a local server](docs/LLM_PROVIDERS.md#local-models-mlx-vlm-ollama-lm-studio-llamacpp).
 - Venice tool support depends on the model. Use `/limits refresh` to check
   tools, images, context size and response limits.

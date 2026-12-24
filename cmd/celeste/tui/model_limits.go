@@ -94,10 +94,13 @@ func (m AppModel) receiveLimits(ev limitsReady) AppModel {
 
 func (m AppModel) showLimits(ep ActiveEndpoint, note string) AppModel {
 	entry, found := providers.ReportedModel(ep.Provider, ep.BaseURL, ep.APIKey, ep.Model)
+	effective := providers.WithModelDefaults(ep.Provider, ep.BaseURL, ep.Model, entry)
 	window, source := m.activeLimits(ep)
 	response := "provider default · limit unknown"
 	if entry.OutputTokens > 0 {
 		response = fmt.Sprintf("%d tokens · provider maximum", entry.OutputTokens)
+	} else if effective.OutputTokens > 0 {
+		response = fmt.Sprintf("%d tokens · model default", effective.OutputTokens)
 	}
 	flag := func(v *bool) string {
 		if v == nil {
@@ -108,8 +111,14 @@ func (m AppModel) showLimits(ep ActiveEndpoint, note string) AppModel {
 		}
 		return "no"
 	}
-	tools := flag(entry.Tools)
-	if entry.Tools == nil {
+	reasoning := flag(effective.Reasoning)
+	if entry.Reasoning == nil && effective.Reasoning != nil {
+		reasoning += " (model default)"
+	}
+	tools := flag(effective.Tools)
+	if entry.Tools == nil && effective.Tools != nil {
+		tools += " (model default)"
+	} else if entry.Tools == nil {
 		tools = fmt.Sprintf("%t · provider fallback", m.endpointTools(ep.Model))
 	}
 	images, sourceImage := providers.ResolveImageInput(ep.Provider, ep.BaseURL, ep.Model, entry.ImageInput, ep.ImageInput)
@@ -122,7 +131,7 @@ func (m AppModel) showLimits(ep ActiveEndpoint, note string) AppModel {
 		fmt.Sprintf("Context  %d tokens · %s", window, source),
 		"Response  " + response,
 		"Tools  " + tools + "   Images  " + imageLabel + "   Multiple  " + flag(entry.MultipleImages),
-		"Reasoning  " + flag(entry.Reasoning),
+		"Reasoning  " + reasoning,
 	}
 	if !found {
 		rows = append(rows, "No fresh model entry · /limits refresh")

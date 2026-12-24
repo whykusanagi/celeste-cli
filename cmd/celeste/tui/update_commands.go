@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -11,6 +12,7 @@ import (
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/config"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/grimoire"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/termsafe"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/providers"
 )
 
 func (m AppModel) dispatchChatCommand(cmd *commands.Command) (tea.Model, tea.Cmd) {
@@ -366,20 +368,16 @@ func (m AppModel) dispatchChatCommand(cmd *commands.Command) (tea.Model, tea.Cmd
 
 	case "effort":
 		validLevels := []string{"off", "low", "medium", "high", "max"}
-		if len(cmd.Args) == 0 {
-			m.chat = m.chat.AddSystemMessage("Usage: /effort <level>\nLevels: off, low, medium, high, max")
+		if m.astraEffort() {
+			validLevels = []string{"off", "low", "medium", "high", "xhigh", "max"}
+		}
+		if len(cmd.Args) != 1 {
+			m.chat = m.chat.AddSystemMessage("Usage: /effort <level>\nLevels: " + strings.Join(validLevels, ", "))
 			return m, nil
 		}
 		level := strings.ToLower(cmd.Args[0])
-		valid := false
-		for _, l := range validLevels {
-			if l == level {
-				valid = true
-				break
-			}
-		}
-		if !valid {
-			m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Invalid effort level: %s\nValid levels: off, low, medium, high, max", level))
+		if !slices.Contains(validLevels, level) {
+			m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Invalid effort level: %s\nValid levels: %s", level, strings.Join(validLevels, ", ")))
 			return m, nil
 		}
 		setter, ok := m.llmClient.(ThinkingConfigSetter)
@@ -391,7 +389,7 @@ func (m AppModel) dispatchChatCommand(cmd *commands.Command) (tea.Model, tea.Cmd
 		m.effort = level
 		m = m.syncStatusLine()
 		if level == "off" {
-			m.chat = m.chat.AddSystemMessage("Extended thinking disabled.")
+			m.chat = m.chat.AddSystemMessage("Reasoning effort reset to the provider default.")
 		} else {
 			m.chat = m.chat.AddSystemMessage(fmt.Sprintf("Reasoning effort set to: %s", level))
 		}
@@ -399,4 +397,17 @@ func (m AppModel) dispatchChatCommand(cmd *commands.Command) (tea.Model, tea.Cmd
 	}
 
 	return m.applyChatCommand(cmd)
+}
+
+func (m AppModel) astraEffort() bool {
+	src, ok := m.llmClient.(ActiveEndpointer)
+	if !ok {
+		return false
+	}
+	ep := src.ActiveEndpoint()
+	if !providers.IsOpenAIAstra(ep.Provider, ep.BaseURL, ep.Model) {
+		return false
+	}
+	entry, _ := providers.ReportedModel(ep.Provider, ep.BaseURL, ep.APIKey, ep.Model)
+	return entry.Reasoning == nil || *entry.Reasoning
 }
