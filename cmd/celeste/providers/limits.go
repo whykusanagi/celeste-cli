@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/openaiid"
 )
 
 // Missing numeric values remain unknown. Tool and image capabilities are
@@ -22,10 +24,11 @@ type reportedLimits struct {
 		Context    int `json:"context_length"`
 		Completion int `json:"max_completion_tokens"`
 	} `json:"top_provider"`
-	Capabilities    json.RawMessage `json:"capabilities"`
-	InputModes      []string        `json:"input_modalities"`
-	FunctionCalling *bool           `json:"supports_function_calling"`
-	Parallel        *bool           `json:"supports_parallel_tool_calls"`
+	Capabilities      json.RawMessage `json:"capabilities"`
+	InputModes        []string        `json:"input_modalities"`
+	FunctionCalling   *bool           `json:"supports_function_calling"`
+	SupportsReasoning *bool           `json:"supports_reasoning"`
+	Parallel          *bool           `json:"supports_parallel_tool_calls"`
 }
 
 func firstLimit(values ...int) int {
@@ -40,6 +43,7 @@ func (l reportedLimits) apply(m *CatalogModel, provider string) {
 	m.ContextTokens = firstLimit(l.Context, l.Input)
 	m.OutputTokens = firstLimit(l.Output, l.Completion)
 	m.Tools = l.FunctionCalling
+	m.Reasoning = l.SupportsReasoning
 	if len(l.InputModes) > 0 {
 		v := slices.Contains(l.InputModes, "image")
 		m.ImageInput = &v
@@ -149,7 +153,7 @@ func ResolveImageInput(provider, base, model string, reported *bool, configured 
 	if provider == "sakana" && model == "fugu" && strings.EqualFold(strings.TrimRight(base, "/"), Registry["sakana"].BaseURL) {
 		return &yes, "model default"
 	}
-	if slices.Contains(knownImageModels[provider], model) {
+	if IsOpenAIAstra(provider, base, model) || slices.Contains(knownImageModels[provider], model) {
 		return &yes, "model default"
 	}
 	return nil, "unknown"
@@ -210,4 +214,31 @@ func enrichGrokCatalog(ctx context.Context, base, key string, models []CatalogMo
 			m.ContextTokens = firstLimit(m.ContextTokens, data.ContextTokens)
 		}
 	}
+}
+
+// IsOpenAIAstra scopes model defaults to the official endpoint. A compatible
+// proxy with the same model name can have different capabilities.
+func IsOpenAIAstra(provider, base, model string) bool {
+	return provider == "openai" && strings.EqualFold(strings.TrimRight(base, "/"), Registry["openai"].BaseURL) && openaiid.IsAstra(model)
+}
+
+// WithModelDefaults fills only missing metadata in a copy. Keep reported
+// values separate so limits displays can explain where the numbers came from.
+func WithModelDefaults(provider, base, model string, m CatalogModel) CatalogModel {
+	if !IsOpenAIAstra(provider, base, model) {
+		return m
+	}
+	if m.ContextTokens == 0 {
+		m.ContextTokens = openaiid.AstraContext
+	}
+	if m.OutputTokens == 0 {
+		m.OutputTokens = openaiid.AstraOutput
+	}
+	if m.Reasoning == nil {
+		m.Reasoning = new(true)
+	}
+	if m.Tools == nil {
+		m.Tools = new(true)
+	}
+	return m
 }

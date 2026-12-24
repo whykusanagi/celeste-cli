@@ -11,8 +11,9 @@ func reported(cfg *Config) providers.CatalogModel {
 	if cfg == nil {
 		return providers.CatalogModel{}
 	}
-	m, _ := providers.ReportedModel(providers.DetectProvider(cfg.BaseURL), cfg.BaseURL, cfg.APIKey, cfg.Model)
-	return m
+	provider := providers.DetectProvider(cfg.BaseURL)
+	m, _ := providers.ReportedModel(provider, cfg.BaseURL, cfg.APIKey, cfg.Model)
+	return providers.WithModelDefaults(provider, cfg.BaseURL, cfg.Model, m)
 }
 func allowedTools(cfg *Config, defs []tui.SkillDefinition) []tui.SkillDefinition {
 	if m := reported(cfg); m.Tools != nil && !*m.Tools {

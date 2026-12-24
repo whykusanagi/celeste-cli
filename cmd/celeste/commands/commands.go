@@ -863,7 +863,7 @@ Agent & Orchestrator:
   /orch <goal>       Multi-model orchestrated run (also /orchestrate)
 
 Settings:
-  /effort <level>    Set reasoning effort (off/low/medium/high/max)
+  /effort <level>    Set effort (off/low/medium/high/max, xhigh on Astra)
   /nsfw              Switch to NSFW mode (Venice.ai, uncensored)
   /safe              Return to safe mode
   /set-model [model]

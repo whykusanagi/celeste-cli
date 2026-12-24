@@ -84,8 +84,9 @@ func (b *ResponsesBackend) request(messages []tui.ChatMessage, tools []tui.Skill
 		input = []json.RawMessage{}
 	}
 	store := false
+	limits := reported(b.config)
 	req := openai.CreateResponseRequest{
-		MaxOutputTokens: outputLimit(b.config, 0),
+		MaxOutputTokens: fitCompletion(limits, b.config, prompt, messages, tools),
 		Model:           b.config.Model,
 		Input:           input,
 		Instructions:    prompt,
@@ -94,15 +95,15 @@ func (b *ResponsesBackend) request(messages []tui.ChatMessage, tools []tui.Skill
 	// store=false keeps nothing server side, so a reasoning model's items
 	// must come back encrypted to be replayed (ruling 2). Only reasoning
 	// models accept the include; others answer 400.
-	if openAIReasoningModel(b.config.Model) {
+	if openAIReasoningModel(b.config.Model) && (limits.Reasoning == nil || *limits.Reasoning) {
 		req.Include = []openai.ResponseInclude{openai.ResponseIncludeReasoningEncryptedContent}
+		if effort := openAIEffort(b.config.Model, thinking); effort != "" {
+			req.Reasoning = &openai.ResponseReasoning{Effort: effort}
+		}
 	}
 	if t := responsesTools(tools); len(t) > 0 {
 		req.Tools = t
 		req.ToolChoice = "auto"
-	}
-	if effort := openAIEffort(b.config.Model, thinking); effort != "" {
-		req.Reasoning = &openai.ResponseReasoning{Effort: effort}
 	}
 	return req, replayed
 }

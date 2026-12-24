@@ -34,20 +34,31 @@ func writeModelLimits(ctx context.Context, out io.Writer, cfg *config.Config, mo
 	if status == "live" && !found {
 		status = "unlisted"
 	}
+	effective := providers.WithModelDefaults(provider, cfg.BaseURL, model, m)
 	window, source := config.ResolveContextLimitSource(cfg.BaseURL, model, cfg.ContextLimit, cfg.APIKey)
 	images, imageSource := providers.ResolveImageInput(provider, cfg.BaseURL, model, m.ImageInput, slices.Contains(cfg.ImageInputModels, model))
 	report := map[string]any{
 		"provider": provider, "model": model, "catalog": status,
 		"context_tokens": window, "context_source": source, "reported_context_tokens": nil,
-		"max_output_tokens": nil, "tools": m.Tools, "image_input": images,
+		"max_output_tokens": nil, "tools": effective.Tools, "image_input": images,
 		"image_input_source": imageSource, "reported_image_input": m.ImageInput,
-		"multiple_images": m.MultipleImages, "reasoning": m.Reasoning,
+		"multiple_images": m.MultipleImages, "reasoning": effective.Reasoning,
 	}
 	if m.ContextTokens > 0 {
 		report["reported_context_tokens"] = m.ContextTokens
 	}
-	if m.OutputTokens > 0 {
-		report["max_output_tokens"] = m.OutputTokens
+	if effective.OutputTokens > 0 {
+		report["max_output_tokens"] = effective.OutputTokens
+		report["max_output_source"] = "catalog"
+		if m.OutputTokens == 0 {
+			report["max_output_source"] = "model default"
+		}
+	}
+	if m.Reasoning == nil && effective.Reasoning != nil {
+		report["reasoning_source"] = "model default"
+	}
+	if m.Tools == nil && effective.Tools != nil {
+		report["tools_source"] = "model default"
 	}
 	if err := json.NewEncoder(out).Encode(report); err != nil {
 		return err

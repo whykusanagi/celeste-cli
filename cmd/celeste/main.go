@@ -168,7 +168,7 @@ Interactive Commands (in chat mode):
   /plan [goal]            Plan mode: read-only tools until you approve a plan
   /plan off | show        Leave plan mode | show the plan and its todo status
   /confirm                Toggle confirm mode (propose actions before executing)
-  /effort <level>         Set reasoning effort (off/low/medium/high/max)
+  /effort <level>         Set effort (off/low/medium/high/max, xhigh on Astra)
   /endpoint <name>        Switch AI provider endpoint
   /providers              List AI providers
   /model <name>           Change the model

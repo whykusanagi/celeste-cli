@@ -44,3 +44,22 @@ func TestLimitsFuguImageSource(t *testing.T) {
 	require.Equal(t, "model default", data["image_input_source"])
 	require.Nil(t, data["reported_image_input"])
 }
+
+func TestAstraLimitsSparseCatalog(t *testing.T) {
+	cfg := &config.Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-6-astra"}
+	defer providers.SetCatalogForTest("openai", []providers.CatalogModel{{ID: cfg.Model}})()
+	var out bytes.Buffer
+	require.NoError(t, writeModelLimits(t.Context(), &out, cfg, ""))
+	var data map[string]any
+	require.NoError(t, json.Unmarshal(out.Bytes(), &data))
+	require.Equal(t, float64(1050000), data["context_tokens"])
+	require.Equal(t, float64(128000), data["max_output_tokens"])
+	require.Nil(t, data["reported_context_tokens"])
+	require.Nil(t, data["reported_image_input"])
+	for _, key := range []string{"tools", "image_input", "reasoning"} {
+		require.Equal(t, true, data[key])
+	}
+	for _, key := range []string{"tools_source", "image_input_source", "reasoning_source", "max_output_source", "context_source"} {
+		require.Equal(t, "model default", data[key], key)
+	}
+}

@@ -51,12 +51,35 @@ only a partial local excerpt. Treat saved sessions as private. See the
 
 **Collections (Grok only):** Management key + `celeste collections create/upload/enable`.
 
-Test 'em: `celeste providers --tools`
+Use `celeste providers --tools` to check tool support.
 
-Pick wisely, or I'll tease your slow responses~ 😉
+### GPT-6 Astra
 
----
-Built with [Celeste CLI](https://github.com/whykusanagi/celeste-cli)
+For a new OpenAI profile, run `celeste config --init openai` and then
+`celeste -config openai config --set-key-stdin`. Enter your API key at the
+hidden prompt. Skip those steps if your profile already has a key.
+
+```sh
+celeste -config openai config --set-model gpt-6-astra
+celeste -config openai config --limits
+celeste -config openai chat
+```
+
+Use `/limits` to check the active model. When OpenAI omits limits, Celeste
+uses a 1,050,000-token window and a 128,000-token output ceiling. An explicit
+profile window takes priority. To remove an old override, run
+`celeste -config openai config --set-context-limit 0`. Chat reserves room
+for your prompt, tool definitions and images when setting the output budget.
+
+Try `/effort high` in chat. Astra accepts `low`, `medium`, `high`, `xhigh` and
+`max`. On Astra, `/effort off` leaves the choice to OpenAI. A request can
+still use reasoning tokens.
+
+[OpenAI's standard Astra rates](https://developers.openai.com/api/docs/models/gpt-6-astra)
+increase above 272,000 input tokens, including cache hits. Celeste estimates
+the full request at twice the input and cache rates and 1.5 times the
+output rate once you cross that threshold.
+
 ## Local models (mlx-vlm, Ollama, LM Studio, llama.cpp)
 
 Any OpenAI-compatible server on this machine or the local network detects as

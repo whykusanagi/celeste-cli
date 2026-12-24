@@ -8,6 +8,7 @@ import (
 	"github.com/sashabaranov/go-openai"
 
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/imagefit"
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/openaiid"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/providers"
 	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/tui"
 )
@@ -201,15 +202,17 @@ func responsesTools(tools []tui.SkillDefinition) []openai.Tool {
 // openAIReasoningModel reports an OpenAI model that reasons, takes a
 // reasoning effort (reasoning.effort on Responses, reasoning_effort on Chat
 // Completions) and accepts include reasoning.encrypted_content: the o1, o3,
-// o4 and gpt-5 families, except their -chat variants (gpt-5-chat,
-// gpt-5.1-chat-latest), which do not reason. OpenAI
-// answers a request that asks a non-reasoning model for encrypted reasoning
-// with a 400 ("Encrypted content is not supported with this model."), so
-// this one predicate gates include and the effort on both APIs.
+// o4 and gpt-5 families, except their -chat variants, plus gpt-6-astra and
+// its -YYYY-MM-DD snapshots. Other gpt-6 variants are not included. OpenAI
+// rejects encrypted reasoning for non-reasoning models, so this predicate
+// gates include and the effort on both APIs.
 func openAIReasoningModel(model string) bool {
 	m := strings.ToLower(model)
 	if strings.Contains(m, "-chat") {
 		return false // gpt-5-chat, gpt-5.1-chat-latest: chat variants do not reason
+	}
+	if openaiid.IsAstra(m) {
+		return true
 	}
 	for _, p := range []string{"o1", "o3", "o4", "gpt-5"} {
 		if strings.HasPrefix(m, p) {
@@ -234,11 +237,19 @@ func reasoningEffort(tc ThinkingConfig) string {
 	return ""
 }
 
-// openAIEffort is reasoningEffort for a model that takes one
-// (openAIReasoningModel), else "". gpt-5-pro takes only high: OpenAI
-// refuses any other effort for it.
+// openAIEffort returns an effort only for enabled reasoning models.
+// Astra accepts low, medium, high, xhigh and max without remapping max.
+// Other models retain reasoningEffort's mapping; gpt-5-pro takes only high.
+// Disabled thinking and unsupported levels send no effort.
 func openAIEffort(model string, tc ThinkingConfig) string {
-	if !openAIReasoningModel(model) {
+	if !tc.Enabled || !openAIReasoningModel(model) {
+		return ""
+	}
+	if openaiid.IsAstra(model) {
+		switch tc.Level {
+		case "low", "medium", "high", "xhigh", "max":
+			return tc.Level
+		}
 		return ""
 	}
 	effort := reasoningEffort(tc)

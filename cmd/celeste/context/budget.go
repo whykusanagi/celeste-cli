@@ -6,11 +6,14 @@ package ctxmgr
 import (
 	"fmt"
 	"sync"
+
+	"github.com/whykusanagi/celeste-cli/v2/cmd/celeste/internal/openaiid"
 )
 
 // ModelLimits maps model names to their context window sizes in tokens.
 // Migrated from config/tokens.go.
 var ModelLimits = map[string]int{
+	openaiid.Astra: openaiid.AstraContext,
 	// OpenAI — current generation only (from /v1/models API, 2026-04)
 	"gpt-4.1":       1050000,
 	"gpt-4.1-mini":  400000,
@@ -257,6 +260,9 @@ func GetModelLimit(model string) int {
 // correct setting. Local models are never in the table — their window is
 // whatever the server was started with.
 func LookupModelLimit(model string) (int, bool) {
+	if openaiid.IsAstra(model) {
+		model = openaiid.Astra
+	}
 	if limit, ok := ModelLimits[model]; ok {
 		return limit, true
 	}

@@ -36,3 +36,13 @@ func TestGetCost_ZeroTokens(t *testing.T) {
 	cost := GetCost("grok-4-1-fast", 0, 0)
 	assert.Equal(t, 0.0, cost)
 }
+
+func TestAstraLongPromptPricing(t *testing.T) {
+	u := Usage{Input: 272000, CacheRead: 100000, CacheWrite: 72000, CacheWrite1h: 12000, Output: 10000}
+	// 100K uncached input, 100K cache hits, 72K writes and 10K output.
+	assert.InDelta(t, 1+.1+.9+.5, CostOf("gpt-6-astra", u), 1e-9)
+	u.Input++
+	assert.InDelta(t, 2.00002+.2+1.8+.75, CostOf("gpt-6-astra-2026-12-01", u), 1e-9)
+	assert.InDelta(t, .06, GetCost("gpt-6-astra", 1000, 1000), 1e-9)
+	assert.False(t, Priced("gpt-6-astra-mini"))
+}

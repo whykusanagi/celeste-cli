@@ -7,7 +7,7 @@ package llm
 type ThinkingConfig struct {
 	Enabled      bool
 	BudgetTokens int    // 0 = provider default
-	Level        string // "off", "low", "medium", "high", "max"
+	Level        string // "off", "low", "medium", "high", "xhigh" (Astra), "max"
 }
 
 // LevelToBudget converts a human-friendly level string to a token budget.
