@@ -51,12 +51,8 @@ only a partial local excerpt. Treat saved sessions as private. See the
 
 **Collections (Grok only):** Management key + `celeste collections create/upload/enable`.
 
-Test 'em: `celeste providers --tools`
+Use `celeste providers --tools` to check tool support.
 
-Pick wisely, or I'll tease your slow responses~ 😉
-
----
-Built with [Celeste CLI](https://github.com/whykusanagi/celeste-cli)
 ### GPT-6 Astra
 
 For a new OpenAI profile, run `celeste config --init openai` and then
