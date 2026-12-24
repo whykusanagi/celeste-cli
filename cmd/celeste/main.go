@@ -54,7 +54,7 @@ import (
 // CI/CD sets these: go build -ldflags "-X main.Version=1.8.0 -X main.Build=bubbletea-tui -X main.CommitSHA=abc123"
 // When not set by ldflags, defaults are used.
 var (
-	Version   = "2.1.0" // x-release-please-version
+	Version   = "2.1.1" // x-release-please-version
 	Build     = "bubbletea-tui"
 	CommitSHA = "dev"
 	// Channel is "release" only in official release binaries (release.yml
