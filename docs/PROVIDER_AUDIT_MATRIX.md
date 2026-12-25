@@ -1,4 +1,4 @@
-# Provider capabilities in 2.1.0
+# Provider capabilities in 2.1
 
 Celeste supports 9 chat providers. This table describes the integration in
 the CLI. Actual availability depends on the active endpoint, account and model.
@@ -9,7 +9,7 @@ the provider again. A model ID alone cannot establish a response limit.
 | --- | --- | --- |
 | Sakana | Supported | Fugu is the default. The official Fugu endpoint has an image fallback when the catalog omits that field. An explicit rejection takes precedence. |
 | Grok/xAI | Supported | Model context and language-model metadata can come from separate listings. Collections require separate configuration. |
-| OpenAI | Model-dependent | Check the returned fields. Responses compaction requires an eligible model and opt-in. |
+| OpenAI | Model-dependent | Check the source of each limit. In 2.1.1, [Astra defaults](LLM_PROVIDERS.md#gpt-6-astra) fill missing fields on the OpenAI endpoint. Responses compaction requires an eligible model and opt-in. |
 | Anthropic | Supported | Model metadata can include input and output limits. Native compaction is opt-in. |
 | Gemini | Supported | Inspect input and output limits separately. |
 | Venice | Per model | Look up the exact model ID for tools, images and response limits. A different DeepSeek variant can have different capabilities. |

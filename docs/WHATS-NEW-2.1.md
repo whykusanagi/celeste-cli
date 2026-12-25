@@ -1,4 +1,4 @@
-# Celeste CLI 2.1.0
+# Celeste CLI 2.1
 
 Before upgrading a 2.0 profile, read [the migration guide](MIGRATING-2.1.md).
 Ordinary builds can move credentials into the OS store the first time they
@@ -8,6 +8,21 @@ references. Restoring the backup is part of a downgrade.
 
 If a profile switch fails, chat keeps the previous provider and holds the
 routed message. [Check the queue and recover the draft](MIGRATING-2.1.md#recover-from-a-failed-profile-switch).
+
+## GPT-6 Astra in 2.1.1
+
+Version 2.1.0 could show a reasoning level in chat while omitting it from
+the Astra request. Version 2.1.1 sends the selected level, including
+`xhigh` and `max`, and preserves encrypted reasoning across tool calls.
+Use `/effort off` to return to the provider default.
+
+On the OpenAI endpoint, `/limits` fills gaps in Astra's catalog entry
+with model defaults. You can attach a screenshot when image input is
+available. Use `/costs` to see the session estimate, including cache
+reads and the higher rate for long prompts.
+
+[Check an existing profile](MIGRATING-2.1.md#from-210) or
+[set up Astra](LLM_PROVIDERS.md#gpt-6-astra).
 
 ## Start in the right workspace
 

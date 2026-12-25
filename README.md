@@ -20,7 +20,7 @@ Celeste is a coding assistant written in Go. Work with her in terminal chat,
 request a read-only review from a script, or let another agent query your
 project's code graph through the Model Context Protocol (MCP).
 
-> **Upgrading to 2.1?** Back up `~/.celeste/` first. Even `celeste config --show`
+> **Upgrading from 2.0?** Back up `~/.celeste/` first. Even `celeste config --show`
 > can move credentials into the OS store. Version 2.0 needs the original files
 > if you roll back. [Migration guide](docs/MIGRATING-2.1.md) · [From 1.x](MIGRATING-2.0.md) · [What changed](docs/WHATS-NEW-2.1.md)
 
@@ -87,7 +87,7 @@ celeste -config grok config --set-key-stdin
 celeste -config grok chat
 ```
 
-- **OpenAI** [Set up GPT-6 Astra](docs/LLM_PROVIDERS.md#gpt-6-astra) and choose a reasoning level.
+- **OpenAI** [Set up GPT-6 Astra](docs/LLM_PROVIDERS.md#gpt-6-astra) or [check an existing profile after upgrading to 2.1.1](docs/MIGRATING-2.1.md#from-210).
 - **Local** (mlx-vlm, Ollama, LM Studio, llama.cpp) can run on this machine or your local network. [Connect a local server](docs/LLM_PROVIDERS.md#local-models-mlx-vlm-ollama-lm-studio-llamacpp).
 - Venice tool support depends on the model. Use `/limits refresh` to check
   tools, images, context size and response limits.

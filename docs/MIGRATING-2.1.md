@@ -1,4 +1,26 @@
-# Upgrading from 2.0 to 2.1.0
+# Upgrading to Celeste CLI 2.1.1
+
+## From 2.1.0
+
+Keep your existing profiles and credentials. This patch adds no migration.
+After installing the [verified binary](../VERIFY.md), run `celeste version`
+and confirm it reports 2.1.1. If you already use Astra, check your saved
+profile without sending a chat message.
+
+```sh
+celeste -config openai config --limits
+```
+
+Substitute your profile name for `openai`. Check that `model` is
+`gpt-6-astra`. If `context_source` is `configured`, your previous override
+still applies. [Review the defaults](LLM_PROVIDERS.md#gpt-6-astra) before
+changing it. A keychain reference needs access to the original OS store.
+Copying the profile alone does not transfer the key.
+
+To roll back this patch, reinstall the verified 2.1.0 binary. That version
+can read the same profiles but may omit the Astra effort setting.
+
+## From 2.0
 
 Stop running clients and back up `~/.celeste/` in a private location. Keep the
 previous binary until you have verified your profiles. Decide how to store

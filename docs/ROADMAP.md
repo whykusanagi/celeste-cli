@@ -1,12 +1,13 @@
 # Celeste CLI Roadmap
 
-## 2.1.0 release candidate
+## Celeste CLI 2.1
 
 See [what changed](WHATS-NEW-2.1.md), [upgrade instructions](MIGRATING-2.1.md)
-and [test coverage](TEST-BUILDS.md). The following is an implementation
-assessment as of December 23, 2026. GitHub issue state is tracked separately.
+and [test coverage](TEST-BUILDS.md). The 2.1.1 patch fixes
+[GPT-6 Astra reasoning and model defaults](WHATS-NEW-2.1.md#gpt-6-astra-in-211).
+The tables below track the 2.1 feature work separately from GitHub issue status.
 
-### Implemented on the candidate branch
+### Implemented in 2.1.0
 
 | Issues | How to verify |
 | --- | --- |
