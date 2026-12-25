@@ -1,4 +1,4 @@
-# Local test builds for 2.1.0
+# Local test builds for 2.1
 
 Run `scripts/test-build.sh 01-topic` from the checkout on macOS or Linux.
 Choose a fresh, short task name each time. It snapshots the current Go source
@@ -57,6 +57,40 @@ For a script, use `celeste -config venice config --limits deepseek-v4-1-flash`. 
 Hosted catalog preparation refreshes the first time an endpoint is prepared in the process. It shares concurrent requests and keeps a 24-hour cache scoped to provider, base URL and credential. Rendering and sending read memory. Missing fields can produce a configured limit, a local probe, a model default, or an explicit unknown. A model listing that supplies only IDs cannot establish an output ceiling. On compatible chat routes the requested response fits the reported maximum and estimated remaining window. An endpoint may impose smaller limits. Configured context overrides affect the tracker.
 
 Venice reports model-specific capabilities. OpenRouter also provides routing constraints. Anthropic and Gemini expose input and output limits. xAI exposes model context and a separate language-model listing. OpenAI and Sakana support varies by returned fields. Vertex, DigitalOcean and ElevenLabs have no new hosted catalog integration here. Local model window probes include vLLM.
+
+### Check Astra in chat
+
+Use the binary under test in a disposable workspace. Start with a configured
+[OpenAI profile](LLM_PROVIDERS.md#gpt-6-astra) and a non-sensitive screenshot
+named `sample.png` containing a distinctive label. The catalog lookup sends
+no chat message. The three prompts below use paid API calls.
+
+```sh
+./celeste version
+./celeste -config openai config --limits
+./celeste -config openai chat
+```
+
+1. Confirm the model and field sources with `/limits`. Set `/effort max`.
+   Paste the following block into an empty composer. Press **Enter** once.
+
+   ```text
+   Add these two integers. Reply with digits only.
+   1357
+   2468
+   ```
+
+2. Expect `3825` in one turn. Switch to `/effort xhigh` and ask
+   “Subtract 3000 from the previous result. Reply with digits only.”
+   Expect `825` without resending the first message.
+3. Run `/attach sample.png`. Press **Esc** to remove the image, then attach it
+   again. Ask for the visible label without naming it in the prompt.
+   Confirm the answer matches the screenshot and the composer returns to ready.
+
+Use `/costs` to inspect the request count and estimate. With no retries or
+tool calls, expect three requests. If rapid input enters paste capture,
+**Ctrl+R** opens review and **Esc** cancels capture. Use **F6** before
+pasting in terminals that lack bracketed paste.
 
 ### Stage a screenshot
 

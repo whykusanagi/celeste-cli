@@ -2,10 +2,11 @@
 
 [Command reference](CLI.md) · [Tools](TOOLS.md) · [MCP clients and servers](MCP.md) · [Providers](LLM_PROVIDERS.md)
 
-## Start with 2.1.0
+## Start with 2.1
 
-- [What changed](WHATS-NEW-2.1.md) and [how to upgrade from 2.0](MIGRATING-2.1.md).
+- [What changed](WHATS-NEW-2.1.md) and [how to upgrade from 2.0 or 2.1.0](MIGRATING-2.1.md).
   Coming from 1.x? Read [the 2.0 migration notes](../MIGRATING-2.0.md) first.
+- [GPT-6 Astra setup](LLM_PROVIDERS.md#gpt-6-astra) and [a live chat check](TEST-BUILDS.md#check-astra-in-chat).
 - [Keyboard shortcuts](../README.md#keyboard-shortcuts), [model limits](LLM_PROVIDERS.md#model-discovery) and [code graph](CODEGRAPH.md).
 - [Managed runs](MANAGED-RUNS.md), [editor integration](ACP.md) and [diagnostics after edits](DIAGNOSTICS.md).
 - [Commands and skills](COMMANDS.md), [project memory](MEMORY.md) and [optional lore](LORE.md).

@@ -67,7 +67,7 @@ go test -run TestExecuteProviders ./cmd/celeste/commands/
 
 ## Test Coverage
 
-### Validate the 2.1.0 interface
+### Validate the 2.1 interface
 
 Run the following from a checkout with the built executable on PATH.
 
@@ -82,6 +82,7 @@ celeste shell --json
 TUI checks simulate input. Verify actual paste, cancellation, image clipboard
 access and resize behavior separately in a terminal. Use [local builds](TEST-BUILDS.md)
 or [Windows automation](WINDOWS-2.1-TEST.md) for repeatable smoke checks.
+The optional [Astra chat check](TEST-BUILDS.md#check-astra-in-chat) uses a paid API.
 Use [the migration guide](MIGRATING-2.1.md) before testing OS credentials.
 
 ### Checking Coverage

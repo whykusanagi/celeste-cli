@@ -134,6 +134,7 @@ Approving a plan turns its steps into todo items and ends plan mode. See [plan m
 | Command | Action |
 |---------|--------|
 | `/context` | Show current token usage, cost estimation, and context window status |
+| `/costs` | Show the session's request count, token usage and estimated cost. Check provider billing for actual charges. |
 | `/stats` | Display usage analytics dashboard with provider/model breakdowns |
 | `/export [format]` | Export current session (formats: json, md, csv) |
 

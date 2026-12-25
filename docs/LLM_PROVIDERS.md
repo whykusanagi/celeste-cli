@@ -13,8 +13,9 @@ and image support separately. A provider may publish only some of these.
 
 Capability lookups share in-flight requests and a 24-hour in-process cache
 scoped by provider, base URL and credential. Check each value's source.
-Configured context, server probes and model defaults can fill gaps. A missing
-output limit stays unknown. A reported ceiling can still be reduced by the
+Configured context, server probes and model defaults can fill gaps. If neither
+the catalog nor a model default gives an output limit, the value stays unknown.
+A reported ceiling can still be reduced by the
 remaining context or endpoint policy. See the [provider matrix](PROVIDER_AUDIT_MATRIX.md).
 
 ## Optional native compaction
@@ -65,20 +66,32 @@ celeste -config openai config --limits
 celeste -config openai chat
 ```
 
-Use `/limits` to check the active model. When OpenAI omits limits, Celeste
-uses a 1,050,000-token window and a 128,000-token output ceiling. An explicit
-profile window takes priority. To remove an old override, run
+Use `/limits` to check the active model. A live catalog can return only a
+model ID. On `https://api.openai.com/v1`, Celeste 2.1.1 fills in missing
+Astra fields as follows.
+
+| Field | Default when omitted |
+| --- | --- |
+| Context window | 1,050,000 tokens |
+| Maximum output | 128,000 tokens |
+| Tools, reasoning and single-image input | Supported |
+| Multiple images | Unknown |
+
+Explicit catalog values, including `false`, take precedence over these
+defaults. Other endpoints can differ even when they use the same model ID.
+An explicit profile window takes priority. To remove an old override, run
 `celeste -config openai config --set-context-limit 0`. Chat reserves room
 for your prompt, tool definitions and images when setting the output budget.
 
-Try `/effort high` in chat. Astra accepts `low`, `medium`, `high`, `xhigh` and
+Try `/effort xhigh` in chat. Astra accepts `low`, `medium`, `high`, `xhigh` and
 `max`. On Astra, `/effort off` leaves the choice to OpenAI. A request can
-still use reasoning tokens.
+still use reasoning tokens. Switching to a model that lacks `xhigh` clears
+that override. [Test chat and a screenshot](TEST-BUILDS.md#check-astra-in-chat).
 
 [OpenAI's standard Astra rates](https://developers.openai.com/api/docs/models/gpt-6-astra)
 increase above 272,000 input tokens, including cache hits. Celeste estimates
 the full request at twice the input and cache rates and 1.5 times the
-output rate once you cross that threshold.
+output rate once you cross that threshold. Use `/costs` for a session estimate.
 
 ## Local models (mlx-vlm, Ollama, LM Studio, llama.cpp)
 
